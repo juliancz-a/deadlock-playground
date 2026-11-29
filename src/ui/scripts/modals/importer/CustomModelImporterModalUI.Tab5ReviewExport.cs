@@ -354,7 +354,15 @@ namespace DeadlockPlayground.UI
             if (_boxReviewWarnings != null)
             {
                 foreach (Node ch in _boxReviewWarnings.GetChildren()) ch.QueueFree();
-                if (report.Warnings.Count == 0)
+                var combinedWarnings = new System.Collections.Generic.List<string>(report.Warnings);
+                int missingFbxTexCount = CustomModelAutoRigger.CollectImportedMaterialTextureStatuses(_liveImportedScene)
+                    .Count(st => !st.IsOutlineShell && st.IsUnresolvedMissingAlbedo);
+                if (missingFbxTexCount > 0)
+                {
+                    combinedWarnings.Add($"{missingFbxTexCount} material(s) have missing textures (showing white) — open Tab 4 (Meshes) to locate the textures folder or assign images.");
+                }
+
+                if (combinedWarnings.Count == 0)
                 {
                     var okLbl = new Label { Text = "✓ No warnings — rig and weights look clean." };
                     ImporterStyle.ApplyFontSize(okLbl, ImporterStyle.FontHint);
@@ -363,7 +371,7 @@ namespace DeadlockPlayground.UI
                 }
                 else
                 {
-                    foreach (string w in report.Warnings)
+                    foreach (string w in combinedWarnings)
                     {
                         var wl = new Label { Text = "⚠ " + w, AutowrapMode = TextServer.AutowrapMode.WordSmart };
                         ImporterStyle.ApplyFontSize(wl, ImporterStyle.FontHint);

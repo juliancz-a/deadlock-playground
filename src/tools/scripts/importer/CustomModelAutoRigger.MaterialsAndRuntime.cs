@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using Godot;
 using DeadlockPlayground.Animation;
 
@@ -320,9 +321,37 @@ namespace DeadlockPlayground.Importer
             RecomputeHeroDeformations(heroNode);
         }
 
+        private static readonly ConditionalWeakTable<Node, FbxTextureManifest> _fbxManifests = new();
+
+        public static void RegisterFbxManifest(Node sceneRoot, FbxTextureManifest manifest)
+        {
+            if (sceneRoot == null || manifest == null) return;
+            _fbxManifests.Remove(sceneRoot);
+            _fbxManifests.Add(sceneRoot, manifest);
+        }
+
+        public static FbxTextureManifest TryGetFbxManifest(Node sceneRoot)
+        {
+            if (sceneRoot == null) return null;
+            return _fbxManifests.TryGetValue(sceneRoot, out var manifest) ? manifest : null;
+        }
+
+        public sealed class ImportedMaterialTextureStatus
+        {
+            public string UniqueMaterialName { get; set; } = "";
+            public string OriginalMaterialName { get; set; } = "";
+            public string OwnerMeshName { get; set; } = "";
+            public string ExpectedTextureHint { get; set; } = "";
+            public string ResolvedSourcePath { get; set; } = "";
+            public bool IsUnresolvedMissingAlbedo { get; set; }
+            public bool IsUserOverride { get; set; }
+            public bool IsOutlineShell { get; set; }
+        }
+
         /// <summary>
         /// Loads a 3D model file (.glb, .gltf, .fbx), automatically repairing Blender KHR_materials_unlit / Emission
         /// materials (where baseColorFactor is [0,0,0,1] and textures/colors live in emissiveTexture/emissiveFactor),
+        /// recovering FBX embedded/external textures via FbxTextureManifestParser,
         /// disambiguating generic material names, and tagging inverted-hull outline shells.
         /// </summary>
         public static Node3D LoadAndSanitize3DModelScene(string filePath)
@@ -330,6 +359,7 @@ namespace DeadlockPlayground.Importer
             if (string.IsNullOrEmpty(filePath) || !File.Exists(filePath)) return null;
 
             Node importedScene = null;
+            FbxTextureManifest fbxManifest = null;
             string ext = Path.GetExtension(filePath).ToLowerInvariant();
             string baseDir = Path.GetDirectoryName(filePath) ?? "";
 
@@ -337,11 +367,16 @@ namespace DeadlockPlayground.Importer
             {
                 if (ext == ".fbx")
                 {
+                    fbxManifest = FbxTextureManifestParser.TryParse(filePath);
                     try
                     {
                         var fbxDoc = new FbxDocument();
-                        var fbxState = new FbxState();
-                        if (fbxDoc.AppendFromFile(filePath, fbxState) == Error.Ok)
+                        var fbxState = new FbxState
+                        {
+                            HandleBinaryImageMode = GltfState.HandleBinaryImageModeEnum.EmbedAsUncompressed,
+                            BasePath = baseDir
+                        };
+                        if (fbxDoc.AppendFromFile(filePath, fbxState, 0, baseDir) == Error.Ok)
                         {
                             importedScene = fbxDoc.GenerateScene(fbxState);
                         }
@@ -421,6 +456,11 @@ namespace DeadlockPlayground.Importer
                     DeadlockPlayground.Materials.MaterialChannelDiscovery.RegisterGlbManifest(sceneRoot, childManifest);
                 }
                 sceneRoot.AddChild(importedScene);
+            }
+
+            if (fbxManifest != null)
+            {
+                RegisterFbxManifest(sceneRoot, fbxManifest);
             }
 
             if (!string.IsNullOrEmpty(filePath))
@@ -632,35 +672,333 @@ namespace DeadlockPlayground.Importer
             return outBytes;
         }
 
+        private static readonly HashSet<string> SupportedExternalImageExts = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".png", ".tga", ".jpg", ".jpeg", ".webp", ".bmp", ".dds", ".ktx", ".exr"
+        };
+
+        private sealed class ExternalTextureEntry
+        {
+            public string FullPath;
+            public string FileName;
+            public string Stem;
+            public string RelativeFromBase;
+            public int Priority; // lower = preferred (0 = exact .fbm / user dir, 1 = other .fbm / baseDir, 2 = subdirs, 3 = parent subdirs)
+        }
+
+        private sealed class ExternalTextureIndex
+        {
+            public string BaseDir = "";
+            public List<ExternalTextureEntry> Entries { get; } = new();
+            private readonly Dictionary<string, ImageTexture> _decodedCache = new(StringComparer.OrdinalIgnoreCase);
+
+            public ImageTexture LoadEntry(ExternalTextureEntry entry)
+            {
+                if (entry == null || string.IsNullOrWhiteSpace(entry.FullPath)) return null;
+                if (_decodedCache.TryGetValue(entry.FullPath, out var cached)) return cached;
+                var loaded = LoadTextureFromDiskFile(entry.FullPath);
+                _decodedCache[entry.FullPath] = loaded;
+                return loaded;
+            }
+
+            public ImageTexture ResolveByHint(string pathHint, out string resolvedDiskPath)
+            {
+                resolvedDiskPath = "";
+                if (string.IsNullOrWhiteSpace(pathHint)) return null;
+
+                string normalized = pathHint.Replace('\\', '/').Trim();
+                // 1. Direct path or relative to baseDir (if exists on disk)
+                if (File.Exists(pathHint) && SupportedExternalImageExts.Contains(Path.GetExtension(pathHint)))
+                {
+                    var direct = LoadTextureFromDiskFile(pathHint);
+                    if (direct != null) { resolvedDiskPath = Path.GetFullPath(pathHint); return direct; }
+                }
+                if (!string.IsNullOrWhiteSpace(BaseDir))
+                {
+                    string relCandidate = Path.Combine(BaseDir, normalized.TrimStart('/'));
+                    if (File.Exists(relCandidate) && SupportedExternalImageExts.Contains(Path.GetExtension(relCandidate)))
+                    {
+                        var relTex = LoadTextureFromDiskFile(relCandidate);
+                        if (relTex != null) { resolvedDiskPath = Path.GetFullPath(relCandidate); return relTex; }
+                    }
+                }
+
+                string targetFileName = Path.GetFileName(normalized);
+                string targetStem = Path.GetFileNameWithoutExtension(targetFileName);
+                if (string.IsNullOrWhiteSpace(targetStem)) return null;
+
+                // 2. Exact filename match anywhere in scanned directories (respecting directory priority)
+                ExternalTextureEntry exactFile = null;
+                foreach (var e in Entries)
+                {
+                    if (string.Equals(e.FileName, targetFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (exactFile == null || e.Priority < exactFile.Priority) exactFile = e;
+                    }
+                }
+                if (exactFile != null)
+                {
+                    var tex = LoadEntry(exactFile);
+                    if (tex != null) { resolvedDiskPath = exactFile.FullPath; return tex; }
+                }
+
+                // 3. Extension-agnostic stem match (e.g. FBX references "body.psd" / "body.tga" while disk has "body.png")
+                ExternalTextureEntry stemMatch = null;
+                foreach (var e in Entries)
+                {
+                    if (string.Equals(e.Stem, targetStem, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (stemMatch == null || e.Priority < stemMatch.Priority) stemMatch = e;
+                    }
+                }
+                if (stemMatch != null)
+                {
+                    var tex = LoadEntry(stemMatch);
+                    if (tex != null) { resolvedDiskPath = stemMatch.FullPath; return tex; }
+                }
+
+                // 4. Compact stem match (ignoring spaces/dashes/underscores differences)
+                string compactTarget = CompactAlphaNum(targetStem);
+                if (compactTarget.Length >= 4)
+                {
+                    ExternalTextureEntry compactMatch = null;
+                    foreach (var e in Entries)
+                    {
+                        if (CompactAlphaNum(e.Stem) == compactTarget)
+                        {
+                            if (compactMatch == null || e.Priority < compactMatch.Priority) compactMatch = e;
+                        }
+                    }
+                    if (compactMatch != null)
+                    {
+                        var tex = LoadEntry(compactMatch);
+                        if (tex != null) { resolvedDiskPath = compactMatch.FullPath; return tex; }
+                    }
+                }
+
+                return null;
+            }
+
+            public List<Texture2D> MaterializePoolForMaterial(string matName, string origMatName, int maxCount = 32)
+            {
+                var result = new List<Texture2D>();
+                if (Entries.Count == 0) return result;
+                string c1 = StripDccPrefix(CompactAlphaNum(matName));
+                string c2 = StripDccPrefix(CompactAlphaNum(origMatName));
+
+                var ordered = Entries
+                    .OrderBy(e =>
+                    {
+                        string ce = StripDccPrefix(CompactAlphaNum(e.Stem));
+                        bool relevant = (!string.IsNullOrEmpty(c1) && c1.Length >= 3 && (ce.Contains(c1) || c1.Contains(ce))) ||
+                                        (!string.IsNullOrEmpty(c2) && c2.Length >= 3 && (ce.Contains(c2) || c2.Contains(ce)));
+                        return relevant ? e.Priority : e.Priority + 10;
+                    })
+                    .Take(maxCount);
+
+                foreach (var e in ordered)
+                {
+                    var tex = LoadEntry(e);
+                    if (tex != null) result.Add(tex);
+                }
+                return result;
+            }
+        }
+
+        private static bool HasUsableTexture(Texture2D tex)
+        {
+            if (tex == null || !GodotObject.IsInstanceValid(tex)) return false;
+            return tex.GetWidth() > 0 && tex.GetHeight() > 0;
+        }
+
+        public static Image DecodeImageFromBytes(byte[] bytes, string hintPath = "")
+        {
+            if (bytes == null || bytes.Length < 12) return null;
+            var img = new Image();
+            string ext = Path.GetExtension(hintPath ?? "").ToLowerInvariant();
+
+            // Detect by magic header first (handles misnamed FBX embedded blobs)
+            Error err = Error.Failed;
+            if (bytes.Length >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47)
+                err = img.LoadPngFromBuffer(bytes);
+            else if (bytes.Length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
+                err = img.LoadJpgFromBuffer(bytes);
+            else if (bytes.Length >= 12 && bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
+                     bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
+                err = img.LoadWebpFromBuffer(bytes);
+            else if (bytes.Length >= 4 && bytes[0] == (byte)'D' && bytes[1] == (byte)'D' && bytes[2] == (byte)'S' && bytes[3] == (byte)' ')
+                err = img.LoadDdsFromBuffer(bytes);
+            else if (bytes.Length >= 2 && bytes[0] == (byte)'B' && bytes[1] == (byte)'M')
+                err = img.LoadBmpFromBuffer(bytes);
+            else if (bytes.Length >= 12 && bytes[0] == 0xAB && bytes[1] == (byte)'K' && bytes[2] == (byte)'T' && bytes[3] == (byte)'X')
+                err = img.LoadKtxFromBuffer(bytes);
+            else if (bytes.Length >= 4 && bytes[0] == 0x76 && bytes[1] == 0x2F && bytes[2] == 0x31 && bytes[3] == 0x01)
+                err = img.LoadExrFromBuffer(bytes);
+            else if (ext == ".tga")
+                err = img.LoadTgaFromBuffer(bytes);
+
+            if (err != Error.Ok)
+            {
+                // Fallback by extension if magic didn't match (e.g. TGA has no fixed header magic)
+                err = ext switch
+                {
+                    ".png" => img.LoadPngFromBuffer(bytes),
+                    ".jpg" or ".jpeg" => img.LoadJpgFromBuffer(bytes),
+                    ".webp" => img.LoadWebpFromBuffer(bytes),
+                    ".bmp" => img.LoadBmpFromBuffer(bytes),
+                    ".dds" => img.LoadDdsFromBuffer(bytes),
+                    ".ktx" => img.LoadKtxFromBuffer(bytes),
+                    ".exr" => img.LoadExrFromBuffer(bytes),
+                    _ => img.LoadTgaFromBuffer(bytes)
+                };
+            }
+
+            if (err != Error.Ok || img.IsEmpty()) return null;
+            if (img.IsCompressed())
+            {
+                try { img.Decompress(); } catch { }
+            }
+            return img;
+        }
+
+        public static ImageTexture LoadTextureFromDiskFile(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath)) return null;
+            try
+            {
+                var img = new Image();
+                string ext = Path.GetExtension(filePath).ToLowerInvariant();
+                Error err = ext == ".dds" ? Error.Failed : img.Load(filePath);
+                if (err != Error.Ok || img.IsEmpty())
+                {
+                    byte[] raw = File.ReadAllBytes(filePath);
+                    img = DecodeImageFromBytes(raw, filePath);
+                    if (img == null || img.IsEmpty()) return null;
+                }
+                else if (img.IsCompressed())
+                {
+                    try { img.Decompress(); } catch { }
+                }
+
+                var tex = ImageTexture.CreateFromImage(img);
+                if (tex == null || tex.GetWidth() <= 0 || tex.GetHeight() <= 0) return null;
+                tex.ResourceName = Path.GetFileName(filePath);
+                tex.SetMeta("ResolvedExternalDiskPath", Path.GetFullPath(filePath));
+                return tex;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static string CompactAlphaNum(string s)
+        {
+            if (string.IsNullOrWhiteSpace(s)) return "";
+            var sb = new System.Text.StringBuilder(s.Length);
+            foreach (char c in s)
+            {
+                if (char.IsLetterOrDigit(c)) sb.Append(char.ToLowerInvariant(c));
+            }
+            return sb.ToString();
+        }
+
+        private static string StripDccPrefix(string compactLower)
+        {
+            if (string.IsNullOrEmpty(compactLower)) return "";
+            string[] prefixes = { "material", "mat", "mi", "sm", "sk", "tx", "tex", "t", "m" };
+            foreach (string p in prefixes)
+            {
+                if (compactLower.Length > p.Length + 2 && compactLower.StartsWith(p, StringComparison.Ordinal))
+                    return compactLower[p.Length..];
+            }
+            return compactLower;
+        }
+
+        private static List<string> TokenizeIdentifier(string raw)
+        {
+            var tokens = new List<string>();
+            if (string.IsNullOrWhiteSpace(raw)) return tokens;
+            var cur = new System.Text.StringBuilder();
+            for (int i = 0; i < raw.Length; i++)
+            {
+                char c = raw[i];
+                if (char.IsLetterOrDigit(c))
+                {
+                    if (cur.Length > 0 && char.IsUpper(c) && char.IsLower(raw[i - 1]))
+                    {
+                        tokens.Add(cur.ToString().ToLowerInvariant());
+                        cur.Clear();
+                    }
+                    cur.Append(char.ToLowerInvariant(c));
+                }
+                else if (cur.Length > 0)
+                {
+                    tokens.Add(cur.ToString().ToLowerInvariant());
+                    cur.Clear();
+                }
+            }
+            if (cur.Length > 0) tokens.Add(cur.ToString().ToLowerInvariant());
+            return tokens;
+        }
+
         /// <summary>
         /// Inspects all MeshInstance3D nodes and their surfaces in an imported 3D scene:
-        /// - Repairs any StandardMaterial3D where AlbedoTexture is null but EmissionTexture is present,
-        ///   or where AlbedoColor is black (0,0,0) while a texture or Emission color is present.
+        /// - Repairs any StandardMaterial3D where AlbedoTexture is null/empty via user overrides,
+        ///   FBX binary/ASCII manifest (embedded media + exact/extension-agnostic disk refs),
+        ///   upgraded recursive sibling texture matching, or EmissionTexture fallback.
+        /// - Tags genuinely unresolved white FBX fallbacks with IsUnresolvedMissingAlbedo so UI can recover them.
         /// - Disables VertexColorUseAsAlbedo if the mesh has an all-black vertex color array.
         /// - Detects Inverted-Hull Outline Shells ("outline_*") and configures single-sided culling + unshaded mode.
         /// </summary>
-        public static void SanitizeImportedModelMaterials(Node3D sceneRoot, Dictionary<string, bool> outlineOverrides = null)
+        public static void SanitizeImportedModelMaterials(
+            Node3D sceneRoot,
+            Dictionary<string, bool> outlineOverrides = null,
+            Dictionary<string, string> albedoOverrides = null,
+            IReadOnlyList<string> extraSearchDirs = null,
+            bool forceRescanMissing = false)
         {
             if (sceneRoot == null || !GodotObject.IsInstanceValid(sceneRoot)) return;
 
             var assignedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var matToUniqueName = new Dictionary<Material, string>();
             var glbManifest = DeadlockPlayground.Materials.MaterialChannelDiscovery.TryGetGlbManifest(sceneRoot);
+            var fbxManifest = TryGetFbxManifest(sceneRoot);
 
-            // Only scan sibling external textures lazily when the source is .fbx/.gltf or a material lacks AlbedoTexture,
-            // avoiding decoding up to 48 unrelated images from Downloads/staging folders for self-contained .glb files!
             string srcPathMeta = sceneRoot.HasMeta("ImportedSourceFilePath") ? sceneRoot.GetMeta("ImportedSourceFilePath").AsString() : "";
-            bool isFbxOrGltf = srcPathMeta.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase) ||
-                               srcPathMeta.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase);
-            List<Texture2D> externalTexturePool = null;
-            List<Texture2D> GetExternalTexturePool()
+            bool isFbx = srcPathMeta.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase) || fbxManifest != null;
+            bool isFbxOrGltf = isFbx || srcPathMeta.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase);
+            bool hasExtraDirs = extraSearchDirs != null && extraSearchDirs.Count > 0;
+
+            ExternalTextureIndex externalIndex = null;
+            ExternalTextureIndex GetExternalIndex()
             {
-                if (externalTexturePool == null)
-                    externalTexturePool = CollectSiblingExternalTextures(sceneRoot);
-                return externalTexturePool;
+                if (externalIndex == null)
+                    externalIndex = BuildExternalTextureIndex(sceneRoot, extraSearchDirs);
+                return externalIndex;
             }
 
             var meshes = CollectMeshes(sceneRoot);
+            int totalDistinctMaterials = 0;
+            {
+                var distinctCheck = new HashSet<Material>();
+                foreach (var mi in meshes)
+                {
+                    if (mi?.Mesh == null) continue;
+                    for (int s = 0; s < mi.Mesh.GetSurfaceCount(); s++)
+                    {
+                        var m = mi.Mesh.SurfaceGetMaterial(s) ?? mi.GetSurfaceOverrideMaterial(s) ?? mi.MaterialOverride;
+                        if (m != null) distinctCheck.Add(m);
+                    }
+                }
+                totalDistinctMaterials = distinctCheck.Count;
+            }
+
+            var resolvedDiskPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            int recoveredFromManifest = 0;
+            int recoveredFromSibling = 0;
+            int unresolvedCount = 0;
+
             foreach (var mi in meshes)
             {
                 if (mi?.Mesh == null) continue;
@@ -671,6 +1009,13 @@ namespace DeadlockPlayground.Importer
                 {
                     Material mat = mi.Mesh.SurfaceGetMaterial(s) ?? mi.GetSurfaceOverrideMaterial(s) ?? mi.MaterialOverride;
                     if (mat == null) continue;
+
+                    // Preserve the original raw material name BEFORE disambiguation so FBX manifest lookups work cleanly
+                    string origRawMatName = mat.HasMeta("OrigSourceMaterialName")
+                        ? mat.GetMeta("OrigSourceMaterialName").AsString()
+                        : (mat.ResourceName?.Trim() ?? "");
+                    if (!mat.HasMeta("OrigSourceMaterialName"))
+                        mat.SetMeta("OrigSourceMaterialName", origRawMatName);
 
                     // Disambiguate material name across distinct material instances so generic names
                     // (like "material", "Material.001", "lambert1", "default") never collide between meshes/surfaces
@@ -705,6 +1050,7 @@ namespace DeadlockPlayground.Importer
                     mi.SetMeta($"SourceMaterialName_{s}", uniqueMatName);
                     if (s == 0) mi.SetMeta("SourceMaterialName", uniqueMatName);
                     mat.SetMeta("MaterialName", uniqueMatName);
+                    if (!mat.HasMeta("OwnerMeshName")) mat.SetMeta("OwnerMeshName", rawMeshName);
 
                     // Check if vertex color array is all black/zero
                     bool hasAllBlackVertexColors = false;
@@ -736,6 +1082,7 @@ namespace DeadlockPlayground.Importer
 
                     mi.SetMeta("IsOutlineShell", isOutline);
 
+                    bool albedoUpdatedThisPass = false;
                     if (mat is StandardMaterial3D stdMat)
                     {
                         if (hasAllBlackVertexColors && stdMat.VertexColorUseAsAlbedo)
@@ -743,36 +1090,235 @@ namespace DeadlockPlayground.Importer
                             stdMat.VertexColorUseAsAlbedo = false;
                         }
 
-                        // Repair unlit/emissive texture & color if not already patched at GLB level
-                        if (stdMat.AlbedoTexture == null && stdMat.EmissionTexture != null)
+                        bool wasBakedSolid = stdMat.AlbedoTexture != null &&
+                            (stdMat.AlbedoTexture.ResourceName?.EndsWith("_solid_tex", StringComparison.OrdinalIgnoreCase) ?? false);
+                        bool wasUnresolved = stdMat.HasMeta("IsUnresolvedMissingAlbedo") && stdMat.GetMeta("IsUnresolvedMissingAlbedo").AsBool();
+                        bool needsAlbedo = !HasUsableTexture(stdMat.AlbedoTexture) ||
+                                           (forceRescanMissing && (wasBakedSolid || wasUnresolved));
+
+                        // Tier 0: Explicit user-assigned albedo texture override
+                        string overrideTexPath = null;
+                        if (albedoOverrides != null && albedoOverrides.Count > 0)
                         {
-                            stdMat.AlbedoTexture = stdMat.EmissionTexture;
+                            if (!albedoOverrides.TryGetValue(uniqueMatName, out overrideTexPath) && !string.IsNullOrWhiteSpace(origRawMatName))
+                                albedoOverrides.TryGetValue(origRawMatName, out overrideTexPath);
                         }
 
-                        // For FBX/GLTF materials where Godot left AlbedoTexture null (e.g. external .fbm / Textures/ files
-                        // referenced by absolute artist paths), try matching a sibling color texture before baking solid white!
-                        if (stdMat.AlbedoTexture == null && isFbxOrGltf)
+                        if (!string.IsNullOrWhiteSpace(overrideTexPath))
                         {
-                            var matchedAlbedo = TryMatchSiblingAlbedoTexture(GetExternalTexturePool(), uniqueMatName, rawMeshName);
-                            if (matchedAlbedo != null)
+                            string resolvedOvPath = overrideTexPath;
+                            if (!File.Exists(resolvedOvPath) && !Path.IsPathRooted(resolvedOvPath))
                             {
-                                stdMat.AlbedoTexture = matchedAlbedo;
-                                GD.Print($"[CustomModelAutoRigger] Bound sibling albedo texture '{matchedAlbedo.ResourceName}' to FBX/GLTF material '{uniqueMatName}'.");
+                                string baseDirMeta = sceneRoot.HasMeta("ImportedSourceBaseDir") ? sceneRoot.GetMeta("ImportedSourceBaseDir").AsString() : "";
+                                if (!string.IsNullOrEmpty(baseDirMeta))
+                                    resolvedOvPath = Path.Combine(baseDirMeta, resolvedOvPath.Replace('/', Path.DirectorySeparatorChar));
+                            }
+                            if (File.Exists(resolvedOvPath))
+                            {
+                                var ovTex = LoadTextureFromDiskFile(resolvedOvPath);
+                                if (ovTex != null)
+                                {
+                                    stdMat.AlbedoTexture = ovTex;
+                                    stdMat.AlbedoColor = Colors.White;
+                                    stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
+                                    stdMat.SetMeta("UserAssignedAlbedoPath", Path.GetFullPath(resolvedOvPath));
+                                    stdMat.SetMeta("ResolvedExternalDiskPath", Path.GetFullPath(resolvedOvPath));
+                                    resolvedDiskPaths.Add(Path.GetFullPath(resolvedOvPath));
+                                    needsAlbedo = false;
+                                    albedoUpdatedThisPass = true;
+                                }
                             }
                         }
 
-                        // If material has no AlbedoTexture, bake its solid AlbedoColor into a 16x16 solid-color ImageTexture!
-                        // This prevents untextured solid-color materials (e.g. mouth, eye whites, outline_black, outline_for_cube)
-                        // from turning black in Painter or borrowing the pistol's texture!
-                        if (stdMat.AlbedoTexture == null)
+                        // Repair unlit/emissive texture & color if not already patched at GLB level
+                        if (needsAlbedo && HasUsableTexture(stdMat.EmissionTexture))
+                        {
+                            stdMat.AlbedoTexture = stdMat.EmissionTexture;
+                            stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
+                            needsAlbedo = false;
+                            albedoUpdatedThisPass = true;
+                        }
+
+                        // Tier 1: FBX Binary/ASCII Manifest exact material->texture/video binding (Albedo + PBR channels)
+                        string expectedHint = stdMat.HasMeta("ExpectedTextureHint") ? stdMat.GetMeta("ExpectedTextureHint").AsString() : "";
+                        if (isFbx && fbxManifest != null)
+                        {
+                            var fbxMatEntry = fbxManifest.FindMaterial(origRawMatName, uniqueMatName);
+                            if (fbxMatEntry != null)
+                            {
+                                if (needsAlbedo)
+                                {
+                                    var albRef = fbxMatEntry.GetBestTexture(FbxTextureSlotKind.Albedo);
+                                    if (albRef != null)
+                                    {
+                                        expectedHint = Path.GetFileName(albRef.BestPathHint?.Replace('\\', '/') ?? "");
+                                        var recovered = ResolveFbxTextureRef(albRef, GetExternalIndex(), out string diskPath);
+                                        if (recovered != null)
+                                        {
+                                            stdMat.AlbedoTexture = recovered;
+                                            stdMat.AlbedoColor = Colors.White;
+                                            stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
+                                            if (!string.IsNullOrEmpty(diskPath))
+                                            {
+                                                stdMat.SetMeta("ResolvedExternalDiskPath", diskPath);
+                                                resolvedDiskPaths.Add(diskPath);
+                                            }
+                                            needsAlbedo = false;
+                                            albedoUpdatedThisPass = true;
+                                            recoveredFromManifest++;
+                                            GD.Print($"[CustomModelAutoRigger] Recovered FBX manifest albedo '{recovered.ResourceName}' for material '{uniqueMatName}' (raw '{origRawMatName}').");
+                                        }
+                                    }
+                                    else if (fbxMatEntry.DiffuseColor.HasValue && !wasBakedSolid)
+                                    {
+                                        Color dc = fbxMatEntry.DiffuseColor.Value;
+                                        if (dc.R > 0.02f || dc.G > 0.02f || dc.B > 0.02f)
+                                        {
+                                            if (stdMat.AlbedoColor.R < 0.02f && stdMat.AlbedoColor.G < 0.02f && stdMat.AlbedoColor.B < 0.02f)
+                                                stdMat.AlbedoColor = dc;
+                                        }
+                                    }
+                                }
+
+                                // Also recover missing Normal / Roughness / Metallic / AO / Emissive from FBX manifest
+                                if (!HasUsableTexture(stdMat.NormalTexture))
+                                {
+                                    var nRef = fbxMatEntry.GetBestTexture(FbxTextureSlotKind.Normal);
+                                    if (nRef != null)
+                                    {
+                                        var nTex = ResolveFbxTextureRef(nRef, GetExternalIndex(), out string dPath);
+                                        if (nTex != null)
+                                        {
+                                            stdMat.NormalEnabled = true;
+                                            stdMat.NormalTexture = nTex;
+                                            if (!string.IsNullOrEmpty(dPath)) resolvedDiskPaths.Add(dPath);
+                                            albedoUpdatedThisPass = true;
+                                        }
+                                    }
+                                }
+                                if (!HasUsableTexture(stdMat.RoughnessTexture))
+                                {
+                                    var rRef = fbxMatEntry.GetBestTexture(FbxTextureSlotKind.Roughness);
+                                    if (rRef != null)
+                                    {
+                                        var rTex = ResolveFbxTextureRef(rRef, GetExternalIndex(), out string dPath);
+                                        if (rTex != null)
+                                        {
+                                            stdMat.RoughnessTexture = rTex;
+                                            if (!string.IsNullOrEmpty(dPath)) resolvedDiskPaths.Add(dPath);
+                                            albedoUpdatedThisPass = true;
+                                        }
+                                    }
+                                }
+                                if (!HasUsableTexture(stdMat.MetallicTexture))
+                                {
+                                    var mRef = fbxMatEntry.GetBestTexture(FbxTextureSlotKind.Metallic);
+                                    if (mRef != null)
+                                    {
+                                        var mTex = ResolveFbxTextureRef(mRef, GetExternalIndex(), out string dPath);
+                                        if (mTex != null)
+                                        {
+                                            stdMat.MetallicTexture = mTex;
+                                            if (!string.IsNullOrEmpty(dPath)) resolvedDiskPaths.Add(dPath);
+                                            albedoUpdatedThisPass = true;
+                                        }
+                                    }
+                                }
+                                if (!HasUsableTexture(stdMat.AOTexture))
+                                {
+                                    var aoRef = fbxMatEntry.GetBestTexture(FbxTextureSlotKind.AmbientOcclusion);
+                                    if (aoRef != null)
+                                    {
+                                        var aoTex = ResolveFbxTextureRef(aoRef, GetExternalIndex(), out string dPath);
+                                        if (aoTex != null)
+                                        {
+                                            stdMat.AOEnabled = true;
+                                            stdMat.AOTexture = aoTex;
+                                            if (!string.IsNullOrEmpty(dPath)) resolvedDiskPaths.Add(dPath);
+                                            albedoUpdatedThisPass = true;
+                                        }
+                                    }
+                                }
+                                if (!HasUsableTexture(stdMat.EmissionTexture))
+                                {
+                                    var emRef = fbxMatEntry.GetBestTexture(FbxTextureSlotKind.Emissive);
+                                    if (emRef != null)
+                                    {
+                                        var emTex = ResolveFbxTextureRef(emRef, GetExternalIndex(), out string dPath);
+                                        if (emTex != null)
+                                        {
+                                            stdMat.EmissionEnabled = true;
+                                            stdMat.EmissionTexture = emTex;
+                                            if (!string.IsNullOrEmpty(dPath)) resolvedDiskPaths.Add(dPath);
+                                            albedoUpdatedThisPass = true;
+                                        }
+                                    }
+                                }
+                            }
+                            // Fallback when FBX has embedded video blobs not cleanly connected to the material name
+                            if (needsAlbedo && fbxManifest.AllVideos.Count == 1 && totalDistinctMaterials == 1 && fbxManifest.AllVideos[0].ContentBytes != null)
+                            {
+                                var embImg = DecodeImageFromBytes(fbxManifest.AllVideos[0].ContentBytes, fbxManifest.AllVideos[0].FileName);
+                                if (embImg != null)
+                                {
+                                    var embTex = ImageTexture.CreateFromImage(embImg);
+                                    embTex.ResourceName = !string.IsNullOrEmpty(fbxManifest.AllVideos[0].Name) ? fbxManifest.AllVideos[0].Name : "fbx_embedded_albedo";
+                                    stdMat.AlbedoTexture = embTex;
+                                    stdMat.AlbedoColor = Colors.White;
+                                    stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
+                                    needsAlbedo = false;
+                                    albedoUpdatedThisPass = true;
+                                    recoveredFromManifest++;
+                                }
+                            }
+                        }
+
+                        // Tier 2: Upgraded recursive sibling external texture matching
+                        if (needsAlbedo && (isFbxOrGltf || hasExtraDirs))
+                        {
+                            var matchedAlbedo = TryMatchSiblingAlbedoFromIndex(
+                                GetExternalIndex(),
+                                uniqueMatName,
+                                origRawMatName,
+                                rawMeshName,
+                                allowSingleColorFallback: totalDistinctMaterials == 1,
+                                out string matchedDiskPath);
+                            if (matchedAlbedo != null)
+                            {
+                                stdMat.AlbedoTexture = matchedAlbedo;
+                                stdMat.AlbedoColor = Colors.White;
+                                stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
+                                if (!string.IsNullOrEmpty(matchedDiskPath))
+                                {
+                                    stdMat.SetMeta("ResolvedExternalDiskPath", matchedDiskPath);
+                                    resolvedDiskPaths.Add(matchedDiskPath);
+                                }
+                                needsAlbedo = false;
+                                albedoUpdatedThisPass = true;
+                                recoveredFromSibling++;
+                                GD.Print($"[CustomModelAutoRigger] Bound sibling albedo texture '{matchedAlbedo.ResourceName}' to material '{uniqueMatName}'.");
+                            }
+                        }
+
+                        if (!string.IsNullOrWhiteSpace(expectedHint))
+                            stdMat.SetMeta("ExpectedTextureHint", expectedHint);
+
+                        // Track already-resolved external disk paths on intact textures
+                        if (stdMat.AlbedoTexture != null && stdMat.AlbedoTexture.HasMeta("ResolvedExternalDiskPath"))
+                        {
+                            string dp = stdMat.AlbedoTexture.GetMeta("ResolvedExternalDiskPath").AsString();
+                            if (!string.IsNullOrEmpty(dp)) resolvedDiskPaths.Add(dp);
+                        }
+
+                        // Tier 3: Bake solid AlbedoColor into a 16x16 texture if STILL missing,
+                        // AND honestly tag unresolved FBX/GLTF missing-texture whites so the UI can warn & recover!
+                        if (!HasUsableTexture(stdMat.AlbedoTexture))
                         {
                             Color solidCol = stdMat.AlbedoColor;
                             if (stdMat.EmissionEnabled && (stdMat.Emission.R > 0.02f || stdMat.Emission.G > 0.02f || stdMat.Emission.B > 0.02f) &&
                                 solidCol.R < 0.02f && solidCol.G < 0.02f && solidCol.B < 0.02f)
                             {
                                 solidCol = stdMat.Emission;
-                                // Pure emissive / Roblox Neon materials exported from Blender often omit glTF metallicFactor,
-                                // which defaults to 1.0 and turns the surface solid black in PBR/Source 2 shaders.
                                 if (stdMat.MetallicTexture == null && stdMat.Metallic >= 0.99f)
                                 {
                                     stdMat.Metallic = 0.0f;
@@ -785,9 +1331,20 @@ namespace DeadlockPlayground.Importer
                             solidTex.ResourceName = $"{uniqueMatName}_solid_tex";
                             stdMat.AlbedoTexture = solidTex;
                             stdMat.AlbedoColor = Colors.White;
+
+                            bool isDefaultWhite = solidCol.R > 0.92f && solidCol.G > 0.92f && solidCol.B > 0.92f;
+                            bool flaggedUnresolved = !isOutline && isFbxOrGltf &&
+                                (!string.IsNullOrWhiteSpace(expectedHint) || isDefaultWhite);
+                            stdMat.SetMeta("IsUnresolvedMissingAlbedo", flaggedUnresolved);
+                            if (flaggedUnresolved) unresolvedCount++;
                         }
                         else
                         {
+                            if (!wasBakedSolid && !wasUnresolved)
+                                stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
+                            else if (stdMat.HasMeta("IsUnresolvedMissingAlbedo") && stdMat.GetMeta("IsUnresolvedMissingAlbedo").AsBool())
+                                unresolvedCount++;
+
                             bool isBlackAlbedo = stdMat.AlbedoColor.R < 0.02f && stdMat.AlbedoColor.G < 0.02f && stdMat.AlbedoColor.B < 0.02f;
                             if (isBlackAlbedo)
                             {
@@ -796,9 +1353,6 @@ namespace DeadlockPlayground.Importer
                         }
 
                         // Clear redundant unlit Emission so Toon Shader doesn't add (1,1,1) white emission on top of Albedo.
-                        // Also clear unmasked flat Emission (EmissionTexture == null) on textured materials (e.g. FBX/Unity/ZZZ
-                        // exports like MAT_Anbi_Hair_UI / MAT_Anbi_Weapon_Fire_UI where EmissiveColor=(1,1,1) was meant to be
-                        // masked by a custom shader channel), which otherwise washes out the entire AlbedoTexture to solid white!
                         bool isBakedSolidAlbedo = stdMat.AlbedoTexture != null &&
                             (stdMat.AlbedoTexture.ResourceName?.EndsWith("_solid_tex", StringComparison.OrdinalIgnoreCase) ?? false);
                         if (stdMat.EmissionEnabled &&
@@ -829,8 +1383,6 @@ namespace DeadlockPlayground.Importer
 
                         if (isOutline)
                         {
-                            // Inverted-hull outline shells must NEVER be two-sided (CullModeEnum.Disabled),
-                            // otherwise the front of the outer shell covers the character body underneath!
                             if (stdMat.CullMode == BaseMaterial3D.CullModeEnum.Disabled)
                             {
                                 stdMat.CullMode = BaseMaterial3D.CullModeEnum.Back;
@@ -839,7 +1391,7 @@ namespace DeadlockPlayground.Importer
                         }
                     }
 
-                    if (!isOutline && DeadlockPlayground.Materials.MaterialChannelDiscovery.TryGetChannelSet(mat) == null)
+                    if (!isOutline && (albedoUpdatedThisPass || DeadlockPlayground.Materials.MaterialChannelDiscovery.TryGetChannelSet(mat) == null))
                     {
                         DeadlockPlayground.Materials.GlbMaterialSlotInfo matchedSlot = null;
                         if (glbManifest != null)
@@ -854,7 +1406,7 @@ namespace DeadlockPlayground.Importer
                             mat,
                             uniqueMatName,
                             matchedSlot,
-                            isFbxOrGltf ? GetExternalTexturePool() : null);
+                            (isFbxOrGltf || hasExtraDirs) ? GetExternalIndex().MaterializePoolForMaterial(uniqueMatName, origRawMatName) : null);
                         DeadlockPlayground.Materials.MaterialChannelDiscovery.RegisterChannelSet(mat, discovered);
 
                         if (mat is StandardMaterial3D stdMeta)
@@ -876,6 +1428,128 @@ namespace DeadlockPlayground.Importer
                     }
                 }
             }
+
+            if (resolvedDiskPaths.Count > 0)
+            {
+                sceneRoot.SetMeta("ResolvedExternalTexturePaths", resolvedDiskPaths.ToArray());
+            }
+            if (isFbx && (recoveredFromManifest > 0 || recoveredFromSibling > 0 || unresolvedCount > 0))
+            {
+                GD.Print($"[CustomModelAutoRigger] FBX texture summary for '{Path.GetFileName(srcPathMeta)}': manifestRecovered={recoveredFromManifest}, siblingRecovered={recoveredFromSibling}, unresolvedMissing={unresolvedCount}.");
+            }
+        }
+
+        private static ImageTexture ResolveFbxTextureRef(FbxTextureRefInfo texRef, ExternalTextureIndex externalIndex, out string resolvedDiskPath)
+        {
+            resolvedDiskPath = "";
+            if (texRef == null) return null;
+
+            // 1. Prefer raw embedded Video.Content bytes directly from the FBX binary
+            byte[] emb = texRef.EmbeddedBytes;
+            if (emb != null && emb.Length >= 16)
+            {
+                var img = DecodeImageFromBytes(emb, texRef.BestPathHint);
+                if (img != null && !img.IsEmpty())
+                {
+                    var tex = ImageTexture.CreateFromImage(img);
+                    if (tex != null && tex.GetWidth() > 0)
+                    {
+                        string lbl = Path.GetFileName((texRef.BestPathHint ?? "").Replace('\\', '/'));
+                        tex.ResourceName = !string.IsNullOrWhiteSpace(lbl) ? lbl : (!string.IsNullOrWhiteSpace(texRef.Name) ? texRef.Name : "fbx_embedded_tex");
+                        return tex;
+                    }
+                }
+            }
+
+            // 2. Resolve RelativeFilename / FileName / LinkedVideo paths against disk and recursive external index
+            string[] hints =
+            {
+                texRef.RelativeFilename,
+                texRef.FileName,
+                texRef.LinkedVideo?.RelativeFilename,
+                texRef.LinkedVideo?.FileName,
+                texRef.Name
+            };
+            foreach (string h in hints)
+            {
+                if (string.IsNullOrWhiteSpace(h)) continue;
+                var found = externalIndex?.ResolveByHint(h, out resolvedDiskPath);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        public static List<ImportedMaterialTextureStatus> CollectImportedMaterialTextureStatuses(Node3D sceneRoot)
+        {
+            var list = new List<ImportedMaterialTextureStatus>();
+            if (sceneRoot == null || !GodotObject.IsInstanceValid(sceneRoot)) return list;
+            var seen = new HashSet<Material>();
+            foreach (var mi in CollectMeshes(sceneRoot))
+            {
+                if (mi?.Mesh == null) continue;
+                string meshName = mi.Name.ToString();
+                for (int s = 0; s < mi.Mesh.GetSurfaceCount(); s++)
+                {
+                    var mat = mi.Mesh.SurfaceGetMaterial(s) ?? mi.GetSurfaceOverrideMaterial(s) ?? mi.MaterialOverride;
+                    if (mat == null || !seen.Add(mat)) continue;
+
+                    string uName = mat.HasMeta("MaterialName") ? mat.GetMeta("MaterialName").AsString() : (mat.ResourceName ?? $"{meshName}_s{s}");
+                    string origName = mat.HasMeta("OrigSourceMaterialName") ? mat.GetMeta("OrigSourceMaterialName").AsString() : uName;
+                    bool isOutline = mat.HasMeta("IsOutlineShell") && mat.GetMeta("IsOutlineShell").AsBool();
+                    bool isUnresolved = mat.HasMeta("IsUnresolvedMissingAlbedo") && mat.GetMeta("IsUnresolvedMissingAlbedo").AsBool();
+                    string hint = mat.HasMeta("ExpectedTextureHint") ? mat.GetMeta("ExpectedTextureHint").AsString() : "";
+                    string userOv = mat.HasMeta("UserAssignedAlbedoPath") ? mat.GetMeta("UserAssignedAlbedoPath").AsString() : "";
+                    string resolved = !string.IsNullOrEmpty(userOv)
+                        ? userOv
+                        : (mat.HasMeta("ResolvedExternalDiskPath") ? mat.GetMeta("ResolvedExternalDiskPath").AsString() : "");
+
+                    list.Add(new ImportedMaterialTextureStatus
+                    {
+                        UniqueMaterialName = uName,
+                        OriginalMaterialName = origName,
+                        OwnerMeshName = mat.HasMeta("OwnerMeshName") ? mat.GetMeta("OwnerMeshName").AsString() : meshName,
+                        ExpectedTextureHint = hint,
+                        ResolvedSourcePath = resolved,
+                        IsUnresolvedMissingAlbedo = isUnresolved,
+                        IsUserOverride = !string.IsNullOrEmpty(userOv),
+                        IsOutlineShell = isOutline
+                    });
+                }
+            }
+            return list;
+        }
+
+        public static List<string> CollectResolvedExternalTexturePaths(Node3D sceneRoot)
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (sceneRoot == null || !GodotObject.IsInstanceValid(sceneRoot)) return new List<string>();
+            if (sceneRoot.HasMeta("ResolvedExternalTexturePaths"))
+            {
+                foreach (string p in sceneRoot.GetMeta("ResolvedExternalTexturePaths").AsStringArray())
+                {
+                    if (!string.IsNullOrWhiteSpace(p) && File.Exists(p)) set.Add(p);
+                }
+            }
+            foreach (var mi in CollectMeshes(sceneRoot))
+            {
+                if (mi?.Mesh == null) continue;
+                for (int s = 0; s < mi.Mesh.GetSurfaceCount(); s++)
+                {
+                    var mat = mi.Mesh.SurfaceGetMaterial(s) ?? mi.GetSurfaceOverrideMaterial(s) ?? mi.MaterialOverride;
+                    if (mat == null) continue;
+                    if (mat.HasMeta("ResolvedExternalDiskPath"))
+                    {
+                        string p = mat.GetMeta("ResolvedExternalDiskPath").AsString();
+                        if (!string.IsNullOrWhiteSpace(p) && File.Exists(p)) set.Add(p);
+                    }
+                    if (mat.HasMeta("UserAssignedAlbedoPath"))
+                    {
+                        string p = mat.GetMeta("UserAssignedAlbedoPath").AsString();
+                        if (!string.IsNullOrWhiteSpace(p) && File.Exists(p)) set.Add(p);
+                    }
+                }
+            }
+            return set.ToList();
         }
 
         private static Vector2[] ResolvePrimaryUvsForSurface(Mesh srcMesh, MeshInstance3D srcMi, int surfaceIdx, Godot.Collections.Array arrays)
@@ -891,94 +1565,306 @@ namespace DeadlockPlayground.Importer
             return arrays.Count > (int)Mesh.ArrayType.TexUV ? GetVector2Array(arrays[(int)Mesh.ArrayType.TexUV]) : null;
         }
 
-        private static Texture2D TryMatchSiblingAlbedoTexture(List<Texture2D> pool, string matName, string meshName)
+        private static bool IsNonColorTextureStem(string stem)
         {
-            if (pool == null || pool.Count == 0) return null;
-            static string Norm(string s) => (s ?? "").ToLowerInvariant().Replace(" ", "").Replace("_", "").Replace("-", "").Replace(".", "");
-            static bool IsNonColorSuffix(string lower) =>
-                lower.Contains("normal") || lower.Contains("_nrm") || lower.Contains("_nor") || lower.Contains("bump") ||
-                lower.Contains("rough") || lower.Contains("metal") || lower.Contains("_orm") || lower.Contains("_arm") ||
-                lower.Contains("_ao") || lower.Contains("occlusion") || lower.Contains("spec") || lower.Contains("mask") ||
-                lower.Contains("emiss") || lower.Contains("height") || lower.Contains("disp") || lower.Contains("opacity");
+            if (string.IsNullOrWhiteSpace(stem)) return true;
+            var tokens = TokenizeIdentifier(stem);
+            if (tokens.Count == 0) return true;
 
-            string nMat = Norm(matName);
-            string nMesh = Norm(meshName);
-            Texture2D best = null;
-            int bestScore = 0;
+            // Explicit color tokens override words like "mask" or "metal" in object names (e.g. "face_mask_albedo", "metal_armor_diffuse")
+            bool hasExplicitColorToken = false;
+            bool hasNonColorSuffixToken = false;
 
-            foreach (var tex in pool)
+            for (int i = 0; i < tokens.Count; i++)
             {
-                if (tex == null) continue;
-                string stem = Path.GetFileNameWithoutExtension(tex.ResourceName ?? "");
-                string lower = stem.ToLowerInvariant();
-                if (IsNonColorSuffix(lower)) continue;
-                string nTex = Norm(stem);
-                if (string.IsNullOrEmpty(nTex)) continue;
+                string tk = tokens[i];
+                bool isLastOrSecondLast = i >= tokens.Count - 2;
+                if (tk is "albedo" or "diffuse" or "diff" or "basecolor" or "color" or "col" or "bc" or "maintex" or "basemap" or "d" or "c" or "alb")
+                {
+                    if (tk.Length > 1 || i == tokens.Count - 1)
+                        hasExplicitColorToken = true;
+                }
+                else if (tk is "normal" or "normalmap" or "nrm" or "nor" or "norm" or "bump" or "rough" or "roughness" or "rgh" or
+                         "metallic" or "metalness" or "met" or "orm" or "arm" or "mrao" or "ao" or "occlusion" or "occ" or
+                         "specular" or "spec" or "gloss" or "glossiness" or "emissive" or "emission" or "emit" or "height" or
+                         "disp" or "displacement" or "opacity" or "alpha" or "trans" or "transparency" or "sss" or "ilm" or
+                         "shadow" or "shd" or "n" or "r" or "m")
+                {
+                    // Single-letter channel codes (n/r/m) only count at the very end; multi-letter map suffixes count near end
+                    if (tk.Length == 1)
+                    {
+                        if (i == tokens.Count - 1) hasNonColorSuffixToken = true;
+                    }
+                    else if (isLastOrSecondLast || tk is "normal" or "nrm" or "orm" or "arm" or "mrao" or "roughness" or "metallic" or "occlusion" or "emissive" or "opacity")
+                    {
+                        hasNonColorSuffixToken = true;
+                    }
+                }
+                else if (tk == "mask" && i == tokens.Count - 1)
+                {
+                    hasNonColorSuffixToken = true;
+                }
+                else if (tk == "metal" && i == tokens.Count - 1)
+                {
+                    hasNonColorSuffixToken = true;
+                }
+            }
+
+            if (hasExplicitColorToken) return false;
+            return hasNonColorSuffixToken;
+        }
+
+        private static ImageTexture TryMatchSiblingAlbedoFromIndex(
+            ExternalTextureIndex index,
+            string matName,
+            string origMatName,
+            string meshName,
+            bool allowSingleColorFallback,
+            out string matchedDiskPath)
+        {
+            matchedDiskPath = "";
+            if (index == null || index.Entries.Count == 0) return null;
+
+            string cMat = CompactAlphaNum(matName);
+            string cOrig = CompactAlphaNum(origMatName);
+            string cMesh = CompactAlphaNum(meshName);
+            string sMat = StripDccPrefix(cMat);
+            string sOrig = StripDccPrefix(cOrig);
+            string sMesh = StripDccPrefix(cMesh);
+
+            var matTokens = new HashSet<string>(
+                TokenizeIdentifier(matName)
+                    .Concat(TokenizeIdentifier(origMatName))
+                    .Where(t => t.Length >= 2 && t is not ("mat" or "material" or "mi" or "m" or "t" or "tex" or "default" or "standard" or "lambert" or "phong")),
+                StringComparer.OrdinalIgnoreCase);
+            var meshTokens = new HashSet<string>(
+                TokenizeIdentifier(meshName)
+                    .Where(t => t.Length >= 2 && t is not ("mesh" or "object" or "sm" or "sk" or "geo" or "model")),
+                StringComparer.OrdinalIgnoreCase);
+
+            ExternalTextureEntry bestEntry = null;
+            int bestScore = 0;
+            var colorCandidates = new List<ExternalTextureEntry>();
+
+            foreach (var entry in index.Entries)
+            {
+                if (IsNonColorTextureStem(entry.Stem)) continue;
+                colorCandidates.Add(entry);
+
+                string cTex = CompactAlphaNum(entry.Stem);
+                string sTex = StripDccPrefix(cTex);
+                if (string.IsNullOrEmpty(cTex)) continue;
 
                 int score = 0;
-                if (!string.IsNullOrEmpty(nMat) && nTex == nMat) score = 100;
-                else if (!string.IsNullOrEmpty(nMat) && (nTex.Contains(nMat) || nMat.Contains(nTex))) score = 70;
-                else if (!string.IsNullOrEmpty(nMesh) && nMesh.Length >= 3 && (nTex.Contains(nMesh) || nMesh.Contains(nTex))) score = 50;
+                if ((!string.IsNullOrEmpty(cOrig) && cTex == cOrig) || (!string.IsNullOrEmpty(cMat) && cTex == cMat))
+                    score = 110;
+                else if ((!string.IsNullOrEmpty(sOrig) && sOrig.Length >= 3 && sTex == sOrig) || (!string.IsNullOrEmpty(sMat) && sMat.Length >= 3 && sTex == sMat))
+                    score = 100;
+                else if ((!string.IsNullOrEmpty(sOrig) && sOrig.Length >= 3 && (sTex.Contains(sOrig) || sOrig.Contains(sTex))) ||
+                         (!string.IsNullOrEmpty(sMat) && sMat.Length >= 3 && (sTex.Contains(sMat) || sMat.Contains(sTex))))
+                    score = 75;
+                else if (!string.IsNullOrEmpty(sMesh) && sMesh.Length >= 3 && (sTex.Contains(sMesh) || sMesh.Contains(sTex)))
+                    score = 55;
 
-                if (score > 0 && (lower.Contains("albedo") || lower.Contains("diffuse") || lower.Contains("color") || lower.Contains("basecolor") || lower.Contains("_d") || lower.Contains("_c")))
+                // Token-overlap scoring (handles e.g. M_Hero_Body <-> T_Hero_Body_BaseColor)
+                if (score < 75)
+                {
+                    var texTokens = TokenizeIdentifier(entry.Stem);
+                    int matHits = 0;
+                    int meshHits = 0;
+                    foreach (string tk in texTokens)
+                    {
+                        if (tk.Length < 2) continue;
+                        if (matTokens.Contains(tk)) matHits++;
+                        if (meshTokens.Contains(tk)) meshHits++;
+                    }
+                    if (matHits > 0) score = Math.Max(score, 45 + matHits * 20);
+                    else if (meshHits > 0) score = Math.Max(score, 35 + meshHits * 15);
+                }
+
+                // Bonus for explicit albedo/diffuse/basecolor suffix + directory priority
+                string lowerStem = entry.Stem.ToLowerInvariant();
+                if (score > 0 && (lowerStem.Contains("albedo") || lowerStem.Contains("diffuse") || lowerStem.Contains("basecolor") ||
+                                  lowerStem.Contains("base_color") || lowerStem.Contains("color") || lowerStem.EndsWith("_d") ||
+                                  lowerStem.EndsWith("_c") || lowerStem.EndsWith("_bc") || lowerStem.EndsWith("_diff")))
+                {
                     score += 15;
+                }
+                if (score > 0)
+                {
+                    score += Math.Max(0, 6 - entry.Priority * 2);
+                }
 
                 if (score > bestScore)
                 {
                     bestScore = score;
-                    best = tex;
+                    bestEntry = entry;
                 }
             }
-            return bestScore >= 50 ? best : null;
+
+            if (bestEntry != null && bestScore >= 50)
+            {
+                var tex = index.LoadEntry(bestEntry);
+                if (tex != null)
+                {
+                    matchedDiskPath = bestEntry.FullPath;
+                    return tex;
+                }
+            }
+
+            // Single-color-texture fallback for single-material FBX models (e.g. tex_0.png / diffuse.png)
+            if (allowSingleColorFallback && colorCandidates.Count == 1)
+            {
+                var tex = index.LoadEntry(colorCandidates[0]);
+                if (tex != null)
+                {
+                    matchedDiskPath = colorCandidates[0].FullPath;
+                    return tex;
+                }
+            }
+
+            return null;
         }
 
-        private static List<Texture2D> CollectSiblingExternalTextures(Node3D sceneRoot)
+        private static ExternalTextureIndex BuildExternalTextureIndex(Node3D sceneRoot, IReadOnlyList<string> extraSearchDirs = null)
         {
-            var pool = new List<Texture2D>();
-            if (sceneRoot == null || !sceneRoot.HasMeta("ImportedSourceBaseDir")) return pool;
-            string baseDir = sceneRoot.GetMeta("ImportedSourceBaseDir").AsString();
-            if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir)) return pool;
+            var index = new ExternalTextureIndex();
+            string baseDir = (sceneRoot != null && sceneRoot.HasMeta("ImportedSourceBaseDir"))
+                ? sceneRoot.GetMeta("ImportedSourceBaseDir").AsString()
+                : "";
+            index.BaseDir = baseDir;
 
-            var searchDirs = new List<string> { baseDir };
-            // Autodesk FBX extracted-media sidecar folder (<modelName>.fbm)
-            if (sceneRoot.HasMeta("ImportedSourceFilePath"))
+            var searchRoots = new List<(string Dir, int Priority, int MaxDepth)>();
+            var addedRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            void AddRoot(string dir, int priority, int maxDepth)
             {
-                string srcFile = sceneRoot.GetMeta("ImportedSourceFilePath").AsString();
-                if (!string.IsNullOrEmpty(srcFile))
+                if (string.IsNullOrWhiteSpace(dir) || !Directory.Exists(dir)) return;
+                string full = Path.GetFullPath(dir);
+                if (addedRoots.Add(full))
+                    searchRoots.Add((full, priority, maxDepth));
+            }
+
+            // 0. User-supplied search directories (e.g. from "Locate Textures Folder...") get top priority
+            if (extraSearchDirs != null)
+            {
+                foreach (string d in extraSearchDirs) AddRoot(d, priority: 0, maxDepth: 3);
+            }
+
+            if (!string.IsNullOrEmpty(baseDir) && Directory.Exists(baseDir))
+            {
+                // 0. Exact Autodesk FBX extracted-media sidecar folder (<modelName>.fbm)
+                if (sceneRoot != null && sceneRoot.HasMeta("ImportedSourceFilePath"))
                 {
-                    string fbmDir = Path.Combine(baseDir, Path.GetFileNameWithoutExtension(srcFile) + ".fbm");
-                    if (Directory.Exists(fbmDir)) searchDirs.Insert(0, fbmDir);
+                    string srcFile = sceneRoot.GetMeta("ImportedSourceFilePath").AsString();
+                    if (!string.IsNullOrEmpty(srcFile))
+                    {
+                        AddRoot(Path.Combine(baseDir, Path.GetFileNameWithoutExtension(srcFile) + ".fbm"), priority: 0, maxDepth: 3);
+                    }
+                }
+
+                // 1. Any sibling *.fbm folder (handles renamed .fbx files!) and assigned_textures/
+                try
+                {
+                    foreach (string sub in Directory.EnumerateDirectories(baseDir))
+                    {
+                        string subName = Path.GetFileName(sub);
+                        if (subName.EndsWith(".fbm", StringComparison.OrdinalIgnoreCase) ||
+                            subName.Equals("assigned_textures", StringComparison.OrdinalIgnoreCase))
+                        {
+                            AddRoot(sub, priority: 1, maxDepth: 3);
+                        }
+                    }
+                }
+                catch { }
+
+                // 1. Base directory itself (depth 0 so we don't accidentally crawl huge unrelated sibling folders in Downloads)
+                AddRoot(baseDir, priority: 1, maxDepth: 0);
+
+                // 2. Common texture subdirectories inside baseDir (recursive up to depth 3)
+                string[] commonSubNames = { "textures", "tex", "maps", "materials", "images", "img", "skin", "skins", "texture" };
+                try
+                {
+                    foreach (string sub in Directory.EnumerateDirectories(baseDir))
+                    {
+                        string subName = Path.GetFileName(sub).ToLowerInvariant();
+                        if (commonSubNames.Contains(subName))
+                        {
+                            AddRoot(sub, priority: 2, maxDepth: 3);
+                        }
+                    }
+                }
+                catch { }
+
+                // 3. Parent directory's common texture subfolders (e.g. models/char.fbx + textures/body.png)
+                string parentDir = Path.GetDirectoryName(baseDir);
+                if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+                {
+                    string[] parentSubNames = { "textures", "tex", "maps", "materials", "images" };
+                    try
+                    {
+                        foreach (string sub in Directory.EnumerateDirectories(parentDir))
+                        {
+                            string subName = Path.GetFileName(sub).ToLowerInvariant();
+                            if (parentSubNames.Contains(subName))
+                            {
+                                AddRoot(sub, priority: 3, maxDepth: 2);
+                            }
+                        }
+                    }
+                    catch { }
                 }
             }
-            string texSub = Path.Combine(baseDir, "textures");
-            if (Directory.Exists(texSub)) searchDirs.Add(texSub);
-            string texCapSub = Path.Combine(baseDir, "Textures");
-            if (Directory.Exists(texCapSub) && !string.Equals(texSub, texCapSub, StringComparison.OrdinalIgnoreCase))
-                searchDirs.Add(texCapSub);
 
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (string dir in searchDirs)
+            var seenFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            const int MaxIndexedFiles = 128;
+
+            void ScanDir(string dir, int priority, int depthRemaining)
             {
+                if (index.Entries.Count >= MaxIndexedFiles) return;
                 try
                 {
                     foreach (string file in Directory.EnumerateFiles(dir))
                     {
-                        if (!seen.Add(file)) continue;
-                        string ext = Path.GetExtension(file).ToLowerInvariant();
-                        if (ext != ".png" && ext != ".tga" && ext != ".jpg" && ext != ".jpeg" && ext != ".webp") continue;
-                        if (pool.Count >= 48) break;
-                        var img = new Image();
-                        if (img.Load(file) == Error.Ok)
+                        if (index.Entries.Count >= MaxIndexedFiles) return;
+                        string full = Path.GetFullPath(file);
+                        if (!seenFiles.Add(full)) continue;
+                        string ext = Path.GetExtension(full);
+                        if (!SupportedExternalImageExts.Contains(ext)) continue;
+
+                        string rel = "";
+                        if (!string.IsNullOrEmpty(baseDir))
                         {
-                            var tex = ImageTexture.CreateFromImage(img);
-                            tex.ResourceName = Path.GetFileName(file);
-                            pool.Add(tex);
+                            try { rel = Path.GetRelativePath(baseDir, full).Replace('\\', '/'); } catch { }
+                        }
+
+                        index.Entries.Add(new ExternalTextureEntry
+                        {
+                            FullPath = full,
+                            FileName = Path.GetFileName(full),
+                            Stem = Path.GetFileNameWithoutExtension(full),
+                            RelativeFromBase = rel,
+                            Priority = priority
+                        });
+                    }
+
+                    if (depthRemaining > 0 && index.Entries.Count < MaxIndexedFiles)
+                    {
+                        foreach (string sub in Directory.EnumerateDirectories(dir))
+                        {
+                            if (index.Entries.Count >= MaxIndexedFiles) return;
+                            ScanDir(sub, priority, depthRemaining - 1);
                         }
                     }
                 }
                 catch { }
             }
-            return pool;
+
+            foreach (var (dir, priority, maxDepth) in searchRoots)
+            {
+                ScanDir(dir, priority, maxDepth);
+            }
+
+            return index;
         }
 
         /// <summary>

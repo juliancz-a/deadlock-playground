@@ -333,6 +333,8 @@ namespace DeadlockPlayground.UI
                 PerMeshBottomFlare = _perMeshBottomFlare.Count > 0 ? new Dictionary<string, float>(_perMeshBottomFlare, StringComparer.OrdinalIgnoreCase) : null,
                 PerMeshTopFlare = _perMeshTopFlare.Count > 0 ? new Dictionary<string, float>(_perMeshTopFlare, StringComparer.OrdinalIgnoreCase) : null,
                 PerMeshInflateMeters = _perMeshInflateMeters.Count > 0 ? new Dictionary<string, float>(_perMeshInflateMeters, StringComparer.OrdinalIgnoreCase) : null,
+                CustomMaterialAlbedoOverrides = _customMaterialAlbedoOverrides.Count > 0 ? new Dictionary<string, string>(_customMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase) : null,
+                ExtraTextureSearchDirs = _extraTextureSearchDirs.Count > 0 ? new List<string>(_extraTextureSearchDirs) : null,
                 ImportedMeshSculptDeltas = CloneImportedSculptDeltas(_importedSculptDeltas),
                 LandmarkPins = ((method == CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig ||
                                 (method == CustomModelAutoRigger.RiggingMethod.PartialBodyAutoRig && _partialBodyEngine == CustomModelAutoRigger.PartialBodyEngine.SemiBodyPins)) &&

@@ -26,6 +26,16 @@ namespace DeadlockPlayground.UI
         private LineEdit _txtImportedPartsSearch;
         private GridContainer _importedSubmeshGrid;
 
+        // FBX / External Missing Texture Recovery Banner & Overrides
+        private readonly Dictionary<string, string> _customMaterialAlbedoOverrides = new(StringComparer.OrdinalIgnoreCase);
+        private readonly List<string> _extraTextureSearchDirs = new();
+        private PanelContainer _boxMissingTexturesBanner;
+        private Label _lblMissingTexturesTitle;
+        private Label _lblMissingTexturesHints;
+        private VBoxContainer _boxMissingMaterialsList;
+        private Button _btnToggleAllMaterialAssign;
+        private bool _showAllMaterialsInTexRecovery;
+
         // Lazy-loaded Vanilla Game Model Donor Meshes
         private sealed class DonorMeshTransformState
         {
@@ -202,6 +212,12 @@ namespace DeadlockPlayground.UI
             };
             replaceModeBox.AddChild(_replaceModeCards);
             vBox.AddChild(replaceModeBox);
+
+            // =================================================================
+            // Missing / Unresolved FBX Textures Warning & Recovery Banner
+            // =================================================================
+            _boxMissingTexturesBanner = BuildMissingTexturesRecoveryBanner();
+            vBox.AddChild(_boxMissingTexturesBanner);
 
             // =================================================================
             // Section 1: Your model's parts (inside a dedicated scrollable box)
@@ -1603,6 +1619,300 @@ namespace DeadlockPlayground.UI
                     m.Visible = m.Name.ToString() == meshName;
                 }
             }
+        }
+
+        private PanelContainer BuildMissingTexturesRecoveryBanner()
+        {
+            var panel = new PanelContainer
+            {
+                Visible = false,
+                ThemeTypeVariation = "SubPanelContainer",
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+            };
+
+            var style = new StyleBoxFlat
+            {
+                BgColor = new Color(0.24f, 0.16f, 0.06f, 0.90f),
+                BorderColor = new Color(0.92f, 0.65f, 0.22f, 0.90f),
+                BorderWidthLeft = 2,
+                BorderWidthTop = 1,
+                BorderWidthRight = 1,
+                BorderWidthBottom = 1,
+                CornerRadiusTopLeft = 8,
+                CornerRadiusTopRight = 8,
+                CornerRadiusBottomLeft = 8,
+                CornerRadiusBottomRight = 8,
+                ContentMarginLeft = 10,
+                ContentMarginTop = 8,
+                ContentMarginRight = 10,
+                ContentMarginBottom = 8
+            };
+            panel.AddThemeStyleboxOverride("panel", style);
+
+            var col = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            col.AddThemeConstantOverride("separation", 6);
+            panel.AddChild(col);
+
+            _lblMissingTexturesTitle = new Label
+            {
+                Text = "⚠ Missing Textures Detected",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+            };
+            ImporterStyle.ApplyFontSize(_lblMissingTexturesTitle, ImporterStyle.FontBody);
+            _lblMissingTexturesTitle.AddThemeColorOverride("font_color", new Color(1.0f, 0.85f, 0.45f));
+            col.AddChild(_lblMissingTexturesTitle);
+
+            _lblMissingTexturesHints = new Label
+            {
+                Text = "",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+            };
+            ImporterStyle.ApplyHintStyle(_lblMissingTexturesHints);
+            col.AddChild(_lblMissingTexturesHints);
+
+            var actionRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            actionRow.AddThemeConstantOverride("h_separation", 6);
+            actionRow.AddThemeConstantOverride("v_separation", 4);
+
+            var btnLocateDir = new Button
+            {
+                Text = "Locate Textures Folder...",
+                ThemeTypeVariation = "ImporterPrimaryButton",
+                CustomMinimumSize = new Vector2(165, 32),
+                TooltipText = "Pick the folder containing this FBX/model's textures (scans recursively for PNG/TGA/JPG/BMP/DDS)."
+            };
+            ImporterStyle.ApplyFontSize(btnLocateDir, ImporterStyle.FontHint);
+            btnLocateDir.Pressed += OnLocateTexturesFolderPressed;
+            actionRow.AddChild(btnLocateDir);
+
+            _btnToggleAllMaterialAssign = new Button
+            {
+                Text = "Show All Materials",
+                ToggleMode = true,
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(130, 32),
+                TooltipText = "Show every material on this model so you can manually assign or replace any texture."
+            };
+            ImporterStyle.ApplyFontSize(_btnToggleAllMaterialAssign, ImporterStyle.FontHint);
+            _btnToggleAllMaterialAssign.Toggled += (on) =>
+            {
+                _showAllMaterialsInTexRecovery = on;
+                RefreshMissingTexturesBanner();
+            };
+            actionRow.AddChild(_btnToggleAllMaterialAssign);
+            col.AddChild(actionRow);
+
+            _boxMissingMaterialsList = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            _boxMissingMaterialsList.AddThemeConstantOverride("separation", 4);
+            col.AddChild(_boxMissingMaterialsList);
+
+            return panel;
+        }
+
+        private void RefreshMissingTexturesBanner()
+        {
+            if (_boxMissingTexturesBanner == null || !GodotObject.IsInstanceValid(_boxMissingTexturesBanner))
+                return;
+
+            var statuses = CustomModelAutoRigger.CollectImportedMaterialTextureStatuses(_liveImportedScene)
+                .Where(s => !s.IsOutlineShell)
+                .ToList();
+
+            var unresolved = statuses.Where(s => s.IsUnresolvedMissingAlbedo).ToList();
+            bool hasOverrides = _customMaterialAlbedoOverrides.Count > 0;
+            bool shouldShow = unresolved.Count > 0 || hasOverrides || _showAllMaterialsInTexRecovery;
+
+            _boxMissingTexturesBanner.Visible = shouldShow;
+            if (!shouldShow) return;
+
+            if (unresolved.Count > 0)
+            {
+                _lblMissingTexturesTitle.Text = $"⚠ {unresolved.Count} material(s) have missing textures (showing solid white)";
+                var hints = unresolved
+                    .Select(u => u.ExpectedTextureHint)
+                    .Where(h => !string.IsNullOrWhiteSpace(h))
+                    .Distinct(StringComparer.OrdinalIgnoreCase)
+                    .Take(5)
+                    .ToList();
+                bool hasPsdOrTif = hints.Any(h =>
+                    h.EndsWith(".psd", StringComparison.OrdinalIgnoreCase) ||
+                    h.EndsWith(".tif", StringComparison.OrdinalIgnoreCase) ||
+                    h.EndsWith(".tiff", StringComparison.OrdinalIgnoreCase));
+                string hintLine = hints.Count > 0
+                    ? $"Expected by FBX: {string.Join(", ", hints)}" + (hasPsdOrTif ? " (note: .psd/.tif must be converted to .png/.tga/.dds or assigned manually)" : "")
+                    : "Point to the folder with this model's image textures, or assign a texture per material below.";
+                _lblMissingTexturesHints.Text = hintLine;
+            }
+            else
+            {
+                _lblMissingTexturesTitle.Text = $"✓ All imported textures resolved ({_customMaterialAlbedoOverrides.Count} custom override(s))";
+                _lblMissingTexturesHints.Text = "You can adjust or clear assigned texture overrides below.";
+            }
+
+            if (_boxMissingMaterialsList == null) return;
+            foreach (Node ch in _boxMissingMaterialsList.GetChildren()) ch.QueueFree();
+
+            var rowsToShow = _showAllMaterialsInTexRecovery
+                ? statuses
+                : statuses.Where(s => s.IsUnresolvedMissingAlbedo || s.IsUserOverride || _customMaterialAlbedoOverrides.ContainsKey(s.UniqueMaterialName)).ToList();
+
+            foreach (var st in rowsToShow)
+            {
+                var captured = st;
+                var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+                row.AddThemeConstantOverride("separation", 6);
+
+                string badge = captured.IsUnresolvedMissingAlbedo
+                    ? "⚠"
+                    : (captured.IsUserOverride ? "★" : "✓");
+                string detail = captured.IsUserOverride
+                    ? $" [{System.IO.Path.GetFileName(captured.ResolvedSourcePath)}]"
+                    : (!string.IsNullOrWhiteSpace(captured.ExpectedTextureHint) && captured.IsUnresolvedMissingAlbedo
+                        ? $" (wants {captured.ExpectedTextureHint})"
+                        : "");
+
+                var lbl = new Label
+                {
+                    Text = $"{badge} {captured.UniqueMaterialName}{detail}",
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    ClipText = true,
+                    TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+                    TooltipText = $"Material: {captured.UniqueMaterialName}\nMesh: {captured.OwnerMeshName}\nExpected: {(string.IsNullOrEmpty(captured.ExpectedTextureHint) ? "(none)" : captured.ExpectedTextureHint)}\nResolved: {(string.IsNullOrEmpty(captured.ResolvedSourcePath) ? "(embedded / none)" : captured.ResolvedSourcePath)}"
+                };
+                ImporterStyle.ApplyHintStyle(lbl, wrap: false);
+                row.AddChild(lbl);
+
+                var btnAssign = new Button
+                {
+                    Text = "Assign...",
+                    ThemeTypeVariation = "ToolbarButton",
+                    CustomMinimumSize = new Vector2(76, 26),
+                    TooltipText = $"Choose an albedo/color image (.png, .tga, .jpg, .webp, .bmp, .dds) for material '{captured.UniqueMaterialName}'."
+                };
+                ImporterStyle.ApplyFontSize(btnAssign, ImporterStyle.FontHint);
+                btnAssign.Pressed += () => OnAssignTextureForMaterialPressed(captured.UniqueMaterialName);
+                row.AddChild(btnAssign);
+
+                if (_customMaterialAlbedoOverrides.ContainsKey(captured.UniqueMaterialName))
+                {
+                    var btnClear = new Button
+                    {
+                        Text = "✕",
+                        ThemeTypeVariation = "ToolbarButton",
+                        CustomMinimumSize = new Vector2(28, 26),
+                        TooltipText = "Clear manual texture override for this material"
+                    };
+                    ImporterStyle.ApplyFontSize(btnClear, ImporterStyle.FontHint);
+                    btnClear.Pressed += () =>
+                    {
+                        _customMaterialAlbedoOverrides.Remove(captured.UniqueMaterialName);
+                        ReapplyExternalTexturesAndRefreshPreview($"Cleared texture override for '{captured.UniqueMaterialName}'.");
+                    };
+                    row.AddChild(btnClear);
+                }
+
+                _boxMissingMaterialsList.AddChild(row);
+            }
+        }
+
+        private void OnLocateTexturesFolderPressed()
+        {
+            var dlg = new FileDialog
+            {
+                FileMode = FileDialog.FileModeEnum.OpenDir,
+                Access = FileDialog.AccessEnum.Filesystem,
+                Title = "Select Folder Containing Model Textures",
+                UseNativeDialog = true
+            };
+            if (!string.IsNullOrWhiteSpace(_filePath))
+            {
+                string dir = System.IO.Path.GetDirectoryName(_filePath);
+                if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
+                    dlg.CurrentDir = dir;
+            }
+            dlg.DirSelected += (dirPath) =>
+            {
+                if (!string.IsNullOrWhiteSpace(dirPath) && System.IO.Directory.Exists(dirPath))
+                {
+                    string full = System.IO.Path.GetFullPath(dirPath);
+                    if (!_extraTextureSearchDirs.Any(d => string.Equals(d, full, StringComparison.OrdinalIgnoreCase)))
+                        _extraTextureSearchDirs.Add(full);
+                    ReapplyExternalTexturesAndRefreshPreview($"Scanned textures folder '{System.IO.Path.GetFileName(full)}'.");
+                }
+                dlg.QueueFree();
+            };
+            dlg.Canceled += () => dlg.QueueFree();
+            AddChild(dlg);
+            dlg.PopupCentered(new Vector2I(720, 480));
+        }
+
+        private void OnAssignTextureForMaterialPressed(string uniqueMaterialName)
+        {
+            if (string.IsNullOrWhiteSpace(uniqueMaterialName)) return;
+            var dlg = new FileDialog
+            {
+                FileMode = FileDialog.FileModeEnum.OpenFile,
+                Access = FileDialog.AccessEnum.Filesystem,
+                Title = $"Assign Color Texture for '{uniqueMaterialName}'",
+                UseNativeDialog = true
+            };
+            dlg.AddFilter("*.png, *.tga, *.jpg, *.jpeg, *.webp, *.bmp, *.dds ; Texture Images");
+            dlg.AddFilter("*.png ; PNG Image");
+            dlg.AddFilter("*.tga ; TGA Image");
+            dlg.AddFilter("*.dds ; DirectDraw Surface (.dds)");
+            dlg.AddFilter("*.* ; All Files");
+            if (!string.IsNullOrWhiteSpace(_filePath))
+            {
+                string dir = System.IO.Path.GetDirectoryName(_filePath);
+                if (!string.IsNullOrEmpty(dir) && System.IO.Directory.Exists(dir))
+                    dlg.CurrentDir = dir;
+            }
+            dlg.FileSelected += (imgPath) =>
+            {
+                if (!string.IsNullOrWhiteSpace(imgPath) && System.IO.File.Exists(imgPath))
+                {
+                    _customMaterialAlbedoOverrides[uniqueMaterialName] = System.IO.Path.GetFullPath(imgPath);
+                    ReapplyExternalTexturesAndRefreshPreview($"Assigned '{System.IO.Path.GetFileName(imgPath)}' to '{uniqueMaterialName}'.");
+                }
+                dlg.QueueFree();
+            };
+            dlg.Canceled += () => dlg.QueueFree();
+            AddChild(dlg);
+            dlg.PopupCentered(new Vector2I(720, 480));
+        }
+
+        private void ReapplyExternalTexturesAndRefreshPreview(string statusPrefix = null)
+        {
+            if (_liveImportedScene != null && GodotObject.IsInstanceValid(_liveImportedScene))
+            {
+                CustomModelAutoRigger.SanitizeImportedModelMaterials(
+                    _liveImportedScene,
+                    _submeshIsOutlineShell,
+                    _customMaterialAlbedoOverrides,
+                    _extraTextureSearchDirs,
+                    forceRescanMissing: true);
+            }
+            if (_previewModelInstance != null && GodotObject.IsInstanceValid(_previewModelInstance) && !ReferenceEquals(_previewModelInstance, _liveImportedScene))
+            {
+                CustomModelAutoRigger.SanitizeImportedModelMaterials(
+                    _previewModelInstance,
+                    _submeshIsOutlineShell,
+                    _customMaterialAlbedoOverrides,
+                    _extraTextureSearchDirs,
+                    forceRescanMissing: true);
+            }
+
+            RefreshMissingTexturesBanner();
+            ExecuteLiveRigUpdate();
+
+            int stillMissing = CustomModelAutoRigger.CollectImportedMaterialTextureStatuses(_liveImportedScene)
+                .Count(s => !s.IsOutlineShell && s.IsUnresolvedMissingAlbedo);
+            string msg = !string.IsNullOrEmpty(statusPrefix)
+                ? $"{statusPrefix} ({(stillMissing == 0 ? "all textures resolved" : $"{stillMissing} still missing")})"
+                : (stillMissing == 0 ? "All model textures resolved." : $"{stillMissing} material(s) still missing textures.");
+            SetBottomStatus(msg, stillMissing == 0 ? StatusTone.Success : StatusTone.Warning);
         }
     }
 }

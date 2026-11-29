@@ -319,6 +319,10 @@ namespace DeadlockPlayground.UI
             }
             else
             {
+                _customMaterialAlbedoOverrides.Clear();
+                _extraTextureSearchDirs.Clear();
+                _showAllMaterialsInTexRecovery = false;
+                _btnToggleAllMaterialAssign?.SetPressedNoSignal(false);
                 _customSkinOverrides.Clear();
                 _baselineSkinOverrides.Clear();
                 _weightUndoStack.Clear();
@@ -376,6 +380,7 @@ namespace DeadlockPlayground.UI
                     if (_rightTabs != null) _rightTabs.CurrentTab = 0;
                     SnapAccessoryToSelectedBone();
                     SelectGizmoTargetById(3);
+                    RefreshMissingTexturesBanner();
                     return;
                 }
 
@@ -394,6 +399,7 @@ namespace DeadlockPlayground.UI
                 UpdateTab2SectionVisibility();
             }
 
+            RefreshMissingTexturesBanner();
             RefreshPresetsDropdown();
             UpdateFooterMemoryIndicator();
         }
@@ -768,11 +774,49 @@ namespace DeadlockPlayground.UI
                 }
             }
 
+            _customMaterialAlbedoOverrides.Clear();
+            if (options.CustomMaterialAlbedoOverrides != null)
+            {
+                foreach (var (mk, mp) in options.CustomMaterialAlbedoOverrides)
+                {
+                    if (!string.IsNullOrWhiteSpace(mk) && !string.IsNullOrWhiteSpace(mp))
+                        _customMaterialAlbedoOverrides[mk] = mp;
+                }
+            }
+            _extraTextureSearchDirs.Clear();
+            if (options.ExtraTextureSearchDirs != null)
+            {
+                foreach (string d in options.ExtraTextureSearchDirs)
+                {
+                    if (!string.IsNullOrWhiteSpace(d)) _extraTextureSearchDirs.Add(d);
+                }
+            }
+            if ((_customMaterialAlbedoOverrides.Count > 0 || _extraTextureSearchDirs.Count > 0) &&
+                _liveImportedScene != null && GodotObject.IsInstanceValid(_liveImportedScene))
+            {
+                CustomModelAutoRigger.SanitizeImportedModelMaterials(
+                    _liveImportedScene,
+                    _submeshIsOutlineShell,
+                    _customMaterialAlbedoOverrides,
+                    _extraTextureSearchDirs,
+                    forceRescanMissing: true);
+                if (_previewModelInstance != null && GodotObject.IsInstanceValid(_previewModelInstance) && !ReferenceEquals(_previewModelInstance, _liveImportedScene))
+                {
+                    CustomModelAutoRigger.SanitizeImportedModelMaterials(
+                        _previewModelInstance,
+                        _submeshIsOutlineShell,
+                        _customMaterialAlbedoOverrides,
+                        _extraTextureSearchDirs,
+                        forceRescanMissing: true);
+                }
+            }
+
             RefreshClothingChainsPanel();
             RefreshBodyCollidersPanel();
             RefreshDisabledBonesList();
             UpdateBoneMappingValidationBadges();
             ApplyBoneMappingFilter();
+            RefreshMissingTexturesBanner();
             RefreshBoneTabDiffSummary();
 
             // 4. Restore Replace Mode

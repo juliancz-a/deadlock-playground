@@ -222,6 +222,10 @@ namespace DeadlockPlayground.Importer
             public Dictionary<string, float> PerMeshTopFlare { get; set; } = null;
             public Dictionary<string, float> PerMeshInflateMeters { get; set; } = null;
             public Dictionary<string, Dictionary<int, Vector3>> ImportedMeshSculptDeltas { get; set; } = null;
+
+            // --- FBX / External Texture Recovery & Manual Albedo Overrides ---
+            public Dictionary<string, string> CustomMaterialAlbedoOverrides { get; set; } = null;
+            public List<string> ExtraTextureSearchDirs { get; set; } = null;
         }
 
         public static float ComputeHeroHeight(Skeleton3D heroSkeleton)
@@ -1393,8 +1397,15 @@ namespace DeadlockPlayground.Importer
                     heroSkeleton, customSkin, options.BoneChains, out addedSyntheticBoneCount);
             }
 
-            // Ensure unlit/emissive materials and outline shell metadata are sanitized on the imported scene
-            SanitizeImportedModelMaterials(importedScene, options.SubmeshIsOutlineShell);
+            // Ensure unlit/emissive materials, FBX texture recovery/overrides, and outline shell metadata are sanitized on the imported scene
+            bool hasTexRecovery = (options.CustomMaterialAlbedoOverrides != null && options.CustomMaterialAlbedoOverrides.Count > 0) ||
+                                  (options.ExtraTextureSearchDirs != null && options.ExtraTextureSearchDirs.Count > 0);
+            SanitizeImportedModelMaterials(
+                importedScene,
+                options.SubmeshIsOutlineShell,
+                options.CustomMaterialAlbedoOverrides,
+                options.ExtraTextureSearchDirs,
+                forceRescanMissing: hasTexRecovery);
 
             var allImportedMeshes = CollectMeshes(importedScene);
             var importedMeshes = options.IncludedImportedSubmeshNames != null && options.IncludedImportedSubmeshNames.Count > 0

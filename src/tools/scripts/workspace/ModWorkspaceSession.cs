@@ -396,6 +396,12 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("imported_mesh_sculpt_deltas")]
         public Dictionary<string, WorkspaceHeroSculptEntry> ImportedMeshSculptDeltas { get; set; } = new();
 
+        [JsonPropertyName("custom_material_albedo_overrides")]
+        public Dictionary<string, string> CustomMaterialAlbedoOverrides { get; set; } = new();
+
+        [JsonPropertyName("extra_texture_search_dirs")]
+        public List<string> ExtraTextureSearchDirs { get; set; } = new();
+
         public static WorkspaceCustomModelEntry FromRiggingOptions(
             string relativeModelPath,
             string originalFileName,
@@ -496,7 +502,9 @@ namespace DeadlockPlayground.Workspace
                     : new(),
                 PerMeshBottomFlare = o.PerMeshBottomFlare != null ? new Dictionary<string, float>(o.PerMeshBottomFlare) : new(),
                 PerMeshTopFlare = o.PerMeshTopFlare != null ? new Dictionary<string, float>(o.PerMeshTopFlare) : new(),
-                PerMeshInflateMeters = o.PerMeshInflateMeters != null ? new Dictionary<string, float>(o.PerMeshInflateMeters) : new()
+                PerMeshInflateMeters = o.PerMeshInflateMeters != null ? new Dictionary<string, float>(o.PerMeshInflateMeters) : new(),
+                CustomMaterialAlbedoOverrides = o.CustomMaterialAlbedoOverrides != null ? new Dictionary<string, string>(o.CustomMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase) : new(),
+                ExtraTextureSearchDirs = o.ExtraTextureSearchDirs != null ? new List<string>(o.ExtraTextureSearchDirs) : new()
             };
 
             if (o.ImportedMeshSculptDeltas != null && o.ImportedMeshSculptDeltas.Count > 0)
@@ -1086,6 +1094,14 @@ namespace DeadlockPlayground.Workspace
                     }
                     o.ImportedMeshSculptDeltas[kv.Key] = map;
                 }
+            }
+            if (CustomMaterialAlbedoOverrides != null && CustomMaterialAlbedoOverrides.Count > 0)
+            {
+                o.CustomMaterialAlbedoOverrides = new Dictionary<string, string>(CustomMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase);
+            }
+            if (ExtraTextureSearchDirs != null && ExtraTextureSearchDirs.Count > 0)
+            {
+                o.ExtraTextureSearchDirs = new List<string>(ExtraTextureSearchDirs);
             }
             if (BodyCollisionCapsules != null)
             {
@@ -2692,62 +2708,156 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
             catch { return false; }
         }
 
-        private static void StageModelFileWithDependencies(string sourceModelFilePath, string destDir, string stagedFileName)
+        public static Dictionary<string, string> StageModelFileWithDependencies(
+            string sourceModelFilePath,
+            string destDir,
+            string stagedFileName,
+            DeadlockPlayground.Importer.CustomModelAutoRigger.RiggingOptions options = null)
         {
             Directory.CreateDirectory(destDir);
             string destDiskPath = Path.Combine(destDir, stagedFileName);
+            var stagedAlbedoOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             if (!string.Equals(Path.GetFullPath(sourceModelFilePath), Path.GetFullPath(destDiskPath), StringComparison.OrdinalIgnoreCase))
             {
                 File.Copy(sourceModelFilePath, destDiskPath, overwrite: true);
             }
 
+            // Stage user-assigned per-material albedo overrides into destDir/assigned_textures/ for portable .dpp archives
+            if (options?.CustomMaterialAlbedoOverrides != null && options.CustomMaterialAlbedoOverrides.Count > 0)
+            {
+                string srcBase = Path.GetDirectoryName(sourceModelFilePath) ?? "";
+                string assignedDir = Path.Combine(destDir, "assigned_textures");
+                int idx = 0;
+                foreach (var (matKey, rawPath) in options.CustomMaterialAlbedoOverrides)
+                {
+                    if (string.IsNullOrWhiteSpace(matKey) || string.IsNullOrWhiteSpace(rawPath)) continue;
+                    string resolved = rawPath;
+                    if (!File.Exists(resolved) && !Path.IsPathRooted(resolved) && !string.IsNullOrEmpty(srcBase))
+                        resolved = Path.Combine(srcBase, resolved.Replace('/', Path.DirectorySeparatorChar));
+                    if (!File.Exists(resolved))
+                    {
+                        stagedAlbedoOverrides[matKey] = rawPath;
+                        continue;
+                    }
+                    try
+                    {
+                        Directory.CreateDirectory(assignedDir);
+                        string safeKey = new string(matKey.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
+                        if (safeKey.Length > 32) safeKey = safeKey[..32];
+                        string outName = $"{idx++}_{safeKey}_{Path.GetFileName(resolved)}";
+                        string target = Path.Combine(assignedDir, outName);
+                        if (!string.Equals(Path.GetFullPath(resolved), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                            File.Copy(resolved, target, overwrite: true);
+                        stagedAlbedoOverrides[matKey] = $"assigned_textures/{outName}";
+                    }
+                    catch
+                    {
+                        stagedAlbedoOverrides[matKey] = rawPath;
+                    }
+                }
+            }
+
             bool isGltf = sourceModelFilePath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase) && !IsBinaryGlbFile(sourceModelFilePath);
             bool isFbx = sourceModelFilePath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
             if (!isGltf && !isFbx)
-                return;
+                return stagedAlbedoOverrides;
 
             string srcDir = Path.GetDirectoryName(sourceModelFilePath);
             if (string.IsNullOrEmpty(srcDir) || !Directory.Exists(srcDir))
-                return;
+                return stagedAlbedoOverrides;
 
             if (isFbx)
             {
-                // Bundle external FBX texture sidecars (<model>.fbm, textures/, Textures/, and sibling image files)
-                // so saved .dpp projects remain 100% self-contained and never turn white on reload.
+                // Bundle external FBX texture sidecars recursively (<model>.fbm, any *.fbm, textures/tex/maps/materials/images,
+                // parent ../textures, sibling image files, and user-picked ExtraTextureSearchDirs) so saved .dpp projects
+                // remain 100% self-contained and never turn white on reload.
                 try
                 {
                     var imgExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                        { ".png", ".tga", ".jpg", ".jpeg", ".webp", ".bmp", ".dds" };
+                        { ".png", ".tga", ".jpg", ".jpeg", ".webp", ".bmp", ".dds", ".ktx", ".exr" };
 
-                    void CopyImageDir(string srcSubDir, string destSubDir, int maxFiles)
+                    void CopyImageTree(string srcSubDir, string destSubDir, int maxDepth, ref int budget)
                     {
-                        if (!Directory.Exists(srcSubDir)) return;
-                        int copied = 0;
-                        foreach (string file in Directory.EnumerateFiles(srcSubDir))
+                        if (budget <= 0 || !Directory.Exists(srcSubDir)) return;
+                        try
                         {
-                            if (copied >= maxFiles) break;
-                            if (!imgExts.Contains(Path.GetExtension(file))) continue;
-                            Directory.CreateDirectory(destSubDir);
-                            string target = Path.Combine(destSubDir, Path.GetFileName(file));
-                            if (!string.Equals(Path.GetFullPath(file), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
-                                File.Copy(file, target, overwrite: true);
-                            copied++;
+                            foreach (string file in Directory.EnumerateFiles(srcSubDir))
+                            {
+                                if (budget <= 0) return;
+                                if (!imgExts.Contains(Path.GetExtension(file))) continue;
+                                Directory.CreateDirectory(destSubDir);
+                                string target = Path.Combine(destSubDir, Path.GetFileName(file));
+                                if (!string.Equals(Path.GetFullPath(file), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                                    File.Copy(file, target, overwrite: true);
+                                budget--;
+                            }
+                            if (maxDepth > 0 && budget > 0)
+                            {
+                                foreach (string sub in Directory.EnumerateDirectories(srcSubDir))
+                                {
+                                    if (budget <= 0) return;
+                                    CopyImageTree(sub, Path.Combine(destSubDir, Path.GetFileName(sub)), maxDepth - 1, ref budget);
+                                }
+                            }
                         }
+                        catch { }
                     }
 
                     string srcStem = Path.GetFileNameWithoutExtension(sourceModelFilePath);
                     string stagedStem = Path.GetFileNameWithoutExtension(stagedFileName);
-                    CopyImageDir(Path.Combine(srcDir, srcStem + ".fbm"), Path.Combine(destDir, stagedStem + ".fbm"), 48);
-                    CopyImageDir(Path.Combine(srcDir, "textures"), Path.Combine(destDir, "textures"), 48);
-                    CopyImageDir(Path.Combine(srcDir, "Textures"), Path.Combine(destDir, "Textures"), 48);
-                    CopyImageDir(srcDir, destDir, 32);
+                    string stagedFbmDir = Path.Combine(destDir, stagedStem + ".fbm");
+                    string stagedTexDir = Path.Combine(destDir, "textures");
+
+                    int fbmBudget = 96;
+                    CopyImageTree(Path.Combine(srcDir, srcStem + ".fbm"), stagedFbmDir, maxDepth: 3, ref fbmBudget);
+                    foreach (string sub in Directory.EnumerateDirectories(srcDir))
+                    {
+                        string subName = Path.GetFileName(sub);
+                        if (subName.EndsWith(".fbm", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(subName, srcStem + ".fbm", StringComparison.OrdinalIgnoreCase))
+                        {
+                            CopyImageTree(sub, stagedFbmDir, maxDepth: 3, ref fbmBudget);
+                        }
+                    }
+
+                    int texBudget = 128;
+                    string[] commonSubNames = { "textures", "tex", "maps", "materials", "images", "img", "skin", "skins", "texture" };
+                    foreach (string sub in Directory.EnumerateDirectories(srcDir))
+                    {
+                        if (commonSubNames.Contains(Path.GetFileName(sub).ToLowerInvariant()))
+                            CopyImageTree(sub, stagedTexDir, maxDepth: 3, ref texBudget);
+                    }
+
+                    string parentDir = Path.GetDirectoryName(srcDir);
+                    if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+                    {
+                        string[] parentSubNames = { "textures", "tex", "maps", "materials", "images" };
+                        foreach (string sub in Directory.EnumerateDirectories(parentDir))
+                        {
+                            if (parentSubNames.Contains(Path.GetFileName(sub).ToLowerInvariant()))
+                                CopyImageTree(sub, stagedTexDir, maxDepth: 2, ref texBudget);
+                        }
+                    }
+
+                    if (options?.ExtraTextureSearchDirs != null)
+                    {
+                        int extraIdx = 0;
+                        foreach (string extraDir in options.ExtraTextureSearchDirs)
+                        {
+                            if (!string.IsNullOrWhiteSpace(extraDir) && Directory.Exists(extraDir))
+                                CopyImageTree(extraDir, Path.Combine(stagedTexDir, $"extra_{extraIdx++}"), maxDepth: 3, ref texBudget);
+                        }
+                    }
+
+                    int flatBudget = 48;
+                    CopyImageTree(srcDir, destDir, maxDepth: 0, ref flatBudget);
                 }
                 catch (Exception ex)
                 {
                     GD.PrintErr($"[ModWorkspaceSession] Warning copying external .fbx textures for '{sourceModelFilePath}': {ex.Message}");
                 }
-                return;
+                return stagedAlbedoOverrides;
             }
 
             try
@@ -2795,6 +2905,7 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
             {
                 GD.PrintErr($"[ModWorkspaceSession] Warning copying external .gltf dependencies for '{sourceModelFilePath}': {ex.Message}");
             }
+            return stagedAlbedoOverrides;
         }
 
         /// <summary>
@@ -2869,15 +2980,17 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                     cleanLeaf = cleanLeaf[(safeHero.Length + 1)..];
                 string stagedFileName = $"{safeHero}_{cleanLeaf}";
 
-                // Multi-file .gltf and .fbx scenes get a dedicated per-hero subfolder so external scene.bin / textures never collide.
+                // Multi-file .gltf, .fbx, or models with user-assigned texture overrides get a dedicated per-hero subfolder so external files never collide.
+                bool hasAssignedOverrides = options?.CustomMaterialAlbedoOverrides != null && options.CustomMaterialAlbedoOverrides.Count > 0;
                 bool needsSubfolder = sourceModelFilePath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase) ||
-                                      sourceModelFilePath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
+                                      sourceModelFilePath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase) ||
+                                      hasAssignedOverrides;
                 string destDir = needsSubfolder ? Path.Combine(CustomModelsDir, $"{safeHero}_model") : CustomModelsDir;
                 string relPath = needsSubfolder
                     ? Path.Combine("custom_models", $"{safeHero}_model", stagedFileName).Replace('\\', '/')
                     : Path.Combine("custom_models", stagedFileName).Replace('\\', '/');
 
-                StageModelFileWithDependencies(sourceModelFilePath, destDir, stagedFileName);
+                var stagedOverrides = StageModelFileWithDependencies(sourceModelFilePath, destDir, stagedFileName, options);
 
                 if (!Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry == null)
                 {
@@ -2890,6 +3003,8 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 }
 
                 heroEntry.CustomModel = WorkspaceCustomModelEntry.FromRiggingOptions(relPath, cleanLeaf, options);
+                if (stagedOverrides != null && stagedOverrides.Count > 0)
+                    heroEntry.CustomModel.CustomMaterialAlbedoOverrides = stagedOverrides;
                 heroEntry.CustomModel.SlotId = "";
                 Manifest.LastActiveHeroId = heroId;
                 Manifest.LastActiveAssetType = "CustomModel";
@@ -2930,7 +3045,7 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 string stagedFileName = $"{safeHero}_{origFileName}";
                 string relPath = Path.Combine("custom_models", "accessories", slotId, stagedFileName).Replace('\\', '/');
 
-                StageModelFileWithDependencies(sourceModelFilePath, accDir, stagedFileName);
+                var stagedAccOverrides = StageModelFileWithDependencies(sourceModelFilePath, accDir, stagedFileName, options);
 
                 if (!Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry == null)
                 {
@@ -2944,6 +3059,8 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
 
                 heroEntry.Accessories ??= new List<WorkspaceAccessoryEntry>();
                 var modelCfg = WorkspaceCustomModelEntry.FromRiggingOptions(relPath, origFileName, options);
+                if (stagedAccOverrides != null && stagedAccOverrides.Count > 0)
+                    modelCfg.CustomMaterialAlbedoOverrides = stagedAccOverrides;
                 modelCfg.SlotId = slotId;
                 modelCfg.AccessoryName = accessoryDisplayName ?? Path.GetFileNameWithoutExtension(origFileName);
 
