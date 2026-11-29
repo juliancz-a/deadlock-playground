@@ -307,9 +307,11 @@ namespace DeadlockPlayground.UI
                     if (_gizmoDummyTarget != null && GodotObject.IsInstanceValid(_gizmoDummyTarget))
                         _previewGizmo.Deselect(_gizmoDummyTarget);
                 }
-                if (_pinsDirtyNeedsRigRebuild || _previewRiggedContainer == null || !GodotObject.IsInstanceValid(_previewRiggedContainer))
+                bool hasClothSubdiv = HasAnyClothSubdivisionEnabled();
+                if (hasClothSubdiv || _pinsDirtyNeedsRigRebuild || _previewRiggedContainer == null || !GodotObject.IsInstanceValid(_previewRiggedContainer))
                 {
                     ExecuteLiveRigUpdate();
+                    SetPreviewPhysicsPausedForWeightPaint(true);
                 }
                 else
                 {
@@ -338,9 +340,22 @@ namespace DeadlockPlayground.UI
                     CustomWeightPaintEditor.RefreshSurfaceHeatmap(s, -1, -1, false, null);
                 }
                 _paintSurfaces.Clear();
+                if (HasAnyClothSubdivisionEnabled())
+                {
+                    ExecuteLiveRigUpdate();
+                }
                 UpdateGizmoTargetTransform();
             }
             ApplyLandmarkPreviewState();
+        }
+
+        private bool HasAnyClothSubdivisionEnabled()
+        {
+            return _boneChains.Any(c =>
+                c != null &&
+                c.Policy == ChainPolicy.PreservePhysicsChain &&
+                c.Simulation == SimulationKind.ProxyCloth &&
+                c.ClothSubdivisionLevel > 1);
         }
 
         private void BuildWeightPaintViewportHud(Control viewportPanel)
@@ -409,6 +424,16 @@ namespace DeadlockPlayground.UI
             };
             btnSmoothAll.Pressed += OnSmoothAllActiveBonePressed;
             row1.AddChild(btnSmoothAll);
+
+            var btnBlendSkirt = new Button
+            {
+                Text = "Cloth → Limbs",
+                CustomMinimumSize = new Vector2(104, 24),
+                ThemeTypeVariation = "ToolbarButton",
+                TooltipText = "Smoothly blends cloth-weighted vertices onto the nearest body/limb bone (leg_upper_L/R) using the skeleton's real bone span and current brush Strength (undoable)."
+            };
+            btnBlendSkirt.Pressed += OnBlendSkirtToThighsPressed;
+            row1.AddChild(btnBlendSkirt);
 
             _hudBtnUndo = new Button { Text = "Undo", CustomMinimumSize = new Vector2(54, 24), ThemeTypeVariation = "ToolbarButton", Disabled = true };
             _hudBtnUndo.Pressed += OnWeightUndoPressed;
@@ -684,6 +709,169 @@ namespace DeadlockPlayground.UI
                 CommitPaintSurfaceOverrides();
                 RefreshWeightPaintHeatmap();
                 SetBottomStatus($"Smoothed weights for '{boneName}' across all vertices.", StatusTone.Success);
+            }
+        }
+
+        private void OnBlendSkirtToThighsPressed()
+        {
+            if (!HasValidPaintSurfaces() || _previewHeroSkeleton == null) return;
+            var skin = _paintSurfaces[0].MeshInstance?.Skin;
+            if (skin == null) return;
+
+            int pelvisIdx = _previewHeroSkeleton.FindBone("pelvis");
+            int hipLIdx = _previewHeroSkeleton.FindBone("leg_upper_L");
+            int hipRIdx = _previewHeroSkeleton.FindBone("leg_upper_R");
+            int kneeLIdx = _previewHeroSkeleton.FindBone("leg_lower_L");
+            int kneeRIdx = _previewHeroSkeleton.FindBone("leg_lower_R");
+            if (hipLIdx < 0 || hipRIdx < 0 || kneeLIdx < 0 || kneeRIdx < 0)
+            {
+                SetBottomStatus("Could not locate leg_upper / leg_lower bones on hero skeleton.", StatusTone.Warning);
+                return;
+            }
+
+            // Derive all vertical & lateral bounds strictly from the hero skeleton's real rest transforms (no hardcoded heights)
+            Vector3 hipLPos = _previewHeroSkeleton.GetBoneGlobalRest(hipLIdx).Origin;
+            Vector3 hipRPos = _previewHeroSkeleton.GetBoneGlobalRest(hipRIdx).Origin;
+            Vector3 kneeLPos = _previewHeroSkeleton.GetBoneGlobalRest(kneeLIdx).Origin;
+            Vector3 kneeRPos = _previewHeroSkeleton.GetBoneGlobalRest(kneeRIdx).Origin;
+            Vector3 pelvisPos = pelvisIdx >= 0 ? _previewHeroSkeleton.GetBoneGlobalRest(pelvisIdx).Origin : (hipLPos + hipRPos) * 0.5f;
+
+            float topY = Mathf.Max(pelvisPos.Y, (hipLPos.Y + hipRPos.Y) * 0.5f);
+            float botY = (kneeLPos.Y + kneeRPos.Y) * 0.5f;
+            float spanY = Mathf.Max(0.05f, topY - botY);
+            float midX = (hipLPos.X + hipRPos.X) * 0.5f;
+            float halfHipSpacing = Mathf.Max(0.02f, Mathf.Abs(hipLPos.X - hipRPos.X) * 0.5f);
+            float signL = hipLPos.X >= hipRPos.X ? 1f : -1f;
+
+            int bindL = CustomModelAutoRigger.GetOrAddSkinBindIndex(skin, _previewHeroSkeleton, hipLIdx);
+            int bindR = CustomModelAutoRigger.GetOrAddSkinBindIndex(skin, _previewHeroSkeleton, hipRIdx);
+            if (bindL < 0 || bindR < 0) return;
+
+            // Collect skin bind indices belonging to skirt/dress/coat cloth chains (or currently selected physics chain)
+            var skirtBindIndices = new HashSet<int>();
+            var candidateChains = new List<BoneChainDef>();
+            if (_boneChains != null)
+            {
+                foreach (var ch in _boneChains)
+                {
+                    if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain) continue;
+                    string anchor = (ch.AnchorHeroBone ?? "").ToLowerInvariant();
+                    string preset = (ch.PresetId ?? "").ToLowerInvariant();
+                    string root = (ch.RootSourceBone ?? ch.Name ?? "").ToLowerInvariant();
+                    if (anchor == "pelvis" || anchor == "spine_0" ||
+                        preset.Contains("skirt") || preset.Contains("dress") || preset.Contains("coat") ||
+                        root.Contains("skirt") || root.Contains("dress") || root.Contains("coat"))
+                    {
+                        candidateChains.Add(ch);
+                    }
+                }
+            }
+            if (candidateChains.Count == 0 && _selectedChain != null && _selectedChain.Policy == ChainPolicy.PreservePhysicsChain)
+                candidateChains.Add(_selectedChain);
+
+            foreach (var ch in candidateChains)
+            {
+                var bNames = GetActiveChainBoneNames(ch);
+                for (int k = 0; k < bNames.Count; k++)
+                {
+                    string app = (ch.AppendedHeroBoneNames != null && k < ch.AppendedHeroBoneNames.Count) ? ch.AppendedHeroBoneNames[k] : bNames[k];
+                    int sIdx = _previewHeroSkeleton.FindBone(app);
+                    if (sIdx < 0) sIdx = _previewHeroSkeleton.FindBone(bNames[k]);
+                    if (sIdx < 0) continue;
+                    for (int bi = 0; bi < skin.GetBindCount(); bi++)
+                    {
+                        if (skin.GetBindBone(bi) == sIdx || string.Equals(skin.GetBindName(bi), _previewHeroSkeleton.GetBoneName(sIdx), StringComparison.OrdinalIgnoreCase))
+                        {
+                            skirtBindIndices.Add(bi);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (skirtBindIndices.Count == 0)
+            {
+                SetBottomStatus("No active skirt/dress/coat physics chains found to blend.", StatusTone.Warning);
+                return;
+            }
+
+            float maxBlend = Mathf.Clamp((float)(_sliderPaintStrength?.Value ?? 0.40), 0.05f, 0.85f);
+            var snap = CustomWeightPaintEditor.CaptureHistoryEntry(_paintSurfaces, $"Blend Skirt → Thighs ({maxBlend * 100f:F0}%)");
+            int modifiedVerts = 0;
+            var wMap = new Dictionary<int, float>(6);
+
+            foreach (var surf in _paintSurfaces)
+            {
+                if (surf?.RestVerts == null || surf.SkinBones == null || surf.Weights == null) continue;
+                int vCount = surf.RestVerts.Length;
+                for (int v = 0; v < vCount; v++)
+                {
+                    Vector3 p = surf.RestVerts[v];
+                    if (p.Y > topY || p.Y < botY) continue;
+
+                    float skirtWeightSum = 0f;
+                    int b0 = v * 4;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (skirtBindIndices.Contains(surf.SkinBones[b0 + k]))
+                            skirtWeightSum += surf.Weights[b0 + k];
+                    }
+                    if (skirtWeightSum < 0.05f) continue;
+
+                    // Smooth vertical bell: 0 at waist (topY), peak at upper thigh, 0 at knee (botY)
+                    float uY = Mathf.Clamp((topY - p.Y) / spanY, 0f, 1f);
+                    float bell = Mathf.Sin(uY * Mathf.Pi);
+                    float blendFrac = maxBlend * bell;
+                    if (blendFrac < 0.01f) continue;
+
+                    // Smooth L/R split derived from real hero hip spacing
+                    float relX = (p.X - midX) * signL;
+                    float fracL = Mathf.Clamp(0.5f + relX / (halfHipSpacing * 1.4f), 0f, 1f);
+                    float fracR = 1f - fracL;
+
+                    wMap.Clear();
+                    for (int k = 0; k < 4; k++)
+                    {
+                        float w = surf.Weights[b0 + k];
+                        if (w <= 1e-5f) continue;
+                        int bi = surf.SkinBones[b0 + k];
+                        wMap[bi] = wMap.GetValueOrDefault(bi, 0f) + w * (1f - blendFrac);
+                    }
+                    if (fracL > 0.01f) wMap[bindL] = wMap.GetValueOrDefault(bindL, 0f) + blendFrac * fracL;
+                    if (fracR > 0.01f) wMap[bindR] = wMap.GetValueOrDefault(bindR, 0f) + blendFrac * fracR;
+
+                    var top4 = wMap.OrderByDescending(kv => kv.Value).Take(4).ToList();
+                    float sum = top4.Sum(kv => kv.Value);
+                    if (sum <= 1e-6f) continue;
+                    for (int k = 0; k < 4; k++)
+                    {
+                        if (k < top4.Count)
+                        {
+                            surf.SkinBones[b0 + k] = top4[k].Key;
+                            surf.Weights[b0 + k] = top4[k].Value / sum;
+                        }
+                        else
+                        {
+                            surf.SkinBones[b0 + k] = top4[0].Key;
+                            surf.Weights[b0 + k] = 0f;
+                        }
+                    }
+                    modifiedVerts++;
+                }
+            }
+
+            if (modifiedVerts > 0)
+            {
+                CustomWeightPaintEditor.SmoothAllVerticesForBone(_paintSurfaces, bindL, 0.35f);
+                CustomWeightPaintEditor.SmoothAllVerticesForBone(_paintSurfaces, bindR, 0.35f);
+                PushWeightUndoSnapshot(snap);
+                CommitPaintSurfaceOverrides();
+                RefreshWeightPaintHeatmap();
+                SetBottomStatus($"Blended {modifiedVerts:N0} upper-skirt vertices onto leg_upper_L/R ({maxBlend * 100f:F0}% strength, Ctrl+Z to undo).", StatusTone.Success);
+            }
+            else
+            {
+                SetBottomStatus("No skirt cloth vertices found in the pelvis-to-knee zone.", StatusTone.Info);
             }
         }
 
@@ -1008,6 +1196,7 @@ namespace DeadlockPlayground.UI
             baselineOpts.SyntheticChainsToRebind = null;
             baselineOpts.AlignedTransform = BuildCurrentAlignedTransform();
             baselineOpts.IsPreviewOnly = true;
+            baselineOpts.SuppressClothSubdivision = true;
 
             var tempHeroClone = (Node3D)_previewHeroClone.Duplicate();
             tempHeroClone.Name = "__TempBaselineHeroClone";
@@ -1202,6 +1391,15 @@ namespace DeadlockPlayground.UI
         private void EnterWeightPaintSurfaces()
         {
             if (_previewRiggedContainer == null || !GodotObject.IsInstanceValid(_previewRiggedContainer)) return;
+            // Never capture temporary subdivided cloth bones into Weight Paint surfaces or _customSkinOverrides:
+            // rebuild preview cleanly with SuppressClothSubdivision = true first.
+            if (_previewHeroSkeleton != null && GodotObject.IsInstanceValid(_previewHeroSkeleton) &&
+                _previewHeroSkeleton.HasMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey))
+            {
+                ExecuteLiveRigUpdate();
+                SetPreviewPhysicsPausedForWeightPaint(true);
+                return;
+            }
             _paintSurfaces = CustomWeightPaintEditor.CaptureSurfaces(_previewRiggedContainer);
             if (_customSkinOverrides.Count == 0 && _baselineSkinOverrides.Count == 0 && _paintSurfaces.Count > 0 && _previewHeroSkeleton != null)
             {
@@ -1728,6 +1926,12 @@ namespace DeadlockPlayground.UI
                     _previewRiggedContainer.Visible = true;
                     _previewModelRoot.Visible = false;
                     if (paintMode && _paintSurfaces.Count == 0) EnterWeightPaintSurfaces();
+                    else if (!paintMode && HasAnyClothSubdivisionEnabled() &&
+                             _previewHeroSkeleton != null && GodotObject.IsInstanceValid(_previewHeroSkeleton) &&
+                             !_previewHeroSkeleton.HasMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey))
+                    {
+                        ExecuteLiveRigUpdate();
+                    }
                 }
             }
 

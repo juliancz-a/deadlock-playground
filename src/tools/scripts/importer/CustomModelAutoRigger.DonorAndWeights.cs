@@ -2325,6 +2325,80 @@ namespace DeadlockPlayground.Importer
             return map;
         }
 
+        /// <summary>
+        /// Automatic grouped-finger fallback for Deadlock heroes with simplified hand rigs (e.g. Vindicta/Hornet,
+        /// which lack independent <c>finger_ring_*</c> / <c>finger_pinky_*</c>): routes unmapped source Ring/Pinky
+        /// (or missing Index) phalanges onto the hero's corresponding <c>finger_middle_0/1/2</c> instead of collapsing
+        /// them onto the rigid palm (<c>hand_L/R</c>), so all fingers curl together around weapons.
+        /// </summary>
+        private static bool TryResolveGroupedFingerFallback(
+            int sourceBone,
+            string srcNameRaw,
+            Skeleton3D sourceSkeleton,
+            Dictionary<int, int> sourceToTargetMap,
+            Skeleton3D targetSkeleton,
+            out int targetIdx)
+        {
+            targetIdx = -1;
+            if (string.IsNullOrEmpty(srcNameRaw) || targetSkeleton == null) return false;
+
+            bool isRing = srcNameRaw.Contains("ring");
+            bool isPinky = srcNameRaw.Contains("pinky") || srcNameRaw.Contains("little");
+            bool isMiddle = srcNameRaw.Contains("middle");
+            bool isIndex = srcNameRaw.Contains("index");
+            bool isThumb = srcNameRaw.Contains("thumb");
+            if (!isRing && !isPinky && !isMiddle && !isIndex && !isThumb) return false;
+
+            // Determine side (L vs R) from name or mapped hand ancestor
+            string side = null;
+            if (srcNameRaw.Contains("lhand") || srcNameRaw.Contains("left") || srcNameRaw.EndsWith("_l") || srcNameRaw.EndsWith(".l") || srcNameRaw.StartsWith("l_"))
+                side = "L";
+            else if (srcNameRaw.Contains("rhand") || srcNameRaw.Contains("right") || srcNameRaw.EndsWith("_r") || srcNameRaw.EndsWith(".r") || srcNameRaw.StartsWith("r_"))
+                side = "R";
+            else
+            {
+                int cur = sourceBone;
+                while (cur != -1)
+                {
+                    cur = sourceSkeleton.GetBoneParent(cur);
+                    if (cur != -1 && sourceToTargetMap.TryGetValue(cur, out int ancTgt) && ancTgt >= 0 && ancTgt < targetSkeleton.GetBoneCount())
+                    {
+                        string ancName = targetSkeleton.GetBoneName(ancTgt);
+                        if (ancName.EndsWith("_L", StringComparison.OrdinalIgnoreCase)) { side = "L"; break; }
+                        if (ancName.EndsWith("_R", StringComparison.OrdinalIgnoreCase)) { side = "R"; break; }
+                    }
+                }
+            }
+            if (side == null) return false;
+
+            // Determine phalanx depth 0/1/2 from trailing digit or chain depth under hand
+            int phalanx = -1;
+            if (srcNameRaw.EndsWith("3") || srcNameRaw.EndsWith("4") || srcNameRaw.Contains("end") || srcNameRaw.Contains("tip")) phalanx = 2;
+            else if (srcNameRaw.EndsWith("2")) phalanx = 1;
+            else if (srcNameRaw.EndsWith("1") || srcNameRaw.EndsWith("0")) phalanx = 0;
+            else phalanx = 0;
+
+            string[] fingerOrder = isThumb
+                ? new[] { "thumb" }
+                : isIndex
+                    ? new[] { "index", "middle" }
+                    : new[] { "middle", "index" };
+
+            foreach (string fg in fingerOrder)
+            {
+                for (int p = phalanx; p >= 0; p--)
+                {
+                    int idx = FindBoneAny(targetSkeleton, $"finger_{fg}_{p}_{side}");
+                    if (idx >= 0)
+                    {
+                        targetIdx = idx;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
         private static int ResolveTargetBoneWithAncestorFallback(
             int sourceBone,
             Skeleton3D sourceSkeleton,
@@ -2348,6 +2422,10 @@ namespace DeadlockPlayground.Importer
             if (!isDisabled && sourceToTargetMap.TryGetValue(sourceBone, out int tgt))
             {
                 resolved = tgt;
+            }
+            else if (!isDisabled && !keepFingersRigid && TryResolveGroupedFingerFallback(sourceBone, srcNameRaw, sourceSkeleton, sourceToTargetMap, targetSkeleton, out int groupedFingerIdx))
+            {
+                resolved = groupedFingerIdx;
             }
             else
             {

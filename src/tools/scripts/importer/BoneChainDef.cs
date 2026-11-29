@@ -112,6 +112,12 @@ namespace DeadlockPlayground.Importer
         public bool AnchorFreeRotate { get; set; } = false;
         /// <summary>When true, multi-strand <c>ProxyCloth</c> sheets stay open (curtain/cape) instead of closing a 360° ring (skirt).</summary>
         public bool OpenSheet { get; set; } = true;
+        /// <summary>
+        /// Cloth Mesh Subdivision density for <c>ProxyCloth</c> sheet groups (skirts, dresses, capes, cloaks):
+        /// 1 = Original bones, 2 = 2× Medium grid, 3 = 3× High (Yamato / Geist density).
+        /// Non-destructively generates surface-snapped virtual cloth bones and smoothly re-skins only cloth-weighted vertices.
+        /// </summary>
+        public int ClothSubdivisionLevel { get; set; } = 1;
         /// <summary>Sliding friction (<c>cloth_friction$0</c>, 0.0..1.0; Valve uses 0.10..0.20).</summary>
         public float Friction { get; set; } = 0.15f;
         /// <summary>
@@ -207,6 +213,7 @@ namespace DeadlockPlayground.Importer
                 FloorCollision = FloorCollision,
                 AnchorFreeRotate = AnchorFreeRotate,
                 OpenSheet = OpenSheet,
+                ClothSubdivisionLevel = ClothSubdivisionLevel,
                 Friction = Friction,
                 EnableRibbonExtrude = EnableRibbonExtrude,
                 ExtrudeRadiusInches = ExtrudeRadiusInches,

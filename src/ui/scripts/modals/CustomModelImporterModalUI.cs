@@ -107,6 +107,8 @@ namespace DeadlockPlayground.UI
         private float _ghostOpacity = 0.35f;
         private bool _showBones = false;
         private bool _showColliders = false;
+        private bool _showClothSpheres = true;
+        private Vector2 _clothSphereClickStartPos;
         private bool _collidersDirty = true;
         private bool _showGhost = true;
         private string _heroCodename = "";
@@ -1374,6 +1376,7 @@ namespace DeadlockPlayground.UI
             _chkBoneFilterCore = AddLegendFilterCheck("Core", new Color(0.25f, 0.88f, 0.98f), "Show/hide character core skeleton bones");
             _chkBoneFilterFingers = AddLegendFilterCheck("Fingers", new Color(1.0f, 0.80f, 0.25f), "Show/hide finger phalanx bones");
             _chkBoneFilterPhysics = AddLegendFilterCheck("Clothing/Jiggle", new Color(1.0f, 0.82f, 0.18f), "Show/hide imported clothing, hair, and jiggle physics bones");
+            _chkBoneFilterSubdivided = AddLegendFilterCheck("Subdivided", new Color(0.22f, 0.95f, 0.52f), "Show/hide auto-subdivided cloth grid bones");
             _chkBoneFilterAccessory = AddLegendFilterCheck("Accessory", new Color(0.95f, 0.35f, 0.90f), "Show/hide accessory attachment chain bones");
             _chkBoneFilterDisabled = AddLegendFilterCheck("Disabled", new Color(0.95f, 0.25f, 0.25f), "Show/hide disabled (right-clicked) bones");
             _chkBoneFilterVanilla = new CheckBox { ButtonPressed = false, Visible = false };
@@ -1744,6 +1747,12 @@ namespace DeadlockPlayground.UI
                 if (HandleHeroDeformBrushInput(@event)) return;
                 if (HandlePinInput(@event)) return;
                 if (TryHandleSyntheticJointLeftClick(@event))
+                {
+                    _isOrbiting = false;
+                    GetViewport().SetInputAsHandled();
+                    return;
+                }
+                if (TryHandleViewportClothSphereLeftClick(@event))
                 {
                     _isOrbiting = false;
                     GetViewport().SetInputAsHandled();

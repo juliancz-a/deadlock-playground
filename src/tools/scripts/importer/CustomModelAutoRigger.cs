@@ -122,6 +122,8 @@ namespace DeadlockPlayground.Importer
                 }
             }
             public bool IsPreviewOnly { get; set; } = false;
+            /// <summary>Temporarily bypasses ClothMeshSubdivider during Weight Paint / baseline extraction so painted weights always reference persistent skeleton bones.</summary>
+            public bool SuppressClothSubdivision { get; set; } = false;
             public Dictionary<string, string> CustomBoneRemap { get; set; } = new();
             public Transform3D AlignedTransform { get; set; } = Transform3D.Identity;
             public int SmoothingIterations { get; set; } = 1;
@@ -1670,7 +1672,35 @@ namespace DeadlockPlayground.Importer
                         ApplyImportedMeshCutMasks(result.CustomSubmeshes, options.ImportedMeshCutMasks);
                     }
 
+                    // Expand Cloth Mesh Subdivision BEFORE body collider auto-fitting so un-edited capsules run
+                    // bind-pose clearance against the exact same subdivided nodes in preview as in export (1:1 parity).
+                    if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton))
+                    {
+                        heroSkeleton.SetMeta("CustomPhysicsEnabled", options.EnableCustomPhysics);
+                    }
+                    var jiggleChains = options.EnableCustomPhysics
+                        ? options.BoneChains?
+                            .Where(c => c != null && c.Policy == ChainPolicy.PreservePhysicsChain && c.AppendedHeroBoneNames.Count > 0)
+                            .ToList()
+                        : null;
+                    if (jiggleChains != null && jiggleChains.Count > 0)
+                    {
+                        if (!options.SuppressClothSubdivision)
+                        {
+                            jiggleChains = ClothMeshSubdivider.ApplySubdivisions(
+                                heroSkeleton, customSkin, result.CustomSubmeshes, jiggleChains, activeSlotKey, result.Report.Logs);
+                        }
+                        else if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton) &&
+                                 heroSkeleton.HasMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey))
+                        {
+                            heroSkeleton.RemoveMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey);
+                        }
+                    }
+
                     // Fit or preserve mesh-matched body collision capsules (shared by Godot jiggle preview & Source 2 export)
+                    var chainsForColliderFit = (jiggleChains != null && jiggleChains.Count > 0)
+                        ? jiggleChains
+                        : options.BoneChains;
                     List<BodyCollisionCapsuleDef> activeCapsules = options.BodyCollisionCapsules;
                     if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton))
                     {
@@ -1681,7 +1711,7 @@ namespace DeadlockPlayground.Importer
                                 : (result.CustomSubmeshes.Count > 0 ? result.CustomSubmeshes : CollectMeshes(heroNode));
                             activeCapsules = BodyColliderAutoFitter.FitFromRiggedMeshes(
                                 heroSkeleton, capsuleMeshes, options.BodyCollisionCapsules,
-                                physicsChains: options.BoneChains);
+                                physicsChains: chainsForColliderFit);
                             options.BodyCollisionCapsules = activeCapsules;
                             heroSkeleton.SetMeta(BodyColliderAutoFitter.SkeletonMetaKey,
                                 BodyColliderAutoFitter.SerializeToJson(activeCapsules));
@@ -1705,7 +1735,7 @@ namespace DeadlockPlayground.Importer
                             {
                                 var heroMeshes = CollectMeshes(heroNode);
                                 activeCapsules = BodyColliderAutoFitter.FitFromRiggedMeshes(
-                                    heroSkeleton, heroMeshes, physicsChains: options.BoneChains);
+                                    heroSkeleton, heroMeshes, physicsChains: chainsForColliderFit);
                                 if (activeCapsules.Count > 0)
                                 {
                                     heroSkeleton.SetMeta(BodyColliderAutoFitter.SkeletonMetaKey,
@@ -1720,15 +1750,6 @@ namespace DeadlockPlayground.Importer
                     }
 
                     // Register active Jiggle chains with CustomJiggleBoneDriver only when master physics switch is ON
-                    if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton))
-                    {
-                        heroSkeleton.SetMeta("CustomPhysicsEnabled", options.EnableCustomPhysics);
-                    }
-                    var jiggleChains = options.EnableCustomPhysics
-                        ? options.BoneChains?
-                            .Where(c => c != null && c.Policy == ChainPolicy.PreservePhysicsChain && c.AppendedHeroBoneNames.Count > 0)
-                            .ToList()
-                        : null;
                     if (jiggleChains != null && jiggleChains.Count > 0)
                     {
                         var driver = CustomJiggleBoneDriver.GetOrAttach(heroNode, heroSkeleton);

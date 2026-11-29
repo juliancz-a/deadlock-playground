@@ -33,6 +33,7 @@ namespace DeadlockPlayground.UI
         private CheckBox _chkBoneFilterCore;
         private CheckBox _chkBoneFilterFingers;
         private CheckBox _chkBoneFilterPhysics;
+        private CheckBox _chkBoneFilterSubdivided;
 
         private VBoxContainer _viewportBottomRightStack;
         private PanelContainer _viewportCameraPill;
@@ -543,11 +544,41 @@ namespace DeadlockPlayground.UI
                 }
             };
 
+            _btnStressDeepCrouch = new Button
+            {
+                Text = "Deep Crouch (90°)",
+                ToggleMode = true,
+                ButtonPressed = false,
+                CustomMinimumSize = new Vector2(126, 28),
+                ThemeTypeVariation = "ToolbarButton",
+                TooltipText = "Bends thighs 80° forward & knees 95° back to test skirt/dress leg clipping and leg-skinned goals live."
+            };
+            _btnStressDeepCrouch.Toggled += (on) => _stressDeepCrouch = on;
+
+            _btnStressSideSlide = new Button
+            {
+                Text = "Side Strafe / Slide",
+                ToggleMode = true,
+                ButtonPressed = false,
+                CustomMinimumSize = new Vector2(130, 28),
+                ThemeTypeVariation = "ToolbarButton",
+                TooltipText = "Simulates Deadlock lateral strafing (±8.5 m/s) and high-speed crouch-slides (14.5 m/s) to expose cloth stretching 1:1."
+            };
+            _btnStressSideSlide.Toggled += (on) =>
+            {
+                _stressSideSlide = on;
+                _stressSideSlideTimer = 0f;
+                if (on && _stressVentMode != VentStressMode.None)
+                    SetVentStressMode(VentStressMode.None);
+            };
+
             stressPresetRow.AddChild(btnStressReset);
             stressPresetRow.AddChild(btnStressLookUp);
             stressPresetRow.AddChild(btnStressCrouchUp);
             stressPresetRow.AddChild(btnStressLookDown);
             stressPresetRow.AddChild(_btnStressWalkShake);
+            stressPresetRow.AddChild(_btnStressDeepCrouch);
+            stressPresetRow.AddChild(_btnStressSideSlide);
             stressBody.AddChild(stressPresetRow);
 
             (_sliderStressHeadPitch, _lblValStressHeadPitch) = AddExplainedSlider(
@@ -1017,6 +1048,84 @@ namespace DeadlockPlayground.UI
                 }
             }
 
+            // Phase 2: Draw live Source 2 cloth_collision_radius$0 spheres on the selected chain's joints
+            // using PhysicsParamResolver (zero hardcoded radii), highlighting capsule penetrations in red.
+            if (_showClothSpheres && _selectedChain != null && _selectedChain.Policy == ChainPolicy.PreservePhysicsChain)
+            {
+                var chainBones = GetActiveChainBoneNames(_selectedChain);
+                int boneCount = chainBones.Count;
+                for (int k = 0; k < boneCount; k++)
+                {
+                    string srcName = chainBones[k];
+                    string appName = (_selectedChain.AppendedHeroBoneNames != null && k < _selectedChain.AppendedHeroBoneNames.Count)
+                        ? _selectedChain.AppendedHeroBoneNames[k]
+                        : srcName;
+                    int bIdx = _previewHeroSkeleton.FindBone(appName);
+                    if (bIdx < 0) bIdx = _previewHeroSkeleton.FindBone(srcName);
+                    if (bIdx < 0) continue;
+
+                    float t = boneCount > 1 ? k / (float)(boneCount - 1) : 0f;
+                    var ov = _selectedChain.FindJointOverride(srcName, appName);
+                    var resolved = PhysicsParamResolver.ResolveClothNode(_selectedChain, t, k == 0, ov);
+                    float radiusM = resolved.CollisionRadiusInches * 0.0254f;
+                    if (radiusM < 0.002f) continue;
+
+                    Vector3 center = (skelGlobal * _previewHeroSkeleton.GetBoneGlobalPose(bIdx)).Origin;
+
+                    // Test live penetration against enabled body capsules
+                    bool penetrating = false;
+                    foreach (var cap in _bodyCollisionCapsules)
+                    {
+                        if (cap == null || !cap.Enabled || cap.Shape != ColliderShapeKind.Capsule) continue;
+                        int cbIdx = _previewHeroSkeleton.FindBone(cap.BoneName);
+                        if (cbIdx < 0) continue;
+                        Transform3D cbWorld = skelGlobal * _previewHeroSkeleton.GetBoneGlobalPose(cbIdx);
+                        Vector3 cp0 = cbWorld * cap.EffectivePoint0;
+                        Vector3 cp1 = cbWorld * cap.EffectivePoint1;
+                        Vector3 ab = cp1 - cp0;
+                        float abLenSq = ab.LengthSquared();
+                        float u = abLenSq > 1e-8f ? Mathf.Clamp((center - cp0).Dot(ab) / abLenSq, 0f, 1f) : 0f;
+                        Vector3 closest = cp0 + ab * u;
+                        float capR = Mathf.Lerp(cap.EffectiveRadius0, cap.EffectiveRadius1, u);
+                        if (center.DistanceTo(closest) < capR + radiusM * 0.85f)
+                        {
+                            penetrating = true;
+                            break;
+                        }
+                    }
+
+                    bool isSelJoint = (k == _selectedChainJointIndex);
+                    Color scol = penetrating
+                        ? new Color(1.0f, 0.24f, 0.24f, 0.96f)
+                        : (isSelJoint
+                            ? new Color(1.0f, 0.86f, 0.22f, 0.96f)
+                            : new Color(1.0f, 0.56f, 0.26f, 0.65f));
+
+                    if (!hasSurface)
+                    {
+                        im.SurfaceBegin(Mesh.PrimitiveType.Lines);
+                        hasSurface = true;
+                    }
+
+                    void EmitSphereRing(Vector3 uAxis, Vector3 vAxis)
+                    {
+                        for (int i = 0; i < RingSegs; i++)
+                        {
+                            float a0 = (i / (float)RingSegs) * Mathf.Tau;
+                            float a1 = ((i + 1) / (float)RingSegs) * Mathf.Tau;
+                            Vector3 pA = center + (uAxis * Mathf.Cos(a0) + vAxis * Mathf.Sin(a0)) * radiusM;
+                            Vector3 pB = center + (uAxis * Mathf.Cos(a1) + vAxis * Mathf.Sin(a1)) * radiusM;
+                            im.SurfaceSetColor(scol); im.SurfaceAddVertex(pA);
+                            im.SurfaceSetColor(scol); im.SurfaceAddVertex(pB);
+                        }
+                    }
+
+                    EmitSphereRing(Vector3.Right, Vector3.Up);
+                    EmitSphereRing(Vector3.Right, Vector3.Forward);
+                    EmitSphereRing(Vector3.Up, Vector3.Forward);
+                }
+            }
+
             if (hasSurface)
             {
                 im.SurfaceEnd();
@@ -1029,6 +1138,61 @@ namespace DeadlockPlayground.UI
             {
                 _collidersDebugMesh.Mesh = null;
             }
+        }
+
+        private bool TryHandleViewportClothSphereLeftClick(InputEvent @event)
+        {
+            if (!_showColliders || !_showClothSpheres || _selectedChain == null || _previewCamera == null || _previewHeroSkeleton == null)
+                return false;
+            if (@event is not InputEventMouseButton mb || mb.ButtonIndex != MouseButton.Left)
+                return false;
+
+            if (mb.Pressed)
+            {
+                _clothSphereClickStartPos = mb.Position;
+                return false;
+            }
+            if (mb.Position.DistanceTo(_clothSphereClickStartPos) > 5.0f)
+                return false;
+
+            var chainBones = GetActiveChainBoneNames(_selectedChain);
+            if (chainBones.Count == 0) return false;
+
+            Transform3D skelGlobal = _previewHeroSkeleton.IsInsideTree() ? _previewHeroSkeleton.GlobalTransform : Transform3D.Identity;
+            int bestIdx = -1;
+            float bestDistPx = 22.0f;
+
+            for (int k = 0; k < chainBones.Count; k++)
+            {
+                string srcName = chainBones[k];
+                string appName = (_selectedChain.AppendedHeroBoneNames != null && k < _selectedChain.AppendedHeroBoneNames.Count)
+                    ? _selectedChain.AppendedHeroBoneNames[k]
+                    : srcName;
+                int bIdx = _previewHeroSkeleton.FindBone(appName);
+                if (bIdx < 0) bIdx = _previewHeroSkeleton.FindBone(srcName);
+                if (bIdx < 0) continue;
+
+                Vector3 worldPos = (skelGlobal * _previewHeroSkeleton.GetBoneGlobalPose(bIdx)).Origin;
+                if (_previewCamera.IsPositionBehind(worldPos)) continue;
+                Vector2 screenPos = _previewCamera.UnprojectPosition(worldPos);
+                float d = screenPos.DistanceTo(mb.Position);
+                if (d < bestDistPx)
+                {
+                    bestDistPx = d;
+                    bestIdx = k;
+                }
+            }
+
+            if (bestIdx >= 0)
+            {
+                _selectedChainJointIndex = bestIdx;
+                RefreshChainJointListUI();
+                UpdateSelectedJointEditorUI();
+                RedrawColliderWireframe();
+                SetBottomStatus($"Selected cloth joint '{chainBones[bestIdx]}' in 3D (edit Bone Collision Radius / Goal Strength in Per-Joint inspector).", StatusTone.Info);
+                return true;
+            }
+            return false;
         }
 
         private bool TryHandleViewportBoneRightClick(InputEvent @event)
@@ -1076,8 +1240,24 @@ namespace DeadlockPlayground.UI
             return appendedByKind;
         }
 
+        private HashSet<string> BuildSubdividedClothBoneSet()
+        {
+            var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (_previewHeroSkeleton != null && GodotObject.IsInstanceValid(_previewHeroSkeleton) &&
+                _previewHeroSkeleton.HasMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey))
+            {
+                var arr = _previewHeroSkeleton.GetMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey).AsStringArray();
+                if (arr != null)
+                {
+                    foreach (string s in arr)
+                        if (!string.IsNullOrEmpty(s)) set.Add(s);
+                }
+            }
+            return set;
+        }
+
         private (Color Color, float Scale, bool Visible) ClassifyBoneOverlay(
-            string bName, int boneIdx, int origCount, Dictionary<string, Color> appendedByKind)
+            string bName, int boneIdx, int origCount, Dictionary<string, Color> appendedByKind, HashSet<string> subdividedClothBones = null)
         {
             string lower = (bName ?? "").ToLowerInvariant();
             bool isSelected = !string.IsNullOrEmpty(_selectedViewportBoneName) &&
@@ -1085,6 +1265,15 @@ namespace DeadlockPlayground.UI
 
             if (_disabledSourceBones.Contains(bName))
                 return (new Color(0.95f, 0.25f, 0.25f, 0.98f), isSelected ? 1.85f : 1.35f, _chkBoneFilterDisabled?.ButtonPressed ?? true);
+
+            bool isSubdivided = (subdividedClothBones != null && subdividedClothBones.Contains(bName)) ||
+                                (boneIdx >= origCount && ClothMeshSubdivider.IsSubdividedClothBoneName(bName));
+            if (isSubdivided)
+            {
+                if (_boneSourceFilterMode == 1) return (Colors.Transparent, 1f, false);
+                bool showSub = (_chkBoneFilterSubdivided?.ButtonPressed ?? true) || isSelected;
+                return (isSelected ? Colors.White : new Color(0.22f, 0.95f, 0.52f, 0.94f), isSelected ? 1.65f : 0.90f, showSub);
+            }
 
             bool isAppended = boneIdx >= origCount || appendedByKind.ContainsKey(bName);
             bool isUsedByCustom = isAppended || _activeCustomWeightedBoneNames.Contains(bName);
@@ -1140,6 +1329,7 @@ namespace DeadlockPlayground.UI
                 : _previewHeroSkeleton.GetBoneCount();
 
             var appendedByKind = BuildAppendedBoneColorMap();
+            var subdividedClothBones = BuildSubdividedClothBoneSet();
 
             int bCount = _previewHeroSkeleton.GetBoneCount();
             for (int b = 1; b < bCount; b++)
@@ -1148,7 +1338,7 @@ namespace DeadlockPlayground.UI
                 if (p < 0) continue;
 
                 string bName = _previewHeroSkeleton.GetBoneName(b);
-                var (col, _, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind);
+                var (col, _, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind, subdividedClothBones);
                 if (!vis) continue;
 
                 Vector3 p0 = _previewHeroSkeleton.GetBoneGlobalPose(b).Origin;
@@ -1231,7 +1421,7 @@ namespace DeadlockPlayground.UI
                 for (int b = 0; b < bCount; b++)
                 {
                     string bName = _previewHeroSkeleton.GetBoneName(b);
-                    var (col, scale, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind);
+                    var (col, scale, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind, subdividedClothBones);
                     if (!vis) continue;
                     visCount++;
                 }
@@ -1241,7 +1431,7 @@ namespace DeadlockPlayground.UI
                 for (int b = 0; b < bCount; b++)
                 {
                     string bName = _previewHeroSkeleton.GetBoneName(b);
-                    var (col, scale, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind);
+                    var (col, scale, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind, subdividedClothBones);
                     if (!vis) continue;
                     Vector3 origin = _previewHeroSkeleton.GetBoneGlobalPose(b).Origin;
                     Transform3D xf = new Transform3D(Basis.Identity.Scaled(new Vector3(scale, scale, scale)), origin);

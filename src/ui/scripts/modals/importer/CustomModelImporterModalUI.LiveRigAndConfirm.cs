@@ -491,6 +491,7 @@ namespace DeadlockPlayground.UI
             var options = GatherRiggingOptions();
             options.AlignedTransform = _previewModelRoot.Transform;
             options.IsPreviewOnly = true;
+            options.SuppressClothSubdivision = IsWeightPaintActive();
 
             var result = CustomModelAutoRigger.RigAndBind(_previewModelInstance, _previewHeroClone, options);
             if (result.Success)

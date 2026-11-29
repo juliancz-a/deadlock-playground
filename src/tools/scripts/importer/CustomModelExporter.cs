@@ -71,6 +71,11 @@ namespace DeadlockPlayground.Importer
                 public int[] Indices { get; set; } = Array.Empty<int>();
                 public int[] BoneIndices { get; set; } = Array.Empty<int>(); // 4 skeleton bone indices per vertex
                 public float[] BoneWeights { get; set; } = Array.Empty<float>(); // 4 floats per vertex (sum = 1.0)
+                /// <summary>
+                /// Per-vertex <c>cloth_enable$0</c> paint (0.0 on body/legs, (0.05..1.0] on ProxyCloth skirt/garment vertices)
+                /// used by Valve's native <c>add_bones_to_render_mesh = true</c> compiler pass in <see cref="WriteSourceSpaceDmx"/>.
+                /// </summary>
+                public float[] ClothEnableWeights { get; set; } = null;
                 public byte[] AlbedoPngBytes { get; set; }
                 public byte[] NormalPngBytes { get; set; }
                 public byte[] RoughnessPngBytes { get; set; }
@@ -99,6 +104,7 @@ namespace DeadlockPlayground.Importer
                 public string ParentBone { get; set; } = "";
                 public ColliderShapeKind Shape { get; set; } = ColliderShapeKind.Capsule;
                 public bool IsCustomCollider { get; set; } = false;
+                public bool IsUserEdited { get; set; } = false;
                 public bool PlanarizeBackOnly { get; set; } = false;
                 public Vector3 Point0 { get; set; }
                 public float Radius0 { get; set; }
@@ -137,6 +143,13 @@ namespace DeadlockPlayground.Importer
             public byte[] OriginalHeroVmdlCBytes { get; set; }
             public bool StabilizeNeckFloatingHead { get; set; } = false;
             public HashSet<string> PreservedCustomBoneNames { get; } = new(StringComparer.OrdinalIgnoreCase);
+            /// <summary>
+            /// Bone names belonging to <see cref="SimulationKind.ProxyCloth"/> chains. Under Valve's native
+            /// <c>add_bones_to_render_mesh = true</c> pipeline, these bones are stripped from render-mesh skinning
+            /// (converted into <c>cloth_enable$0</c> paint) and omitted from the compiled <c>.vmdl</c> <c>Skeleton</c>
+            /// while their rest transforms still drive <see cref="WriteProceduralClothProxyDmx"/>.
+            /// </summary>
+            public HashSet<string> ProxyClothBoneNames { get; } = new(StringComparer.OrdinalIgnoreCase);
             public List<BoneChainDef> PreservedChains { get; } = new();
             public List<ClothCollisionCapsuleDef> VanillaCollisionCapsules { get; } = new();
             public List<ClothCollisionCapsuleDef> CustomFittedWorldCapsules { get; } = new();
@@ -233,7 +246,31 @@ namespace DeadlockPlayground.Importer
                     }
                     bundle.PreservedChains.Add(cloned);
                     foreach (var bn in cloned.AppendedHeroBoneNames)
-                        if (!string.IsNullOrWhiteSpace(bn)) bundle.PreservedCustomBoneNames.Add(bn);
+                    {
+                        if (string.IsNullOrWhiteSpace(bn)) continue;
+                        bundle.PreservedCustomBoneNames.Add(bn);
+                        if (cloned.Simulation == SimulationKind.ProxyCloth)
+                            bundle.ProxyClothBoneNames.Add(bn);
+                    }
+                    if (cloned.Simulation == SimulationKind.ProxyCloth && cloned.SourceBoneNames != null)
+                    {
+                        foreach (var bn in cloned.SourceBoneNames)
+                            if (!string.IsNullOrWhiteSpace(bn)) bundle.ProxyClothBoneNames.Add(bn);
+                    }
+                }
+            }
+
+            if (skeleton != null && GodotObject.IsInstanceValid(skeleton) &&
+                skeleton.HasMeta(ClothMeshSubdivider.ReplacedOriginalBoneNamesMetaKey))
+            {
+                var replacedOrig = skeleton.GetMeta(ClothMeshSubdivider.ReplacedOriginalBoneNamesMetaKey).AsStringArray();
+                if (replacedOrig != null)
+                {
+                    foreach (var rbn in replacedOrig)
+                    {
+                        if (!string.IsNullOrWhiteSpace(rbn))
+                            bundle.ProxyClothBoneNames.Add(rbn);
+                    }
                 }
             }
 
@@ -248,7 +285,8 @@ namespace DeadlockPlayground.Importer
                         var parts = rec.Split('|', 3);
                         if (parts.Length == 3 && !string.IsNullOrWhiteSpace(parts[2]))
                         {
-                            bundle.PreservedCustomBoneNames.Add(parts[2]);
+                            if (!bundle.ProxyClothBoneNames.Contains(parts[2]))
+                                bundle.PreservedCustomBoneNames.Add(parts[2]);
                             if (!parts[1].Equals("finger_chains", StringComparison.OrdinalIgnoreCase))
                             {
                                 string gk = $"{parts[0]}|{parts[1]}";
@@ -360,6 +398,7 @@ namespace DeadlockPlayground.Importer
                                 ParentBone = cap.BoneName,
                                 Shape = ColliderShapeKind.Box,
                                 IsCustomCollider = true,
+                                IsUserEdited = cap.IsUserEdited,
                                 PlanarizeBackOnly = cap.PlanarizeBackOnly,
                                 Point0 = bRest * cap.LocalOffsetMeters,
                                 BoxDimensions = cap.EffectiveBoxHalfExtents * 2.0f,
@@ -373,12 +412,46 @@ namespace DeadlockPlayground.Importer
                                 ParentBone = cap.BoneName,
                                 Shape = ColliderShapeKind.Capsule,
                                 IsCustomCollider = cap.IsCustomCollider,
+                                IsUserEdited = cap.IsUserEdited,
                                 PlanarizeBackOnly = cap.PlanarizeBackOnly,
                                 Point0 = bRest * cap.EffectivePoint0,
                                 Radius0 = cap.EffectiveRadius0,
                                 Point1 = bRest * cap.EffectivePoint1,
                                 Radius1 = cap.EffectiveRadius1
                             });
+                        }
+                    }
+                }
+            }
+
+            // Build lookup for ProxyCloth bones so render-mesh export converts their weights into Valve-native
+            // cloth_enable$0 paint (add_bones_to_render_mesh = true) and keeps clean body/leg skinning underneath.
+            var proxyClothBoneToChain = new Dictionary<int, BoneChainDef>();
+            var lowerBodyGoalFrame = ClothProxySkinningUtility.BuildLowerBodyFrameFromGodotSkeleton(skeleton);
+            var boneNameToBundleIdx = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int b = 0; b < bundle.BoneNames.Count; b++)
+                boneNameToBundleIdx[bundle.BoneNames[b]] = b;
+
+            if (bundle.ProxyClothBoneNames.Count > 0 && bundle.PreservedChains.Count > 0)
+            {
+                foreach (var ch in bundle.PreservedChains)
+                {
+                    if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain || ch.Simulation != SimulationKind.ProxyCloth)
+                        continue;
+                    if (ch.AppendedHeroBoneNames != null)
+                    {
+                        foreach (var bn in ch.AppendedHeroBoneNames)
+                        {
+                            if (!string.IsNullOrWhiteSpace(bn) && boneNameToBundleIdx.TryGetValue(bn, out int bi))
+                                proxyClothBoneToChain[bi] = ch;
+                        }
+                    }
+                    if (ch.SourceBoneNames != null)
+                    {
+                        foreach (var bn in ch.SourceBoneNames)
+                        {
+                            if (!string.IsNullOrWhiteSpace(bn) && boneNameToBundleIdx.TryGetValue(bn, out int bi) && !proxyClothBoneToChain.ContainsKey(bi))
+                                proxyClothBoneToChain[bi] = ch;
                         }
                     }
                 }
@@ -452,18 +525,40 @@ namespace DeadlockPlayground.Importer
 
                         int[] cappedBones = new int[vCount * 4];
                         float[] cappedWeights = new float[vCount * 4];
+                        float[] clothEnableWeights = null;
 
-                        NormalizeAndCapWeights(
-                            vCount,
-                            rawBones,
-                            rawWeights,
-                            bindToSkelMap,
-                            clothBoneIndices,
-                            skeleton,
-                            bundle.BoneNames.Count,
-                            cappedBones,
-                            cappedWeights,
-                            bundle.StabilizeNeckFloatingHead);
+                        if (proxyClothBoneToChain.Count > 0)
+                        {
+                            clothEnableWeights = ExtractProxyClothEnableAndNormalizeBodyWeights(
+                                vCount,
+                                rawVerts,
+                                rawBones,
+                                rawWeights,
+                                bindToSkelMap,
+                                clothBoneIndices,
+                                proxyClothBoneToChain,
+                                boneNameToBundleIdx,
+                                lowerBodyGoalFrame,
+                                skeleton,
+                                bundle.BoneNames.Count,
+                                cappedBones,
+                                cappedWeights,
+                                bundle.StabilizeNeckFloatingHead);
+                        }
+                        else
+                        {
+                            NormalizeAndCapWeights(
+                                vCount,
+                                rawBones,
+                                rawWeights,
+                                bindToSkelMap,
+                                clothBoneIndices,
+                                skeleton,
+                                bundle.BoneNames.Count,
+                                cappedBones,
+                                cappedWeights,
+                                bundle.StabilizeNeckFloatingHead);
+                        }
 
                         // Resolve authentic material (checking OriginalMaterial_s metadata, SurfaceGetMaterial, and OverrideMaterial)
                         Godot.Material origMetaMat = meshInst.HasMeta($"OriginalMaterial_{s}")
@@ -774,6 +869,7 @@ namespace DeadlockPlayground.Importer
                             Indices = rawIndices,
                             BoneIndices = cappedBones,
                             BoneWeights = cappedWeights,
+                            ClothEnableWeights = clothEnableWeights,
                             AlbedoPngBytes = albedoPng,
                             NormalPngBytes = normalPng,
                             RoughnessPngBytes = roughPng,
@@ -887,6 +983,13 @@ namespace DeadlockPlayground.Importer
             bundle.PreservedCustomBoneNames.Clear();
             foreach (var bn in updatedPreserved)
                 bundle.PreservedCustomBoneNames.Add(bn);
+
+            var updatedProxyBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var bn in bundle.ProxyClothBoneNames)
+                updatedProxyBones.Add(Remap(bn));
+            bundle.ProxyClothBoneNames.Clear();
+            foreach (var bn in updatedProxyBones)
+                bundle.ProxyClothBoneNames.Add(bn);
 
             var newHierarchy = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in bundle.BoneHierarchy)
@@ -1418,6 +1521,201 @@ namespace DeadlockPlayground.Importer
         }
 
         /// <summary>
+        /// Valve-native <c>add_bones_to_render_mesh = true</c> weight extraction (matching VRF <c>ClothRenderBinding</c>):
+        /// separates each vertex's <c>ProxyCloth</c> influence sum into per-vertex <c>cloth_enable$0</c> paint,
+        /// keeps remaining body weights normalized on non-cloth bones, and assigns smooth leg/anchor body fallback
+        /// weights to 100%-cloth vertices so <c>blendindices$0</c> never references stripped proxy bones.
+        /// Returns null when no vertex in this surface carries ProxyCloth weight.
+        /// </summary>
+        private static float[] ExtractProxyClothEnableAndNormalizeBodyWeights(
+            int vCount,
+            Vector3[] rawVerts,
+            int[] rawBones,
+            float[] rawWeights,
+            Dictionary<int, int> bindToSkelMap,
+            HashSet<int> clothBoneIndices,
+            Dictionary<int, BoneChainDef> proxyClothBoneToChain,
+            Dictionary<string, int> boneNameToBundleIdx,
+            in ClothProxySkinningUtility.LowerBodyGoalFrame lowerBodyFrame,
+            Skeleton3D skeleton,
+            int maxBoneCount,
+            int[] outBones,
+            float[] outWeights,
+            bool stabilizeNeckFloatingHead)
+        {
+            int fallbackRoot = 0;
+            int headBoneIdx = skeleton != null ? skeleton.FindBone("head") : -1;
+            int neckBoneIdx = skeleton != null ? skeleton.FindBone("neck_0") : -1;
+            if (neckBoneIdx < 0 && skeleton != null) neckBoneIdx = skeleton.FindBone("neck");
+            int spine3BoneIdx = skeleton != null ? skeleton.FindBone("spine_3") : -1;
+            int targetAnchorIdx = neckBoneIdx >= 0 ? neckBoneIdx : spine3BoneIdx;
+            if (skeleton != null)
+            {
+                int pelvis = skeleton.FindBone("pelvis");
+                if (pelvis >= 0) fallbackRoot = pelvis;
+            }
+
+            if (rawBones == null || rawWeights == null || rawBones.Length == 0 || rawWeights.Length == 0)
+            {
+                for (int v = 0; v < vCount; v++)
+                {
+                    outBones[v * 4 + 0] = fallbackRoot;
+                    outWeights[v * 4 + 0] = 1.0f;
+                }
+                return null;
+            }
+
+            int stride = rawBones.Length / vCount;
+            if (stride <= 0) stride = 4;
+
+            var clothEnable = new float[vCount];
+            bool anyCloth = false;
+            var bodyMerged = new Dictionary<int, float>(8);
+
+            for (int v = 0; v < vCount; v++)
+            {
+                bodyMerged.Clear();
+                float wProxyTotal = 0f;
+                float bestProxyW = 0f;
+                BoneChainDef dominantChain = null;
+                int baseOff = v * stride;
+
+                for (int k = 0; k < stride; k++)
+                {
+                    if (baseOff + k >= rawBones.Length || baseOff + k >= rawWeights.Length) break;
+                    int rawIdx = rawBones[baseOff + k];
+                    float w = rawWeights[baseOff + k];
+                    if (w <= 0.00001f || float.IsNaN(w)) continue;
+
+                    int b = (bindToSkelMap != null && bindToSkelMap.Count > 0)
+                        ? (bindToSkelMap.TryGetValue(rawIdx, out int mappedSkel) ? mappedSkel : rawIdx)
+                        : rawIdx;
+                    if (b < 0 || b >= maxBoneCount) b = fallbackRoot;
+
+                    if (proxyClothBoneToChain.TryGetValue(b, out var ch))
+                    {
+                        wProxyTotal += w;
+                        if (w > bestProxyW)
+                        {
+                            bestProxyW = w;
+                            dominantChain = ch;
+                        }
+                        continue;
+                    }
+
+                    if (clothBoneIndices != null && clothBoneIndices.Contains(b))
+                    {
+                        b = FindNonClothFallbackBone(skeleton, b, clothBoneIndices);
+                    }
+
+                    if (stabilizeNeckFloatingHead && headBoneIdx >= 0 && targetAnchorIdx >= 0 && b == headBoneIdx)
+                    {
+                        b = targetAnchorIdx;
+                    }
+
+                    bodyMerged[b] = bodyMerged.GetValueOrDefault(b, 0f) + w;
+                }
+
+                if (wProxyTotal > 0.01f)
+                {
+                    clothEnable[v] = Math.Clamp(wProxyTotal, 0f, 1f);
+                    anyCloth = true;
+                }
+
+                // Pure cloth vertex (0 remaining body weight): skin underlying body fallback with exact same
+                // pelvis/thigh/shin goal weights as the proxy sheet (matches Lady Geist / Yamato base mesh).
+                if (bodyMerged.Count == 0 && dominantChain != null)
+                {
+                    bool useLegs = ClothProxySkinningUtility.ShouldUseLegGoalSkinning(dominantChain);
+                    var vPos = (rawVerts != null && v < rawVerts.Length)
+                        ? new System.Numerics.Vector3(rawVerts[v].X, rawVerts[v].Y, rawVerts[v].Z)
+                        : System.Numerics.Vector3.Zero;
+                    var goalInfs = ClothProxySkinningUtility.ComputeProxyGoalSkinWeights(
+                        vPos,
+                        rowT: 0.65f,
+                        isPinned: false,
+                        useLegGoalSkinning: useLegs,
+                        isOpenSheet: dominantChain.OpenSheet,
+                        anchorBoneName: dominantChain.AnchorHeroBone,
+                        frame: in lowerBodyFrame);
+                    foreach (var gi in goalInfs)
+                    {
+                        if (!string.IsNullOrEmpty(gi.BoneName) && boneNameToBundleIdx.TryGetValue(gi.BoneName, out int bi))
+                            bodyMerged[bi] = bodyMerged.GetValueOrDefault(bi, 0f) + gi.Weight;
+                    }
+                }
+                else if (bodyMerged.Count > 0 && wProxyTotal > 0.05f && dominantChain != null &&
+                         lowerBodyFrame.HasLegs && ClothProxySkinningUtility.ShouldUseLegGoalSkinning(dominantChain) &&
+                         boneNameToBundleIdx.TryGetValue(lowerBodyFrame.PelvisBone, out int pelBundleIdx) &&
+                         boneNameToBundleIdx.TryGetValue(lowerBodyFrame.LegUpperL, out int upLBundleIdx) &&
+                         boneNameToBundleIdx.TryGetValue(lowerBodyFrame.LegUpperR, out int upRBundleIdx) &&
+                         bodyMerged.TryGetValue(pelBundleIdx, out float pelRemW) && pelRemW > 1e-4f &&
+                         !bodyMerged.ContainsKey(upLBundleIdx) && !bodyMerged.ContainsKey(upRBundleIdx))
+                {
+                    // Exact 1:1 parity with ClothMeshSubdivider: split pure-pelvis body remainder on mixed hip-zone
+                    // dress vertices onto pelvis + leg_upper_L/R so upper-hip fabric above side slits moves with thighs.
+                    var vPos = (rawVerts != null && v < rawVerts.Length)
+                        ? new System.Numerics.Vector3(rawVerts[v].X, rawVerts[v].Y, rawVerts[v].Z)
+                        : System.Numerics.Vector3.Zero;
+                    if (ClothProxySkinningUtility.TryComputeHipZonePelvisSplit(
+                            vPos,
+                            in lowerBodyFrame,
+                            dominantChain.OpenSheet,
+                            out float pelShare,
+                            out float upLShare,
+                            out float upRShare))
+                    {
+                        bodyMerged[pelBundleIdx] = pelRemW * pelShare;
+                        if (upLShare * pelRemW > 1e-5f) bodyMerged[upLBundleIdx] = bodyMerged.GetValueOrDefault(upLBundleIdx, 0f) + pelRemW * upLShare;
+                        if (upRShare * pelRemW > 1e-5f) bodyMerged[upRBundleIdx] = bodyMerged.GetValueOrDefault(upRBundleIdx, 0f) + pelRemW * upRShare;
+                    }
+                }
+
+                if (bodyMerged.Count == 0)
+                {
+                    outBones[v * 4 + 0] = fallbackRoot;
+                    outWeights[v * 4 + 0] = 1.0f;
+                    continue;
+                }
+
+                var sorted = bodyMerged.OrderByDescending(kv => kv.Value).Take(4).ToList();
+                float sum = 0f;
+                for (int i = 0; i < sorted.Count; i++) sum += sorted[i].Value;
+
+                if (sum <= 0.00001f)
+                {
+                    outBones[v * 4 + 0] = fallbackRoot;
+                    outWeights[v * 4 + 0] = 1.0f;
+                }
+                else
+                {
+                    float assignedSum = 0f;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if (i < sorted.Count)
+                        {
+                            outBones[v * 4 + i] = sorted[i].Key;
+                            float nw = sorted[i].Value / sum;
+                            outWeights[v * 4 + i] = nw;
+                            assignedSum += nw;
+                        }
+                        else
+                        {
+                            outBones[v * 4 + i] = 0;
+                            outWeights[v * 4 + i] = 0f;
+                        }
+                    }
+                    if (sorted.Count > 0 && MathF.Abs(1.0f - assignedSum) > 1e-6f)
+                    {
+                        outWeights[v * 4 + 0] += (1.0f - assignedSum);
+                    }
+                }
+            }
+
+            return anyCloth ? clothEnable : null;
+        }
+
+        /// <summary>
         /// High-level entry point supporting both pre-extracted bundles and main-thread options.
         /// </summary>
         public static async Task<ModelExportResult> ExportCustomModelAsync(
@@ -1582,18 +1880,22 @@ namespace DeadlockPlayground.Importer
                         unifiedPrimarySubmeshes.AddRange(bundle.PreservedVanillaSubmeshes);
                     }
 
-                    // Valve SMD format does NOT support vertex colors (COLOR_0). When any preserved vanilla mesh
-                    // (such as cropped Vindicta head using vindicta_headv2.vmat) or custom mesh carries vertex colors,
-                    // emit a Source 2 DMX mesh with color$0 so resourcecompiler.exe compiles the COLOR stream
-                    // instead of defaulting vertex colors to solid black!
+                    // Valve SMD format does NOT support vertex colors (COLOR_0) or cloth_enable$0 render-mesh paint.
+                    // Emit a Source 2 DMX mesh whenever any surface carries vertex colors OR ProxyCloth cloth_enable$0
+                    // so resourcecompiler.exe compiles native add_bones_to_render_mesh cloth binding + intact colors!
                     bool hasVertexColors = unifiedPrimarySubmeshes.Any(s => s?.VertexColors != null && s.VertexColors.Length > 0);
-                    string primaryMeshFileName = hasVertexColors ? $"{modelBaseName}_body_custom.dmx" : $"{modelBaseName}_body_custom.smd";
+                    bool hasProxyClothEnable = unifiedPrimarySubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
+                    bool emitPrimaryDmx = hasVertexColors || hasProxyClothEnable;
+                    string primaryMeshFileName = emitPrimaryDmx ? $"{modelBaseName}_body_custom.dmx" : $"{modelBaseName}_body_custom.smd";
                     string primaryMeshFullPath = Path.Combine(contentModelDir, primaryMeshFileName);
                     string primaryMeshRelPath = $"{modelFolderRel}/{primaryMeshFileName}";
 
-                    if (hasVertexColors)
+                    if (emitPrimaryDmx)
                     {
-                        progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 vertex-color DMX '{primaryMeshFileName}' ({bundle.Submeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
+                        string dmxReason = hasProxyClothEnable
+                            ? (hasVertexColors ? "vertex-color + native cloth_enable$0" : "native cloth_enable$0")
+                            : "vertex-color";
+                        progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 {dmxReason} DMX '{primaryMeshFileName}' ({bundle.Submeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
                         WriteSourceSpaceDmx(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
                     }
                     else
@@ -3290,6 +3592,10 @@ namespace DeadlockPlayground.Importer
             var pending = new List<string>();
             foreach (string bName in bundle.BoneNames)
             {
+                // ProxyCloth bones are replaced by native Source 2 $cloth_m0p* bones via add_bones_to_render_mesh = true;
+                // never emit stale orig_skirt or subdivided *_s##_# bones into the compiled skeleton!
+                if (bundle.ProxyClothBoneNames.Contains(bName))
+                    continue;
                 if (bundle.PreservedCustomBoneNames.Contains(bName) && !nameToIdx.ContainsKey(bName))
                     pending.Add(bName);
             }
@@ -3769,6 +4075,9 @@ namespace DeadlockPlayground.Importer
             foreach (string bName in bundle.BoneNames)
             {
                 if (!bundle.PreservedCustomBoneNames.Contains(bName)) continue;
+                // Under Valve's native add_bones_to_render_mesh = true pipeline, ProxyCloth sheets generate
+                // their own $cloth_m0p* procedural bones internally — do NOT bloat the hero Skeleton with them.
+                if (bundle.ProxyClothBoneNames.Contains(bName)) continue;
                 if (Regex.IsMatch(skeletonBlock, $@"\bname\s*=\s*""{Regex.Escape(bName)}""", RegexOptions.IgnoreCase)) continue;
                 toEmit.Add(bName);
             }
@@ -4076,10 +4385,10 @@ namespace DeadlockPlayground.Importer
                 $"\t\t\t\t\t\tname = \"{entryName}\"\r\n" +
                 $"\t\t\t\t\t\tfilename = \"{clothProxyRelPath}\"\r\n" +
                 "\t\t\t\t\t\timport_scale = 1.0\r\n" +
-                "\t\t\t\t\t\tback_solve_joints = true\r\n" +
-                "\t\t\t\t\t\tback_solve_joints_drive_meshes = true\r\n" +
+                "\t\t\t\t\t\tback_solve_joints = false\r\n" +
+                "\t\t\t\t\t\tback_solve_joints_drive_meshes = false\r\n" +
                 "\t\t\t\t\t\tflex_cloth_borders = true\r\n" +
-                "\t\t\t\t\t\tadd_bones_to_render_mesh = false\r\n" +
+                "\t\t\t\t\t\tadd_bones_to_render_mesh = true\r\n" +
                 "\t\t\t\t\t\tback_solve_influence_threshold = 0.05\r\n" +
                 "\t\t\t\t\t\tcloth_friction_bias = 0.0\r\n" +
                 "\t\t\t\t\t\tcloth_friction_scale = 1.0\r\n" +
@@ -4159,6 +4468,15 @@ namespace DeadlockPlayground.Importer
             bool skipProxyDesignated = false)
         {
             var cp = PhysicsParamResolver.ValveBaselineClothParams;
+            bool hasClosedWrapOrSubdividedCloth = bundle?.PreservedChains != null && bundle.PreservedChains.Any(c =>
+                c != null &&
+                c.Policy == ChainPolicy.PreservePhysicsChain &&
+                c.Simulation == SimulationKind.ProxyCloth &&
+                (!c.OpenSheet || c.ClothSubdivisionLevel > 1 || (c.ChainId != null && c.ChainId.Contains("_sub_", StringComparison.OrdinalIgnoreCase))));
+            int effExtraIters = ClothProxySkinningUtility.ResolveExtraIterations(hasClosedWrapOrSubdividedCloth);
+            // Valve 8/8 hero baseline uses default_stretch = 0.0 (verified via VRF ClothExtract.Params.cs: key is "default_stretch").
+            float effSurfaceStretch = 0.0f;
+
             var sb = new StringBuilder();
             sb.AppendLine("\t\t\t{");
             sb.AppendLine("\t\t\t\t_class = \"Softbody\"");
@@ -4166,7 +4484,8 @@ namespace DeadlockPlayground.Importer
             sb.AppendLine("\t\t\t\t[");
             sb.AppendLine("\t\t\t\t\t{");
             sb.AppendLine("\t\t\t\t\t\t_class = \"ClothParams\"");
-            sb.AppendLine($"\t\t\t\t\t\textra_iterations = {cp.ExtraIterations}");
+            sb.AppendLine($"\t\t\t\t\t\textra_iterations = {effExtraIters}");
+            sb.AppendLine($"\t\t\t\t\t\tdefault_stretch = {FmtKvFloat(effSurfaceStretch)}");
             sb.AppendLine($"\t\t\t\t\t\tdefault_gravity_scale = {FmtKvFloat(cp.DefaultGravityScale)}");
             sb.AppendLine($"\t\t\t\t\t\tdefault_vel_air_drag = {FmtKvFloat(cp.DefaultVelAirDrag)}");
             sb.AppendLine($"\t\t\t\t\t\tdefault_exp_air_drag = {FmtKvFloat(cp.DefaultExpAirDrag)}");
@@ -4540,6 +4859,7 @@ namespace DeadlockPlayground.Importer
                             ParentBone = wc.ParentBone,
                             Shape = ColliderShapeKind.Box,
                             IsCustomCollider = true,
+                            IsUserEdited = wc.IsUserEdited,
                             PlanarizeBackOnly = wc.PlanarizeBackOnly,
                             Point0 = originSrcLocal,
                             BoxDimensions = new Vector3(
@@ -4562,6 +4882,7 @@ namespace DeadlockPlayground.Importer
                         ParentBone = wc.ParentBone,
                         Shape = ColliderShapeKind.Capsule,
                         IsCustomCollider = wc.IsCustomCollider,
+                        IsUserEdited = wc.IsUserEdited,
                         PlanarizeBackOnly = wc.PlanarizeBackOnly,
                         Point0 = RotateVecBySysQuat(qInv, p0SrcW - bXf.Pos),
                         Radius0 = MathF.Max(0.5f, wc.Radius0 * MetersToInches),
@@ -4638,13 +4959,25 @@ namespace DeadlockPlayground.Importer
                         string srcBn = (ch.SourceBoneNames != null && j < ch.SourceBoneNames.Count) ? ch.SourceBoneNames[j] : null;
                         var jOv = ch.FindJointOverride(bn, srcBn);
                         if (jOv != null && jOv.Simulate.HasValue && !jOv.Simulate.Value) continue;
-                        if (!srcWorldByName.TryGetValue(bn, out var nodeXf)) continue;
+                        Vector3 nodePosSrcW;
+                        if (srcWorldByName.TryGetValue(bn, out var nodeXf))
+                        {
+                            nodePosSrcW = nodeXf.Pos;
+                        }
+                        else if (bundle.BoneRestTransforms.TryGetValue(bn, out var restTf))
+                        {
+                            nodePosSrcW = GodotToSourcePosition(restTf.Origin);
+                        }
+                        else
+                        {
+                            continue;
+                        }
 
                         float frac = nBones > startJ + 1 ? (float)(j - startJ) / (nBones - 1 - startJ) : 1f;
                         float colIn = (jOv != null && jOv.CollisionRadiusInches.HasValue)
                             ? MathF.Max(0.2f, jOv.CollisionRadiusInches.Value)
                             : Mathf.Lerp(MathF.Min(0.45f, tipColIn * 0.45f), tipColIn, frac);
-                        dynamicClothNodes.Add((bn, nodeXf.Pos, colIn, ch.AnchorHeroBone ?? ""));
+                        dynamicClothNodes.Add((bn, nodePosSrcW, colIn, ch.AnchorHeroBone ?? ""));
                     }
                 }
             }
@@ -4694,15 +5027,23 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            // Universal Bind-Pose Clearance Pass: for EVERY capsule against EVERY dynamic cloth node
+            // Universal Bind-Pose Clearance Pass: for EVERY non-planarized capsule against EVERY dynamic cloth node
             // (skirts, coats, capes, robes, hair, tails), if a dynamic cloth bone spawns inside a
             // capsule at bind pose, shrink that capsule's radius just enough to clear the cloth node
             // so Source 2 never blows the garment outward/upward on frame 1.
+            // Note: When hasPlanarizeWrapMap is active (closed 360° skirts), leg_upper/leg_lower capsules compile
+            // as Yamato-style 1-sided FeCollisionPlanes which automatically clamp per-node offsets at bind pose —
+            // so keep their full anatomical thigh/shin radii intact for zero crouch clipping!
             if (dynamicClothNodes.Count > 0 && srcWorldByName != null && srcWorldByName.Count > 0)
             {
                 foreach (var cap in capsules)
                 {
-                    if (cap.IsCustomCollider || cap.Shape == ColliderShapeKind.Box) continue;
+                    // Honor user-edited capsules identically to BodyColliderAutoFitter.cs (1:1 app-vs-game parity).
+                    if (cap.IsCustomCollider || cap.IsUserEdited || cap.Shape == ColliderShapeKind.Box) continue;
+                    bool isUpperLegCap = cap.ParentBone.StartsWith("leg_upper_", StringComparison.OrdinalIgnoreCase);
+                    bool isLowerLegCap = cap.ParentBone.StartsWith("leg_lower_", StringComparison.OrdinalIgnoreCase);
+                    if (hasPlanarizeWrapMap && (isUpperLegCap || isLowerLegCap))
+                        continue;
                     if (!srcWorldByName.TryGetValue(cap.ParentBone, out var capXf)) continue;
                     Vector3 p0W = capXf.Pos + RotateVecBySysQuat(capXf.Rot, cap.Point0);
                     Vector3 p1W = capXf.Pos + RotateVecBySysQuat(capXf.Rot, cap.Point1);
@@ -4713,7 +5054,9 @@ namespace DeadlockPlayground.Importer
                     bool isHeadOrNeck = cap.ParentBone.Equals("head", StringComparison.OrdinalIgnoreCase) ||
                                         cap.ParentBone.Equals("neck_0", StringComparison.OrdinalIgnoreCase);
                     bool isArm = cap.ParentBone.StartsWith("arm_", StringComparison.OrdinalIgnoreCase);
-                    float anatMinIn = isArm ? 2.0f : (isHeadOrNeck ? 1.8f : 2.7f);
+                    bool isUpperLeg = cap.ParentBone.StartsWith("leg_upper_", StringComparison.OrdinalIgnoreCase);
+                    bool isLowerLeg = cap.ParentBone.StartsWith("leg_lower_", StringComparison.OrdinalIgnoreCase);
+                    float anatMinIn = isArm ? 2.0f : (isHeadOrNeck ? 1.8f : (isUpperLeg ? 3.15f : (isLowerLeg ? 2.45f : 2.7f)));
                     float floorR0 = anatMinIn;
                     float floorR1 = anatMinIn;
                     string blockerBone = null;
@@ -4809,6 +5152,41 @@ namespace DeadlockPlayground.Importer
 
                 bool isUpperArm = cap.ParentBone.Equals("arm_upper_L", StringComparison.OrdinalIgnoreCase) ||
                                   cap.ParentBone.Equals("arm_upper_R", StringComparison.OrdinalIgnoreCase);
+                bool isLegBone = cap.ParentBone.Equals("leg_upper_L", StringComparison.OrdinalIgnoreCase) ||
+                                 cap.ParentBone.Equals("leg_upper_R", StringComparison.OrdinalIgnoreCase) ||
+                                 cap.ParentBone.Equals("leg_lower_L", StringComparison.OrdinalIgnoreCase) ||
+                                 cap.ParentBone.Equals("leg_lower_R", StringComparison.OrdinalIgnoreCase);
+
+                // Hybrid Valve leg collision (planarize_wrap directional planes + 3D TaperedCapsuleRigids):
+                // Emit BOTH a planarize = true leg capsule (keeps outer skirt columns strictly outside the legs
+                // and prevents front cloth from flipping underneath crouching thighs) AND a snug 3D leg
+                // ClothShapeCapsule (provides solid 360° knee & shin collision even when the knee bends 85° back
+                // during wide running strides, where flat shin planes rotate into vertical up/down planes!).
+                if (hasPlanarizeWrapMap && isLegBone)
+                {
+                    var pw = new StringBuilder();
+                    pw.AppendLine("\t\t\t\t\t{");
+                    pw.AppendLine("\t\t\t\t\t\t_class = \"ClothShapeCapsule\"");
+                    pw.AppendLine($"\t\t\t\t\t\tname = \"{EscapeKvString(cap.ParentBone)}_clothPlanarizedLeg_{idx}\"");
+                    pw.AppendLine($"\t\t\t\t\t\tparent_bone = \"{EscapeKvString(cap.ParentBone)}\"");
+                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer0 = true");
+                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer1 = true");
+                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer2 = true");
+                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer3 = true");
+                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_priority = 1");
+                    pw.AppendLine("\t\t\t\t\t\tvertex_map = \"planarize_wrap\"");
+                    pw.AppendLine("\t\t\t\t\t\tinverted_collision = false");
+                    pw.AppendLine("\t\t\t\t\t\tplanarize = true");
+                    pw.AppendLine("\t\t\t\t\t\tbounciness = 0.0");
+                    pw.AppendLine($"\t\t\t\t\t\tradius0 = {FmtKvFloat(cap.Radius0)}");
+                    pw.AppendLine($"\t\t\t\t\t\tradius1 = {FmtKvFloat(cap.Radius1)}");
+                    pw.AppendLine($"\t\t\t\t\t\tpoint0 = [ {FmtKvFloat(cap.Point0.X)}, {FmtKvFloat(cap.Point0.Y)}, {FmtKvFloat(cap.Point0.Z)} ]");
+                    pw.AppendLine($"\t\t\t\t\t\tpoint1 = [ {FmtKvFloat(cap.Point1.X)}, {FmtKvFloat(cap.Point1.Y)}, {FmtKvFloat(cap.Point1.Z)} ]");
+                    pw.Append("\t\t\t\t\t}");
+                    result.Add(pw.ToString());
+                    idx++;
+                }
+
                 int priority = isUpperArm ? 0 : 1;
 
                 var sb = new StringBuilder();
@@ -4863,38 +5241,6 @@ namespace DeadlockPlayground.Importer
                     pb.AppendLine($"\t\t\t\t\t\tpoint1 = [ {FmtKvFloat(cap.Point1.X)}, {FmtKvFloat(cap.Point1.Y)}, {FmtKvFloat(cap.Point1.Z)} ]");
                     pb.Append("\t\t\t\t\t}");
                     result.Add(pb.ToString());
-                    idx++;
-                }
-
-                // Yamato-style planarized thigh + shin collision planes for closed wrap-around skirts/dresses:
-                // generates per-node CollisionPlanes on BOTH leg_upper_L/R and leg_lower_L/R so knee/shin kicks
-                // push ankle-length skirts & dresses cleanly forward without exploding them at rest pose.
-                if (hasPlanarizeWrapMap &&
-                    (cap.ParentBone.Equals("leg_upper_L", StringComparison.OrdinalIgnoreCase) ||
-                     cap.ParentBone.Equals("leg_upper_R", StringComparison.OrdinalIgnoreCase) ||
-                     cap.ParentBone.Equals("leg_lower_L", StringComparison.OrdinalIgnoreCase) ||
-                     cap.ParentBone.Equals("leg_lower_R", StringComparison.OrdinalIgnoreCase)))
-                {
-                    var pw = new StringBuilder();
-                    pw.AppendLine("\t\t\t\t\t{");
-                    pw.AppendLine("\t\t\t\t\t\t_class = \"ClothShapeCapsule\"");
-                    pw.AppendLine($"\t\t\t\t\t\tname = \"{EscapeKvString(cap.ParentBone)}_clothPlanarizedWrap_{idx}\"");
-                    pw.AppendLine($"\t\t\t\t\t\tparent_bone = \"{EscapeKvString(cap.ParentBone)}\"");
-                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer0 = true");
-                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer1 = true");
-                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer2 = true");
-                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_layer3 = true");
-                    pw.AppendLine("\t\t\t\t\t\tcloth_collision_priority = 1");
-                    pw.AppendLine("\t\t\t\t\t\tvertex_map = \"planarize_wrap\"");
-                    pw.AppendLine("\t\t\t\t\t\tinverted_collision = false");
-                    pw.AppendLine("\t\t\t\t\t\tplanarize = true");
-                    pw.AppendLine("\t\t\t\t\t\tbounciness = 0.0");
-                    pw.AppendLine($"\t\t\t\t\t\tradius0 = {FmtKvFloat(cap.Radius0)}");
-                    pw.AppendLine($"\t\t\t\t\t\tradius1 = {FmtKvFloat(cap.Radius1)}");
-                    pw.AppendLine($"\t\t\t\t\t\tpoint0 = [ {FmtKvFloat(cap.Point0.X)}, {FmtKvFloat(cap.Point0.Y)}, {FmtKvFloat(cap.Point0.Z)} ]");
-                    pw.AppendLine($"\t\t\t\t\t\tpoint1 = [ {FmtKvFloat(cap.Point1.X)}, {FmtKvFloat(cap.Point1.Y)}, {FmtKvFloat(cap.Point1.Z)} ]");
-                    pw.Append("\t\t\t\t\t}");
-                    result.Add(pw.ToString());
                     idx++;
                 }
             }
@@ -4954,6 +5300,47 @@ namespace DeadlockPlayground.Importer
                 }
             }
             for (int i = 0; i < smdBones.Count; i++) EnsureWorldBone(i);
+
+            int pelvisFallbackSmdIdx = nameToSmdIdx.TryGetValue("pelvis", out int pIdxTmp) ? pIdxTmp : 0;
+            var lowerBodyGoalFrame = ClothProxySkinningUtility.BuildLowerBodyFrame(
+                bn => nameToSmdIdx.TryGetValue(bn, out int idx) ? (true, srcWorldPos[idx]) : (false, System.Numerics.Vector3.Zero),
+                new System.Numerics.Vector3(0f, 0f, -1f));
+
+            bool TryGetBoneSrcWorldPos(string bn, out System.Numerics.Vector3 pos)
+            {
+                if (!string.IsNullOrEmpty(bn))
+                {
+                    if (nameToSmdIdx.TryGetValue(bn, out int bi))
+                    {
+                        pos = srcWorldPos[bi];
+                        return true;
+                    }
+                    if (bundle.BoneRestTransforms.TryGetValue(bn, out Transform3D restTf))
+                    {
+                        Vector3 srcP = GodotToSourcePosition(restTf.Origin);
+                        pos = new System.Numerics.Vector3(srcP.X, srcP.Y, srcP.Z);
+                        return true;
+                    }
+                }
+                pos = System.Numerics.Vector3.Zero;
+                return false;
+            }
+
+            int ResolveAnchorSmdIndex(BoneChainDef ch, string firstBoneName)
+            {
+                if (!string.IsNullOrEmpty(ch?.AnchorHeroBone) && nameToSmdIdx.TryGetValue(ch.AnchorHeroBone, out int anchorBi))
+                    return anchorBi;
+                string curr = firstBoneName;
+                int guard = 0;
+                while (!string.IsNullOrEmpty(curr) && guard++ < 64)
+                {
+                    if (!bundle.ProxyClothBoneNames.Contains(curr) && nameToSmdIdx.TryGetValue(curr, out int idx))
+                        return idx;
+                    if (!bundle.BoneHierarchy.TryGetValue(curr, out curr))
+                        break;
+                }
+                return pelvisFallbackSmdIdx;
+            }
 
             var dm = new Datamodel.Datamodel("model", 22);
             string stem = Path.GetFileNameWithoutExtension(string.IsNullOrEmpty(clothProxyRelPath) ? "custom_cloth_proxy" : clothProxyRelPath);
@@ -5029,12 +5416,12 @@ namespace DeadlockPlayground.Importer
             bool TryBuildStrandRows(
                 BoneChainDef ch,
                 out List<System.Numerics.Vector3> rowPositions,
-                out List<int> rowJointIdx,
+                out List<string> rowBoneNames,
                 out List<bool> rowPin,
                 out int pinParentBi)
             {
                 rowPositions = new List<System.Numerics.Vector3>();
-                rowJointIdx = new List<int>();
+                rowBoneNames = new List<string>();
                 rowPin = new List<bool>();
                 pinParentBi = -1;
 
@@ -5043,42 +5430,37 @@ namespace DeadlockPlayground.Importer
                     : ch.SourceBoneNames;
                 if (chainBoneNames == null || chainBoneNames.Count == 0) return false;
 
-                var boneIndices = new List<int>();
+                var resolvedBones = new List<(string Name, System.Numerics.Vector3 Pos)>();
                 foreach (string bn in chainBoneNames)
                 {
-                    if (nameToSmdIdx.TryGetValue(bn, out int bi))
-                        boneIndices.Add(bi);
+                    if (TryGetBoneSrcWorldPos(bn, out var bPos))
+                        resolvedBones.Add((bn, bPos));
                 }
-                if (boneIndices.Count == 0) return false;
+                if (resolvedBones.Count == 0) return false;
 
-                int firstBi = boneIndices[0];
-                pinParentBi = smdBones[firstBi].ParentIndex;
-                if (pinParentBi < 0 && !string.IsNullOrEmpty(ch.AnchorHeroBone) && nameToSmdIdx.TryGetValue(ch.AnchorHeroBone, out int anchorBi))
-                    pinParentBi = anchorBi;
+                pinParentBi = ResolveAnchorSmdIndex(ch, resolvedBones[0].Name);
 
                 // Valve Deadlock ProxyCloth parity (yamato, geist, wraith, chrono):
                 // Pin Row 0 directly at bone[0] (exterior waistband / collar / shoulders) instead of pelvis/spine_3 center!
                 // Never generate interior dynamic cloth vertices inside the pelvis/torso capsule.
-                rowPositions.Add(srcWorldPos[firstBi]);
-                rowJointIdx.Add(firstBi);
+                rowPositions.Add(resolvedBones[0].Pos);
+                rowBoneNames.Add(resolvedBones[0].Name);
                 rowPin.Add(true);
 
-                for (int k = 1; k < boneIndices.Count; k++)
+                for (int k = 1; k < resolvedBones.Count; k++)
                 {
-                    int bi = boneIndices[k];
-                    var pos = srcWorldPos[bi];
+                    var pos = resolvedBones[k].Pos;
                     if ((pos - rowPositions[^1]).LengthSquared() < 0.04f)
                         pos = rowPositions[^1] + new System.Numerics.Vector3(0, 0, -3.0f);
                     rowPositions.Add(pos);
-                    rowJointIdx.Add(bi);
+                    rowBoneNames.Add(resolvedBones[k].Name);
                     rowPin.Add(false);
                 }
 
                 // Append a single hem/leaf tip row continuing along the strand's natural rest direction
-                // (100% identical to CustomJiggleBoneDriver's AimAxisLocal * BoneLength = clamp(0.85 * segLen, 1.4..4.7 in))
-                // so the bottom hem bone rotates identically in Source 2 back_solve_joints and in Godot preview.
+                // (100% identical to CustomJiggleBoneDriver's AimAxisLocal * BoneLength = clamp(0.85 * segLen, 1.4..4.7 in)).
                 {
-                    int lastBi = boneIndices[^1];
+                    string lastBoneName = resolvedBones[^1].Name;
                     System.Numerics.Vector3 tipDir;
                     float segLenIn;
                     if (rowPositions.Count >= 2)
@@ -5098,9 +5480,11 @@ namespace DeadlockPlayground.Importer
                         segLenIn = 4.0f;
                         tipDir = new System.Numerics.Vector3(0, 0, -1);
                     }
-                    float tipLenIn = Math.Clamp(segLenIn * 0.85f, 1.4f, 4.7f);
+                    // Full 1.0x segment length for subdivided/ProxyCloth chains so the bottom proxy row lands dead on
+                    // the skirt hem instead of stopping 3–4 in short of the flared edge (1:1 with CustomJiggleBoneDriver).
+                    float tipLenIn = Math.Clamp(segLenIn * 1.0f, 1.4f, 6.0f);
                     rowPositions.Add(rowPositions[^1] + tipDir * tipLenIn);
-                    rowJointIdx.Add(lastBi);
+                    rowBoneNames.Add(lastBoneName);
                     rowPin.Add(false);
                 }
 
@@ -5110,7 +5494,7 @@ namespace DeadlockPlayground.Importer
                     !string.Equals(ch.PresetId, PhysicsPresetCatalog.ShortHairBangsId, StringComparison.OrdinalIgnoreCase) &&
                     !IsCrownOrBangTuftChain(ch))
                 {
-                    string leafName = smdBones[rowJointIdx[^1]].Name;
+                    string leafName = rowBoneNames[^1];
                     int leafBundleIdx = bundle.BoneNames.FindIndex(b => b.Equals(leafName, StringComparison.OrdinalIgnoreCase));
                     if (leafBundleIdx >= 0)
                     {
@@ -5150,7 +5534,7 @@ namespace DeadlockPlayground.Importer
                             {
                                 float extLen = MathF.Min(maxReach * 0.80f, 34.0f);
                                 rowPositions.Add(leafPos + tailDir * extLen);
-                                rowJointIdx.Add(rowJointIdx[^1]);
+                                rowBoneNames.Add(rowBoneNames[^1]);
                                 rowPin.Add(false);
                             }
                         }
@@ -5162,7 +5546,7 @@ namespace DeadlockPlayground.Importer
                 if (rowPositions.Count >= 3)
                 {
                     var subPos = new List<System.Numerics.Vector3> { rowPositions[0] };
-                    var subJoint = new List<int> { rowJointIdx[0] };
+                    var subNames = new List<string> { rowBoneNames[0] };
                     var subPin = new List<bool> { rowPin[0] };
                     for (int r = 0; r < rowPositions.Count - 1; r++)
                     {
@@ -5175,12 +5559,12 @@ namespace DeadlockPlayground.Importer
                         {
                             float u = s / (float)steps;
                             subPos.Add(System.Numerics.Vector3.Lerp(a, b, u));
-                            subJoint.Add(u < 0.5f ? rowJointIdx[r] : rowJointIdx[r + 1]);
+                            subNames.Add(u < 0.5f ? rowBoneNames[r] : rowBoneNames[r + 1]);
                             subPin.Add(s == steps ? rowPin[r + 1] : false);
                         }
                     }
                     rowPositions = subPos;
-                    rowJointIdx = subJoint;
+                    rowBoneNames = subNames;
                     rowPin = subPin;
                 }
                 return rowPositions.Count >= 2;
@@ -5199,12 +5583,10 @@ namespace DeadlockPlayground.Importer
                 float u,
                 float t,
                 bool isPinned,
-                int jointIdx,
-                int secondaryJointIdx = -1,
-                float secondaryWeight = 0.0f)
+                string rowBoneName,
+                int anchorSmdIdx)
             {
-                string jName = (jointIdx >= 0 && jointIdx < smdBones.Count) ? smdBones[jointIdx].Name : "";
-                var jov = isPinned ? null : ch.FindJointOverride(jName);
+                var jov = isPinned ? null : ch.FindJointOverride(rowBoneName ?? "");
 
                 bool effPinned = isPinned || (jov?.Simulate.HasValue == true && !jov.Simulate.Value);
                 float enable = effPinned ? 0.0f : 1.0f;
@@ -5227,8 +5609,9 @@ namespace DeadlockPlayground.Importer
                     strayRad = rp.StrayRadiusInches;
                 }
 
-                // Disable suspenders when AnchorFreeRotate is enabled (e.g. head-anchored hair)
-                float susp = (effPinned || ch.AnchorFreeRotate) ? 0.0f : 1.0f;
+                // Match Valve's Lady Geist & Yamato (LockToGoal = 0): disable waist suspenders on closed skirts/dresses
+                // so the front hem drapes forward freely over a 90° crouching knee instead of pulling back into the thigh.
+                float susp = (effPinned || ch.AnchorFreeRotate || !ch.OpenSheet) ? 0.0f : 1.0f;
 
                 int vi = positions.Count;
                 positions.Add(vPos);
@@ -5244,30 +5627,62 @@ namespace DeadlockPlayground.Importer
                 clothDrag.Add(rp.Drag);
                 clothGravity.Add(rp.GravityInchesPerSecSq);
                 clothFriction.Add(effPinned ? 0.0f : rp.Friction);
-                // Allow pinned Row 0 (bone[0] waistband/collar/scalp) to rotate freely via back_solve_joints
-                // while locking its origin, matching Valve's yamato/geist/wraith/chrono proxy meshes.
                 clothAnchorFreeRotate.Add(effPinned ? 1.0f : rp.AnchorFreeRotate);
                 bool groundCol = !effPinned && ch.FloorCollision;
                 if (groundCol) anyFloorCollision = true;
                 clothGroundCollision.Add(groundCol ? 1.0f : 0.0f);
 
-                // 2-bone skinning (jointCount = 2): Row 1 carries a secondary 0.15 weight on pinned bone[0]
-                // (>= back_solve_influence_threshold = 0.05) so CSDK13 generates a NodeBase for bone[0] and
-                // rotates the upper skirt/coat/cape bone cleanly in-game (matching Godot preview 1:1!).
-                if (!effPinned && secondaryJointIdx >= 0 && secondaryJointIdx != jointIdx && secondaryWeight > 0.01f)
+                // Valve-native (Lady Geist / Yamato) 4-bone body/leg goal skinning (CtrlSoftOffsets):
+                // Skins proxy vertices to pelvis + leg_upper_L/R + leg_lower_L/R (or anchor bone for hair/capes)
+                // so the animation target g_n moves forward with crouching/running thighs instead of hanging through them!
+                string anchorName = (anchorSmdIdx >= 0 && anchorSmdIdx < smdBones.Count)
+                    ? smdBones[anchorSmdIdx].Name
+                    : (ch.AnchorHeroBone ?? "pelvis");
+                bool useLegs = ClothProxySkinningUtility.ShouldUseLegGoalSkinning(ch);
+                var goalInfs = ClothProxySkinningUtility.ComputeProxyGoalSkinWeights(
+                    vPos,
+                    rowT: t,
+                    isPinned: effPinned,
+                    useLegGoalSkinning: useLegs,
+                    isOpenSheet: ch.OpenSheet,
+                    anchorBoneName: anchorName,
+                    frame: in lowerBodyGoalFrame);
+
+                int fallbackIdx = (anchorSmdIdx >= 0 && anchorSmdIdx < smdBones.Count) ? anchorSmdIdx : pelvisFallbackSmdIdx;
+                var resolvedInfs = new List<(int Idx, float W)>(4);
+                foreach (var gi in goalInfs)
                 {
-                    float w2 = Math.Clamp(secondaryWeight, 0.06f, 0.35f);
-                    blendIndices.Add(jointIdx);
-                    blendIndices.Add(secondaryJointIdx);
-                    blendWeights.Add(1.0f - w2);
-                    blendWeights.Add(w2);
+                    int bi = (!string.IsNullOrEmpty(gi.BoneName) && nameToSmdIdx.TryGetValue(gi.BoneName, out int found))
+                        ? found
+                        : fallbackIdx;
+                    int existing = resolvedInfs.FindIndex(x => x.Idx == bi);
+                    if (existing >= 0)
+                        resolvedInfs[existing] = (bi, resolvedInfs[existing].W + gi.Weight);
+                    else if (resolvedInfs.Count < 4)
+                        resolvedInfs.Add((bi, gi.Weight));
                 }
-                else
+                if (resolvedInfs.Count == 0)
+                    resolvedInfs.Add((fallbackIdx, 1.0f));
+
+                float wSum = 0f;
+                for (int k = 0; k < resolvedInfs.Count; k++) wSum += resolvedInfs[k].W;
+                if (wSum <= 1e-6f) wSum = 1f;
+
+                float assigned = 0f;
+                for (int k = 0; k < 4; k++)
                 {
-                    blendIndices.Add(jointIdx);
-                    blendIndices.Add(jointIdx);
-                    blendWeights.Add(1.0f);
-                    blendWeights.Add(0.0f);
+                    if (k < resolvedInfs.Count)
+                    {
+                        float nw = (k == resolvedInfs.Count - 1) ? MathF.Max(0f, 1.0f - assigned) : (resolvedInfs[k].W / wSum);
+                        assigned += nw;
+                        blendIndices.Add(resolvedInfs[k].Idx);
+                        blendWeights.Add(nw);
+                    }
+                    else
+                    {
+                        blendIndices.Add(resolvedInfs[0].Idx);
+                        blendWeights.Add(0.0f);
+                    }
                 }
                 vertIndices.Add(vi);
 
@@ -5275,13 +5690,16 @@ namespace DeadlockPlayground.Importer
                 {
                     bundle.PlanarizeBackProxyNodes.Add($"$cloth_m0p{vi}");
                 }
-                if (!effPinned && !ch.OpenSheet)
+                bool isHeadAnchorNode = anchorName.Equals("head", StringComparison.OrdinalIgnoreCase) ||
+                                        anchorName.Equals("neck_0", StringComparison.OrdinalIgnoreCase) ||
+                                        anchorName.Equals("neck", StringComparison.OrdinalIgnoreCase);
+                if (!effPinned && !ch.OpenSheet && !isHeadAnchorNode)
                 {
                     bundle.PlanarizeWrapProxyNodes.Add($"$cloth_m0p{vi}");
                 }
             }
 
-            void EmitRibbonStrip(BoneChainDef ch, List<System.Numerics.Vector3> rowPositions, List<int> rowJointIdx, List<bool> rowPin)
+            void EmitRibbonStrip(BoneChainDef ch, List<System.Numerics.Vector3> rowPositions, List<string> rowBoneNames, List<bool> rowPin, int anchorSmdIdx)
             {
                 int baseVert = positions.Count;
                 for (int r = 0; r < rowPositions.Count; r++)
@@ -5300,11 +5718,9 @@ namespace DeadlockPlayground.Importer
                     side = System.Numerics.Vector3.Normalize(side) * 1.25f;
                     var nrm = System.Numerics.Vector3.Normalize(System.Numerics.Vector3.Cross(side, segDir));
                     float t = rowPositions.Count > 1 ? r / (float)(rowPositions.Count - 1) : 0f;
-                    int secJoint = (r == 1 && rowPin[0]) ? rowJointIdx[0] : -1;
-                    float secWeight = secJoint >= 0 ? 0.15f : 0.0f;
 
-                    PushClothVertex(ch, rowPositions[r] - side, nrm, 0.0f, t, rowPin[r], rowJointIdx[r], secJoint, secWeight);
-                    PushClothVertex(ch, rowPositions[r] + side, nrm, 1.0f, t, rowPin[r], rowJointIdx[r], secJoint, secWeight);
+                    PushClothVertex(ch, rowPositions[r] - side, nrm, 0.0f, t, rowPin[r], rowBoneNames[r], anchorSmdIdx);
+                    PushClothVertex(ch, rowPositions[r] + side, nrm, 1.0f, t, rowPin[r], rowBoneNames[r], anchorSmdIdx);
                 }
 
                 for (int r = 0; r < rowPositions.Count - 1; r++)
@@ -5330,27 +5746,27 @@ namespace DeadlockPlayground.Importer
                         (c.AnchorHeroBone ?? "").Equals("head", StringComparison.OrdinalIgnoreCase) ||
                         (c.AnchorHeroBone ?? "").Equals("neck_0", StringComparison.OrdinalIgnoreCase));
 
-                    var downwardBuilt = new List<(BoneChainDef Ch, List<System.Numerics.Vector3> Pos, List<int> JointIdx, List<bool> Pin, int PinBi, float Angle)>();
-                    var upwardBuilt = new List<(BoneChainDef Ch, List<System.Numerics.Vector3> Pos, List<int> JointIdx, List<bool> Pin, int PinBi, float Angle)>();
+                    var downwardBuilt = new List<(BoneChainDef Ch, List<System.Numerics.Vector3> Pos, List<string> BoneNames, List<bool> Pin, int PinBi, float Angle)>();
+                    var upwardBuilt = new List<(BoneChainDef Ch, List<System.Numerics.Vector3> Pos, List<string> BoneNames, List<bool> Pin, int PinBi, float Angle)>();
 
                     foreach (var ch in rawGrp)
                     {
-                        if (!TryBuildStrandRows(ch, out var rp, out var rj, out var rpin, out int pinBi))
+                        if (!TryBuildStrandRows(ch, out var rp, out var rbn, out var rpin, out int pinBi))
                             continue;
                         // Never stitch short crown/bang tufts (e.g. hairpoof_l/r) into the back-hair sheet;
                         // emit them as independent strips so they cannot form a 360° collar or 25+ in cross-head rods.
                         if (isHeadGroup && IsCrownOrBangTuftChain(ch))
                         {
-                            EmitRibbonStrip(ch, rp, rj, rpin);
+                            EmitRibbonStrip(ch, rp, rbn, rpin, pinBi);
                             continue;
                         }
                         var rootP = rp[0];
                         var tipP = rp[^1];
                         bool pointsUpward = (tipP.Z - rootP.Z) > 4.0f;
                         if (pointsUpward)
-                            upwardBuilt.Add((ch, rp, rj, rpin, pinBi, 0f));
+                            upwardBuilt.Add((ch, rp, rbn, rpin, pinBi, 0f));
                         else
-                            downwardBuilt.Add((ch, rp, rj, rpin, pinBi, 0f));
+                            downwardBuilt.Add((ch, rp, rbn, rpin, pinBi, 0f));
                     }
 
                     foreach (var built in new[] { downwardBuilt, upwardBuilt })
@@ -5359,7 +5775,7 @@ namespace DeadlockPlayground.Importer
 
                         if (built.Count == 1)
                         {
-                            EmitRibbonStrip(built[0].Ch, built[0].Pos, built[0].JointIdx, built[0].Pin);
+                            EmitRibbonStrip(built[0].Ch, built[0].Pos, built[0].BoneNames, built[0].Pin, built[0].PinBi);
                             continue;
                         }
                         if (built.Count == 2)
@@ -5369,8 +5785,8 @@ namespace DeadlockPlayground.Importer
                             var p1 = built[1].Pos[0];
                             if ((p0 - p1).Length() > 12.0f)
                             {
-                                EmitRibbonStrip(built[0].Ch, built[0].Pos, built[0].JointIdx, built[0].Pin);
-                                EmitRibbonStrip(built[1].Ch, built[1].Pos, built[1].JointIdx, built[1].Pin);
+                                EmitRibbonStrip(built[0].Ch, built[0].Pos, built[0].BoneNames, built[0].Pin, built[0].PinBi);
+                                EmitRibbonStrip(built[1].Ch, built[1].Pos, built[1].BoneNames, built[1].Pin, built[1].PinBi);
                                 continue;
                             }
                         }
@@ -5440,9 +5856,7 @@ namespace DeadlockPlayground.Importer
                     }
 
                     // Resample every strand in this multi-strand sheet to the EXACT same row count (targetRows)
-                    // so the proxy mesh is a 100% regular N x targetRows manifold quad grid:
-                    // - ZERO orphaned lower rows (so _ext1..3 are NEVER left as unsimulated StaticNodes!)
-                    // - ZERO diagonal fan-bridges across mismatched row counts!
+                    // so the proxy mesh is a 100% regular N x targetRows manifold quad grid.
                     int targetRows = built.Max(s => s.Pos.Count);
                     for (int i = 0; i < built.Count; i++)
                     {
@@ -5456,21 +5870,21 @@ namespace DeadlockPlayground.Importer
                         float totalLen = MathF.Max(0.01f, cumLen[^1]);
 
                         var newPos = new List<System.Numerics.Vector3>(targetRows);
-                        var newJoint = new List<int>(targetRows);
+                        var newNames = new List<string>(targetRows);
                         var newPin = new List<bool>(targetRows);
                         for (int r = 0; r < targetRows; r++)
                         {
                             if (r == 0)
                             {
                                 newPos.Add(st.Pos[0]);
-                                newJoint.Add(st.JointIdx[0]);
+                                newNames.Add(st.BoneNames[0]);
                                 newPin.Add(st.Pin[0]);
                                 continue;
                             }
                             if (r == targetRows - 1)
                             {
                                 newPos.Add(st.Pos[^1]);
-                                newJoint.Add(st.JointIdx[^1]);
+                                newNames.Add(st.BoneNames[^1]);
                                 newPin.Add(st.Pin[^1]);
                                 continue;
                             }
@@ -5480,15 +5894,14 @@ namespace DeadlockPlayground.Importer
                             float segLen = MathF.Max(1e-5f, cumLen[seg + 1] - cumLen[seg]);
                             float uSeg = Math.Clamp((targetDist - cumLen[seg]) / segLen, 0f, 1f);
                             newPos.Add(System.Numerics.Vector3.Lerp(st.Pos[seg], st.Pos[seg + 1], uSeg));
-                            newJoint.Add(seg == 0 ? st.JointIdx[1] : (uSeg < 0.5f ? st.JointIdx[seg] : st.JointIdx[seg + 1]));
+                            newNames.Add(seg == 0 ? st.BoneNames[1] : (uSeg < 0.5f ? st.BoneNames[seg] : st.BoneNames[seg + 1]));
                             newPin.Add(false);
                         }
-                        built[i] = (st.Ch, newPos, newJoint, newPin, st.PinBi, st.Angle);
+                        built[i] = (st.Ch, newPos, newNames, newPin, st.PinBi, st.Angle);
                     }
 
                     // 1. Pre-check which adjacent strand pairs can be cleanly stitched so we NEVER emit
-                    //    unreferenced loose vertices (which resourcecompiler.exe strips, breaking $cloth_m0p* indices
-                    //    or triggering "No position data found in mesh custom_cloth_proxy_shape" when 0 faces emit!).
+                    //    unreferenced loose vertices.
                     int quadCols = closeLoop ? built.Count : built.Count - 1;
                     var validPairs = new List<(int C, int CNext)>(Math.Max(1, quadCols));
                     var colStitched = new bool[built.Count];
@@ -5523,7 +5936,7 @@ namespace DeadlockPlayground.Importer
                         if (!colStitched[i])
                         {
                             colStartVerts[i] = -1;
-                            EmitRibbonStrip(st.Ch, st.Pos, st.JointIdx, st.Pin);
+                            EmitRibbonStrip(st.Ch, st.Pos, st.BoneNames, st.Pin, st.PinBi);
                             continue;
                         }
                         colStartVerts[i] = positions.Count;
@@ -5537,21 +5950,62 @@ namespace DeadlockPlayground.Importer
                                 ? System.Numerics.Vector3.Normalize(radial)
                                 : new System.Numerics.Vector3(0, 1, 0);
                             float t = st.Pos.Count > 1 ? r / (float)(st.Pos.Count - 1) : 0f;
-                            var vPos = st.Pos[r];
-                            int secJoint = (r == 1 && st.Pin[0]) ? st.JointIdx[0] : -1;
-                            float secWeight = secJoint >= 0 ? 0.15f : 0.0f;
-                            PushClothVertex(st.Ch, vPos, nrm, u, t, st.Pin[r], st.JointIdx[r], secJoint, secWeight);
+                            PushClothVertex(st.Ch, st.Pos[r], nrm, u, t, st.Pin[r], st.BoneNames[r], st.PinBi);
                         }
                     }
 
-                    foreach (var (c, cNext) in validPairs)
+                    // Collect actual cloth-weighted render-mesh triangles in Source 2 inches so closed 360° skirts
+                    // automatically preserve REAL geometric dress slits (e.g. high side slits on gowns/dresses)
+                    // without ever adding artificial cuts on truly closed skirts!
+                    List<(System.Numerics.Vector3 A, System.Numerics.Vector3 B, System.Numerics.Vector3 C)> clothTrisSrc = null;
+                    if (closeLoop && built.Count >= 6 && bundle.Submeshes != null && bundle.Submeshes.Count > 0)
                     {
+                        clothTrisSrc = new List<(System.Numerics.Vector3, System.Numerics.Vector3, System.Numerics.Vector3)>(512);
+                        foreach (var sm in bundle.Submeshes)
+                        {
+                            if (sm?.Vertices == null || sm.Indices == null || sm.ClothEnableWeights == null) continue;
+                            int vc = sm.Vertices.Length;
+                            if (sm.ClothEnableWeights.Length != vc) continue;
+                            for (int ti = 0; ti + 2 < sm.Indices.Length; ti += 3)
+                            {
+                                int i0 = sm.Indices[ti], i1 = sm.Indices[ti + 1], i2 = sm.Indices[ti + 2];
+                                if (i0 < 0 || i0 >= vc || i1 < 0 || i1 >= vc || i2 < 0 || i2 >= vc) continue;
+                                if (sm.ClothEnableWeights[i0] <= 0.05f && sm.ClothEnableWeights[i1] <= 0.05f && sm.ClothEnableWeights[i2] <= 0.05f)
+                                    continue;
+                                Vector3 v0 = GodotToSourcePosition(sm.Vertices[i0]);
+                                Vector3 v1 = GodotToSourcePosition(sm.Vertices[i1]);
+                                Vector3 v2 = GodotToSourcePosition(sm.Vertices[i2]);
+                                clothTrisSrc.Add((
+                                    new System.Numerics.Vector3(v0.X, v0.Y, v0.Z),
+                                    new System.Numerics.Vector3(v1.X, v1.Y, v1.Z),
+                                    new System.Numerics.Vector3(v2.X, v2.Y, v2.Z)));
+                            }
+                        }
+                    }
+
+                    // Continuous 360° manifold quad mesh with geometry-driven auto-slit preservation:
+                    // Skips proxy quads ONLY across real mesh slits (0 bridging cloth triangles) so slit edges
+                    // drape naturally on either side of the leg while closed areas remain 100% seamless.
+                    int autoSlitQuadsSkipped = 0;
+                    for (int pi = 0; pi < validPairs.Count; pi++)
+                    {
+                        var (c, cNext) = validPairs[pi];
                         int baseA = colStartVerts[c];
                         int baseB = colStartVerts[cNext];
                         if (baseA < 0 || baseB < 0) continue;
                         int minRows = Math.Min(colRowCounts[c], colRowCounts[cNext]);
                         for (int r = 0; r < minRows - 1; r++)
                         {
+                            // Keep row 0 (waistband) stitched and only open real slits below row 0
+                            if (r >= 1 && clothTrisSrc != null && clothTrisSrc.Count >= 24 &&
+                                !ClothProxySkinningUtility.DoesClothMeshBridgeQuad(
+                                    clothTrisSrc,
+                                    built[c].Pos[r], built[c].Pos[r + 1],
+                                    built[cNext].Pos[r], built[cNext].Pos[r + 1]))
+                            {
+                                autoSlitQuadsSkipped++;
+                                continue;
+                            }
                             int a0 = baseA + r;
                             int a1 = baseA + r + 1;
                             int b0 = baseB + r;
@@ -5559,6 +6013,10 @@ namespace DeadlockPlayground.Importer
                             faceIndices.Add(a0); faceIndices.Add(b0); faceIndices.Add(a1); faceIndices.Add(-1);
                             faceIndices.Add(b0); faceIndices.Add(b1); faceIndices.Add(a1); faceIndices.Add(-1);
                         }
+                    }
+                    if (autoSlitQuadsSkipped > 0)
+                    {
+                        GD.Print($"[ClothExport] Auto-slit detector preserved real mesh slit(s) by skipping {autoSlitQuadsSkipped} phantom proxy quad(s).");
                     }
                     if (validPairs.Count > 0) emittedStrips += validPairs.Count;
                     }
@@ -5568,8 +6026,8 @@ namespace DeadlockPlayground.Importer
             {
                 foreach (var ch in chainsForProxy)
                 {
-                    if (TryBuildStrandRows(ch, out var rowPositions, out var rowJointIdx, out var rowPin, out _))
-                        EmitRibbonStrip(ch, rowPositions, rowJointIdx, rowPin);
+                    if (TryBuildStrandRows(ch, out var rowPositions, out var rowBoneNames, out var rowPin, out int pinBi))
+                        EmitRibbonStrip(ch, rowPositions, rowBoneNames, rowPin, pinBi);
                 }
             }
 
@@ -5595,7 +6053,7 @@ namespace DeadlockPlayground.Importer
             if (anyFloorCollision)
                 vFmt.Insert(8, "cloth_ground_collision$0");
             vertexData["vertexFormat"] = vFmt;
-            vertexData["jointCount"] = 2;
+            vertexData["jointCount"] = 4;
             vertexData["flipVCoordinates"] = false;
             vertexData["position$0"] = positions;
             vertexData["position$0Indices"] = vertIndices;
@@ -5678,10 +6136,15 @@ namespace DeadlockPlayground.Importer
 
         private static Datamodel.Element CreateDefaultAxisSystem(Datamodel.Datamodel dm)
         {
+            // Exact Valve Source 2 DmeAxisSystem (verified via VRF ModelExtract on geist/yamato):
+            //   upAxis = 3 (Z-up), forwardParity = 1 (odd -> +X forward, +Y left), coordSys = 0 (Right-Handed).
+            // NOTE: The property name MUST be "forwardParity" (NOT "forwardAxis"!). Omitting forwardParity
+            // defaults it to 0 (+Y forward), causing ClothProxyMeshFile to rotate the entire FeModel, $cloth_m
+            // bones, and CollisionPlanes by -90° around Z relative to the Skeleton and RenderMesh!
             var ax = new Datamodel.Element(dm, "axisSystem", null, "DmeAxisSystem");
-            ax["upAxis"] = 3;      // Z up
-            ax["forwardAxis"] = 1; // X forward
-            ax["coordSys"] = 0;    // Right-handed
+            ax["upAxis"] = 3;        // Z up
+            ax["forwardParity"] = 1; // +X forward, +Y left (identity in Source 2)
+            ax["coordSys"] = 0;      // Right-handed
             return ax;
         }
 
@@ -5701,6 +6164,7 @@ namespace DeadlockPlayground.Importer
                 for (int i = 0; i < bundle.BoneNames.Count; i++)
                 {
                     string bName = bundle.BoneNames[i];
+                    if (bundle.ProxyClothBoneNames.Contains(bName)) continue;
                     if (IsClothBoneName(bName) && !bundle.PreservedCustomBoneNames.Contains(bName)) continue;
                     int newIdx = smdBones.Count;
                     nameToIdx[bName] = newIdx;
@@ -5827,8 +6291,8 @@ namespace DeadlockPlayground.Importer
                 int guard = 0;
                 while (!string.IsNullOrEmpty(curr) && guard++ < 64)
                 {
-                    bool allowCloth = bundle.PreservedCustomBoneNames.Contains(curr);
-                    if ((!IsClothBoneName(curr) || allowCloth) && smdBoneNameToIndex.TryGetValue(curr, out int idx))
+                    bool allowCloth = bundle.PreservedCustomBoneNames.Contains(curr) && !bundle.ProxyClothBoneNames.Contains(curr);
+                    if ((!IsClothBoneName(curr) || allowCloth) && !bundle.ProxyClothBoneNames.Contains(curr) && smdBoneNameToIndex.TryGetValue(curr, out int idx))
                     {
                         resolved = idx;
                         break;
@@ -5960,8 +6424,8 @@ namespace DeadlockPlayground.Importer
                 int guard = 0;
                 while (!string.IsNullOrEmpty(curr) && guard++ < 64)
                 {
-                    bool allowCloth = bundle.PreservedCustomBoneNames.Contains(curr);
-                    if ((!IsClothBoneName(curr) || allowCloth) && smdBoneNameToIndex.TryGetValue(curr, out int idx))
+                    bool allowCloth = bundle.PreservedCustomBoneNames.Contains(curr) && !bundle.ProxyClothBoneNames.Contains(curr);
+                    if ((!IsClothBoneName(curr) || allowCloth) && !bundle.ProxyClothBoneNames.Contains(curr) && smdBoneNameToIndex.TryGetValue(curr, out int idx))
                     {
                         resolved = idx;
                         break;
@@ -6020,6 +6484,8 @@ namespace DeadlockPlayground.Importer
             var normals = new Datamodel.Vector3Array();
             var uvs = new Datamodel.Vector2Array();
             var colors = new Datamodel.ColorArray();
+            bool hasAnyClothEnable = submeshesToWrite.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
+            var clothEnable = hasAnyClothEnable ? new Datamodel.FloatArray() : null;
             var vertIndices = new Datamodel.IntArray();
             var blendIndices = new Datamodel.IntArray();
             var blendWeights = new Datamodel.FloatArray();
@@ -6036,6 +6502,7 @@ namespace DeadlockPlayground.Importer
 
                 int vCount = sub.Vertices.Length;
                 bool hasSubColors = sub.VertexColors != null && sub.VertexColors.Length == vCount;
+                bool hasSubClothEnable = hasAnyClothEnable && sub.ClothEnableWeights != null && sub.ClothEnableWeights.Length == vCount;
 
                 for (int vi = 0; vi < vCount; vi++)
                 {
@@ -6060,6 +6527,11 @@ namespace DeadlockPlayground.Importer
                     else
                     {
                         colors.Add(whiteByteCol);
+                    }
+
+                    if (hasAnyClothEnable)
+                    {
+                        clothEnable.Add(hasSubClothEnable ? Math.Clamp(sub.ClothEnableWeights[vi], 0f, 1f) : 0.0f);
                     }
 
                     vertIndices.Add(globalVertOffset + vi);
@@ -6141,10 +6613,13 @@ namespace DeadlockPlayground.Importer
             }
 
             var vertexData = new Datamodel.Element(dm, "bind", null, "DmeVertexData");
-            vertexData["vertexFormat"] = new Datamodel.StringArray
+            var renderVfmt = new Datamodel.StringArray
             {
                 "position$0", "normal$0", "texcoord$0", "color$0", "blendindices$0", "blendweights$0"
             };
+            if (hasAnyClothEnable)
+                renderVfmt.Add("cloth_enable$0");
+            vertexData["vertexFormat"] = renderVfmt;
             vertexData["jointCount"] = 4;
             vertexData["flipVCoordinates"] = false;
             vertexData["position$0"] = positions;
@@ -6155,6 +6630,11 @@ namespace DeadlockPlayground.Importer
             vertexData["texcoord$0Indices"] = vertIndices;
             vertexData["color$0"] = colors;
             vertexData["color$0Indices"] = vertIndices;
+            if (hasAnyClothEnable)
+            {
+                vertexData["cloth_enable$0"] = clothEnable;
+                vertexData["cloth_enable$0Indices"] = vertIndices;
+            }
             vertexData["blendindices$0"] = blendIndices;
             vertexData["blendweights$0"] = blendWeights;
 

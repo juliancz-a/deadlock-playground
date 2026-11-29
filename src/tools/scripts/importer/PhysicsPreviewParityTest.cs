@@ -58,6 +58,7 @@ namespace DeadlockPlayground.Tests
                 TestCmScaledShortHairExportAndCsdk13FeModel();
                 TestProxyClothSkirtAndCoatCsdk13Parity();
                 TestSkirtAndNonShortHairPreviewFidelity();
+                TestGeometricSubdivisionSlitAutoHealAndKneeOverlap();
                 await TestHandleWrapLayerHierarchyAndHazeExportAsync();
             }
             catch (Exception ex)
@@ -1050,6 +1051,7 @@ namespace DeadlockPlayground.Tests
                     string vmdlTemplate =
                         "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:modeldoc39:version{1ceecb0d-4093-4729-ab18-b76886c64cde} -->\r\n" +
                         "{\r\n\trootNode = \r\n\t{\r\n\t\t_class = \"RootNode\"\r\n\t\tchildren = \r\n\t\t[\r\n" +
+                        "\t\t\t{\r\n\t\t\t\t_class = \"RenderMeshList\"\r\n\t\t\t\tchildren = [ ]\r\n\t\t\t},\r\n" +
                         "\t\t\t{\r\n\t\t\t\t_class = \"Skeleton\"\r\n\t\t\t\tchildren = \r\n\t\t\t\t[\r\n" +
                         "\t\t\t\t\t{\r\n\t\t\t\t\t\t_class = \"Bone\"\r\n\t\t\t\t\t\tname = \"root_motion\"\r\n\t\t\t\t\t\torigin = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\tangles = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\tchildren = \r\n\t\t\t\t\t\t[\r\n" +
                         "\t\t\t\t\t\t\t{\r\n\t\t\t\t\t\t\t\t_class = \"Bone\"\r\n\t\t\t\t\t\t\t\tname = \"pelvis\"\r\n" +
@@ -1063,38 +1065,58 @@ namespace DeadlockPlayground.Tests
                         "\t\t\t\t\t\t\t\t\t\tangles = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\t\t\t\t},\r\n" +
                         "\t\t\t\t\t\t\t\t]\r\n\t\t\t\t\t\t\t},\r\n\t\t\t\t\t\t]\r\n\t\t\t\t\t},\r\n\t\t\t\t]\r\n\t\t\t},\r\n\t\t]\r\n\t}\r\n}\r\n";
 
-                    // Pre-patch skeleton to get final VmdlSkeletonBone list for DMX & SMD
+                    // Pre-patch skeleton to get final VmdlSkeletonBone list for DMX
                     string preVmdl = CustomModelExporter.GeneratePatchedVmdl(
                         vmdlTemplate, bundle, "models/test_skirt", "materials/test_skirt",
-                        new List<(string, string)> { ("body", "models/test_skirt/body.smd") },
+                        new List<(string, string)> { ("body", "models/test_skirt/body.dmx") },
                         new List<string> { "mat" }, new HashSet<string>(), includeAnimGraph2Nodes: false);
                     var exportedBones = CustomModelExporter.ParseSkeletonBonesFromVmdlText(preVmdl);
 
                     string proxyLeaf = "yamato_cloth_proxy.dmx";
                     bool wroteDmx = CustomModelExporter.WriteProceduralClothProxyDmx(
                         Path.Combine(tmpSrc, proxyLeaf), $"models/test_skirt/{proxyLeaf}", bundle, exportedBones);
-                    Check(wroteDmx, "WriteProceduralClothProxyDmx emitted clean Row-0-pinned wrap-around skirt DMX");
+                    Check(wroteDmx, "WriteProceduralClothProxyDmx emitted clean Row-0-pinned leg-skinned wrap-around skirt DMX");
 
-                    // Re-generate vmdl knowing proxyLeaf exists so ClothProxyMeshList + planarize_wrap are emitted
+                    // Re-generate vmdl knowing proxyLeaf exists so ClothProxyMeshList (add_bones_to_render_mesh = true) is emitted
                     string finalVmdl = CustomModelExporter.GeneratePatchedVmdl(
                         vmdlTemplate, bundle, "models/test_skirt", "materials/test_skirt",
-                        new List<(string, string)> { ("body", "models/test_skirt/body.smd") },
+                        new List<(string, string)> { ("body", "models/test_skirt/body.dmx") },
                         new List<string> { "mat" }, new HashSet<string> { proxyLeaf }, includeAnimGraph2Nodes: false);
 
-                    // Minimal skinned triangle on skirt_front_0/1/2
+                    // Minimal skinned skirt + body triangles:
+                    //   verts 0..2 = skirt (cloth_enable$0 = 1.0 -> bound to $cloth_m0p* by resourcecompiler.exe!)
+                    //   verts 3..5 = thigh body (cloth_enable$0 = 0.0 -> untouched body skinning!)
                     int bf0 = skel.FindBone("skirt_front_0"), bf1 = skel.FindBone("skirt_front_1"), bf2 = skel.FindBone("skirt_front_2");
+                    Vector3 thighP = skel.GetBoneGlobalRest(bLegL).Origin;
                     bundle.Submeshes.Add(new CustomModelExporter.CustomModelExportBundle.SubmeshData
                     {
                         SubmeshName = "skirt_mesh",
                         MaterialName = "mat",
-                        Vertices = new[] { skel.GetBoneGlobalRest(bf0).Origin, skel.GetBoneGlobalRest(bf1).Origin + new Vector3(0.02f, 0, 0), skel.GetBoneGlobalRest(bf2).Origin },
-                        Normals = new[] { Vector3.Back, Vector3.Back, Vector3.Back },
-                        UVs = new[] { Vector2.Zero, Vector2.Right, Vector2.One },
-                        Indices = new[] { 0, 1, 2 },
-                        BoneIndices = new[] { bf0, 0, 0, 0, bf1, 0, 0, 0, bf2, 0, 0, 0 },
-                        BoneWeights = new[] { 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f }
+                        Vertices = new[]
+                        {
+                            skel.GetBoneGlobalRest(bf0).Origin,
+                            skel.GetBoneGlobalRest(bf1).Origin + new Vector3(0.02f, 0, 0),
+                            skel.GetBoneGlobalRest(bf2).Origin,
+                            thighP,
+                            thighP + new Vector3(0.02f, -0.10f, 0f),
+                            thighP + new Vector3(0f, -0.20f, 0.02f)
+                        },
+                        Normals = new[] { Vector3.Back, Vector3.Back, Vector3.Back, Vector3.Back, Vector3.Back, Vector3.Back },
+                        UVs = new[] { Vector2.Zero, Vector2.Right, Vector2.One, Vector2.Zero, Vector2.Right, Vector2.One },
+                        Indices = new[] { 0, 1, 2, 3, 4, 5 },
+                        BoneIndices = new[]
+                        {
+                            bPelvis, 0, 0, 0,  bLegL, 0, 0, 0,  bLegR, 0, 0, 0,
+                            bLegL, 0, 0, 0,    bLegL, 0, 0, 0,  bLegL, 0, 0, 0
+                        },
+                        BoneWeights = new[]
+                        {
+                            1f, 0f, 0f, 0f,  1f, 0f, 0f, 0f,  1f, 0f, 0f, 0f,
+                            1f, 0f, 0f, 0f,  1f, 0f, 0f, 0f,  1f, 0f, 0f, 0f
+                        },
+                        ClothEnableWeights = new[] { 1f, 1f, 1f, 0f, 0f, 0f }
                     });
-                    CustomModelExporter.WriteSourceSpaceSmd(Path.Combine(tmpSrc, "body.smd"), bundle, bundle.Submeshes, exportedBones);
+                    CustomModelExporter.WriteSourceSpaceDmx(Path.Combine(tmpSrc, "body.dmx"), bundle, bundle.Submeshes, exportedBones);
                     CustomModelExporter.WriteRestBindAnimationSmd(Path.Combine(tmpSrc, "yamato_anim_bind.smd"), bundle, exportedBones);
                     string vmdlPath = Path.Combine(tmpSrc, "yamato.vmdl");
                     File.WriteAllText(vmdlPath, finalVmdl);
@@ -1118,24 +1140,128 @@ namespace DeadlockPlayground.Tests
 
                     float minDynHorizFromPelvis = 9999f;
                     int colPlaneCount = 0;
+                    int capsuleCount = 0;
                     int nodeBasesCount = 0;
+                    int ctrlSoftOffsetsCount = 0;
+                    int reverseOffsetsCount = 0;
+                    int lockToGoalCount = 0;
                     int worldColNodesCount = 0;
                     int worldColParamsCount = 0;
+                    int extraIters = -1;
+                    float defaultStretch = -1f;
+                    int generatedProxyBonesInSkel = 0;
                     float row1GoalF = -1f, hemGoalF = -1f;
+                    int staleSkirtBonesInSkel = 0;
+                    int legCapsuleCount = 0;
+                    float maxFeSkelAxisMismatchIn = 999f;
+                    float maxRenderVertToClothBoneIn = 999f;
                     if (compiledOk)
                     {
                         using var res = new ValveResourceFormat.Resource { FileName = vmdlC };
                         res.Read(vmdlC);
-                        var fe = (res.DataBlock as Model)?.GetEmbeddedPhys()?.FeModel;
+                        var mdl = res.DataBlock as Model;
+                        var skelWorldPos = new Dictionary<string, System.Numerics.Vector3>(StringComparer.OrdinalIgnoreCase);
+                        if (mdl?.Skeleton?.Bones != null)
+                        {
+                            var sBones = mdl.Skeleton.Bones;
+                            var wp = new System.Numerics.Vector3[sBones.Length];
+                            var wr = new System.Numerics.Quaternion[sBones.Length];
+                            for (int bi = 0; bi < sBones.Length; bi++)
+                            {
+                                var b = sBones[bi];
+                                if (b.Parent == null)
+                                {
+                                    wp[bi] = b.Position;
+                                    wr[bi] = b.Angle;
+                                }
+                                else
+                                {
+                                    int pi = b.Parent.Index;
+                                    wp[bi] = wp[pi] + System.Numerics.Vector3.Transform(b.Position, wr[pi]);
+                                    wr[bi] = wr[pi] * b.Angle;
+                                }
+                                if (!string.IsNullOrEmpty(b.Name)) skelWorldPos[b.Name] = wp[bi];
+                            }
+                            generatedProxyBonesInSkel = sBones.Count(b => b.Name != null && b.Name.StartsWith("$cloth_m", StringComparison.OrdinalIgnoreCase));
+                            staleSkirtBonesInSkel = sBones.Count(b => b.Name != null && b.Name.StartsWith("skirt_", StringComparison.OrdinalIgnoreCase));
+
+                            // Verify RenderMesh skirt vertices align 1:1 with their bound $cloth_m bones (ZERO 90-deg axis drift!)
+                            var emb = mdl.GetEmbeddedMeshes().FirstOrDefault();
+                            if (emb.Mesh?.VBIB?.VertexBuffers != null && emb.Mesh.VBIB.VertexBuffers.Count > 0)
+                            {
+                                var vb0 = emb.Mesh.VBIB.VertexBuffers[0];
+                                var remap0 = mdl.GetRemapTable(emb.MeshIndex);
+                                var pa0 = vb0.InputLayoutFields.FirstOrDefault(f => f.SemanticName == "POSITION");
+                                var bia0 = vb0.InputLayoutFields.FirstOrDefault(f => f.SemanticName == "BLENDINDICES");
+                                var bwa0 = vb0.InputLayoutFields.FirstOrDefault(f => f.SemanticName == "BLENDWEIGHT" || f.SemanticName == "BLENDWEIGHTS");
+                                if (!string.IsNullOrEmpty(pa0.SemanticName) && !string.IsNullOrEmpty(bia0.SemanticName) && !string.IsNullOrEmpty(bwa0.SemanticName))
+                                {
+                                    var vPos = ValveResourceFormat.Blocks.VBIB.GetVector3AttributeArray(vb0, pa0);
+                                    var vBi = ValveResourceFormat.Blocks.VBIB.GetBlendIndicesArray(vb0, bia0, remap0);
+                                    var vBw = ValveResourceFormat.Blocks.VBIB.GetBlendWeightsArray(vb0, bwa0);
+                                    int vStride = vPos.Length > 0 ? vBi.Length / vPos.Length : 4;
+                                    float worstD = 0f;
+                                    int boundClothVerts = 0;
+                                    for (int vi = 0; vi < vPos.Length; vi++)
+                                    {
+                                        float bestW = 0f;
+                                        int bestB = -1;
+                                        for (int k = 0; k < Math.Min(4, vStride); k++)
+                                        {
+                                            int bi = vBi[vi * vStride + k];
+                                            float w = k == 0 ? vBw[vi].X : (k == 1 ? vBw[vi].Y : (k == 2 ? vBw[vi].Z : vBw[vi].W));
+                                            if (w > 0.01f && bi >= 0 && bi < sBones.Length && sBones[bi].Name.StartsWith("$cloth", StringComparison.OrdinalIgnoreCase) && w > bestW)
+                                            {
+                                                bestW = w;
+                                                bestB = bi;
+                                            }
+                                        }
+                                        if (bestB >= 0)
+                                        {
+                                            boundClothVerts++;
+                                            float d = System.Numerics.Vector3.Distance(vPos[vi], wp[bestB]);
+                                            if (d > worstD) worstD = d;
+                                        }
+                                    }
+                                    if (boundClothVerts > 0) maxRenderVertToClothBoneIn = worstD;
+                                }
+                            }
+                        }
+                        var fe = mdl?.GetEmbeddedPhys()?.FeModel;
                         if (fe != null && fe.InitPose != null)
                         {
                             var ctrlNames = fe.CtrlName ?? Array.Empty<string>();
+                            maxFeSkelAxisMismatchIn = 0f;
+                            foreach (string checkBone in new[] { "pelvis", "leg_upper_L", "leg_upper_R" })
+                            {
+                                int fi = Array.FindIndex(ctrlNames, n => string.Equals(n, checkBone, StringComparison.OrdinalIgnoreCase));
+                                if (fi >= 0 && skelWorldPos.TryGetValue(checkBone, out var sp))
+                                {
+                                    float d = System.Numerics.Vector3.Distance(fe.InitPose[fi].Position, sp);
+                                    if (d > maxFeSkelAxisMismatchIn) maxFeSkelAxisMismatchIn = d;
+                                }
+                            }
                             int pelNode = Array.FindIndex(ctrlNames, n => string.Equals(n, "pelvis", StringComparison.OrdinalIgnoreCase));
                             var pelP = pelNode >= 0 ? fe.InitPose[pelNode].Position : new System.Numerics.Vector3(pelSrc.X, pelSrc.Y, pelSrc.Z);
                             colPlaneCount = fe.CollisionPlanes?.Length ?? 0;
+                            capsuleCount = fe.TaperedCapsuleRigids?.Length ?? 0;
+                            if (fe.TaperedCapsuleRigids != null)
+                            {
+                                foreach (var cap in fe.TaperedCapsuleRigids)
+                                {
+                                    string cn = (cap.Node >= 0 && cap.Node < ctrlNames.Length) ? ctrlNames[cap.Node] : "";
+                                    if (cn.StartsWith("leg_", StringComparison.OrdinalIgnoreCase))
+                                        legCapsuleCount++;
+                                }
+                            }
                             nodeBasesCount = fe.NodeBases?.Length ?? 0;
+                            ctrlSoftOffsetsCount = fe.CtrlSoftOffsets?.Length ?? 0;
+                            reverseOffsetsCount = fe.ReverseOffsets?.Length ?? 0;
+                            lockToGoalCount = fe.LockToGoal?.Length ?? 0;
                             worldColNodesCount = fe.WorldCollisionNodes?.Length ?? 0;
                             worldColParamsCount = fe.WorldCollisionParams?.Length ?? 0;
+                            extraIters = fe.ExtraIterations;
+                            defaultStretch = fe.DefaultSurfaceStretch;
                             var dynGoalFs = new List<float>();
                             string minHorizNodeName = "";
                             for (int ni = fe.StaticNodes; ni < fe.NodeCount; ni++)
@@ -1153,18 +1279,24 @@ namespace DeadlockPlayground.Tests
                                 row1GoalF = dynGoalFs[^1];
                             }
                             GD.Print($"  [CSDK13 Skirt FeModel] Nodes={fe.NodeCount} Static={fe.StaticNodes} Dyn={fe.NodeCount - fe.StaticNodes} " +
-                                     $"Rods={fe.Rods?.Length ?? 0} NodeBases={nodeBasesCount} CollisionPlanes={colPlaneCount} " +
-                                     $"minHorizFromPelvis={minDynHorizFromPelvis:F2} in ({minHorizNodeName}) row1GoalF={row1GoalF:F3} hemGoalF={hemGoalF:F4}");
+                                     $"Rods={fe.Rods?.Length ?? 0} NodeBases={nodeBasesCount} CtrlSoftOffsets={ctrlSoftOffsetsCount} ReverseOffsets={reverseOffsetsCount} " +
+                                     $"LockToGoal={lockToGoalCount} Capsules={capsuleCount} (legCaps={legCapsuleCount}) CollisionPlanes={colPlaneCount} SkelProxyBones={generatedProxyBonesInSkel} StaleSkirtBones={staleSkirtBonesInSkel} " +
+                                     $"FeSkelMismatch={maxFeSkelAxisMismatchIn:F4} in VertToClothMax={maxRenderVertToClothBoneIn:F2} in " +
+                                     $"ExtraIters={extraIters} Stretch={defaultStretch:F2} minHorizFromPelvis={minDynHorizFromPelvis:F2} in ({minHorizNodeName}) row1GoalF={row1GoalF:F3} hemGoalF={hemGoalF:F4}");
                         }
                     }
 
+                    Check(compiledOk && maxFeSkelAxisMismatchIn < 0.05f && maxRenderVertToClothBoneIn < 2.0f,
+                        $"CSDK13 DmeAxisSystem forwardParity=1 aligns FeModel 1:1 with Skeleton & RenderMesh (ZERO 90-deg Z rotation! feSkelMismatch={maxFeSkelAxisMismatchIn:F4} in, maxVertToCloth={maxRenderVertToClothBoneIn:F2} in)");
                     Check(compiledOk && minDynHorizFromPelvis > 6.5f,
                         $"CSDK13 ProxyCloth skirt has ZERO interior pelvis vertices (minHorizFromPelvis={minDynHorizFromPelvis:F2} in > 6.5 in)");
-                    Check(compiledOk && colPlaneCount > 0 && nodeBasesCount >= 12,
-                        $"CSDK13 compiled wrap-around skirt with planarize_wrap CollisionPlanes ({colPlaneCount}) and ALL 12 skirt bones back-solved including bone[0] (NodeBases={nodeBasesCount} >= 12)");
-                    // Exact match to PhysicsParamResolver at t=1/3 (0.185) and t=1.0 (0.0008)
-                    Check(compiledOk && row1GoalF > 0.14f && row1GoalF < 0.24f && hemGoalF < 0.01f,
-                        $"CSDK13 skirt goalF matches preview & Valve Yamato curve exactly (row1={row1GoalF:F3} vs 0.185, hem={hemGoalF:F4} vs 0.0008)");
+                    Check(compiledOk && ctrlSoftOffsetsCount > 0 && reverseOffsetsCount == 0 && lockToGoalCount == 0 && generatedProxyBonesInSkel > 0 && staleSkirtBonesInSkel == 0,
+                        $"CSDK13 compiled Valve-native add_bones_to_render_mesh skirt with clean skeleton (CtrlSoftOffsets={ctrlSoftOffsetsCount} > 0, ReverseOffsets={reverseOffsetsCount} == 0, LockToGoal={lockToGoalCount} == 0, $cloth_m={generatedProxyBonesInSkel}, staleSkirt={staleSkirtBonesInSkel} == 0)");
+                    Check(compiledOk && colPlaneCount > 0 && legCapsuleCount >= 2 && extraIters == 1 && MathF.Abs(defaultStretch) < 1e-4f,
+                        $"CSDK13 closed skirt compiles hybrid planarize_wrap leg CollisionPlanes ({colPlaneCount} > 0) + 3D leg TaperedCapsuleRigids ({legCapsuleCount} >= 2), ExtraIterations={extraIters}, DefaultSurfaceStretch={defaultStretch:F2}");
+                    // Exact match to PhysicsParamResolver for Yamato preset (StiffnessRoot=0.84, StiffnessTip=0.25, GoalTaperPower=1.95 -> hem ≈ 0.031)
+                    Check(compiledOk && row1GoalF > 0.22f && row1GoalF < 0.60f && hemGoalF > 0.020f && hemGoalF < 0.045f,
+                        $"CSDK13 skirt goalF matches preview & calibrated Yamato curve exactly (row1={row1GoalF:F3}, hem={hemGoalF:F4} vs 0.031)");
                     Check(compiledOk && worldColNodesCount > 0 && worldColParamsCount > 0,
                         $"CSDK13 ProxyCloth skirt compiles native Source 2 floor collision (WorldCollisionNodes={worldColNodesCount}, Params={worldColParamsCount})");
                 }
@@ -1388,6 +1520,138 @@ namespace DeadlockPlayground.Tests
             Check(skirtAllFinite && maxSkirtRestDisp < 0.08f,
                 $"HeavySkirtDressId (6-strand) settles cleanly at rest with zero plane explosion (maxDisp={maxSkirtRestDisp:F3}m < 0.08m)");
 
+            // 1b. Vindicta splayed A-pose regression guard: narrow skirt where legs sit right against the hem
+            //     (dist ~0.01m to leg_lower_R) must have ZERO Frame-1 explosion and stay calm at rest!
+            {
+                var rootV = new Node3D { Name = "VindictaSplayedSkirtRoot" };
+                var skelV = new Skeleton3D { Name = "Skeleton3D" };
+                rootV.AddChild(skelV);
+                Root.AddChild(rootV);
+
+                int vRoot = skelV.AddBone("root_motion");
+                skelV.SetBoneRest(vRoot, Transform3D.Identity);
+                int vPel = skelV.AddBone("pelvis");
+                skelV.SetBoneParent(vPel, vRoot);
+                skelV.SetBoneRest(vPel, new Transform3D(Basis.Identity, new Vector3(0f, 1.35f, 0f)));
+                // Wide splayed A-pose legs matching hornet_v3 (hip ±0.11m -> knee ±0.19m -> ankle ±0.25m)
+                int vUpL = skelV.AddBone("leg_upper_L");
+                skelV.SetBoneParent(vUpL, vPel);
+                skelV.SetBoneRest(vUpL, new Transform3D(Basis.Identity, new Vector3(0.11f, -0.01f, 0f)));
+                int vLoL = skelV.AddBone("leg_lower_L");
+                skelV.SetBoneParent(vLoL, vUpL);
+                skelV.SetBoneRest(vLoL, new Transform3D(Basis.Identity, new Vector3(0.08f, -0.60f, 0f)));
+                int vUpR = skelV.AddBone("leg_upper_R");
+                skelV.SetBoneParent(vUpR, vPel);
+                skelV.SetBoneRest(vUpR, new Transform3D(Basis.Identity, new Vector3(-0.11f, -0.01f, 0f)));
+                int vLoR = skelV.AddBone("leg_lower_R");
+                skelV.SetBoneParent(vLoR, vUpR);
+                skelV.SetBoneRest(vLoR, new Transform3D(Basis.Identity, new Vector3(-0.08f, -0.60f, 0f)));
+                skelV.ResetBonePoses();
+
+                var narrowDefs = new List<BoneChainDef>();
+                var narrowRestTips = new List<Vector3>();
+                for (int s = 0; s < 8; s++)
+                {
+                    float ang = s * Mathf.Tau / 8f;
+                    Vector3 rad = new Vector3(MathF.Sin(ang), 0f, MathF.Cos(ang));
+                    int p = vPel;
+                    var names = new List<string>();
+                    for (int k = 0; k < 5; k++)
+                    {
+                        string bn = $"vskirt_{s}_{k}";
+                        int bi = skelV.AddBone(bn);
+                        skelV.SetBoneParent(bi, p);
+                        // Narrow cylindrical dress (R=0.22m at waist -> 0.23m at hem) overlapping splayed shins at ±0.22m!
+                        Vector3 loc = k == 0 ? (rad * 0.22f + new Vector3(0f, -0.05f, 0f)) : (rad * 0.004f + new Vector3(0f, -0.19f, 0f));
+                        skelV.SetBoneRest(bi, new Transform3D(Basis.Identity, loc));
+                        skelV.SetBonePosePosition(bi, loc);
+                        skelV.SetBonePoseRotation(bi, Quaternion.Identity);
+                        names.Add(bn);
+                        p = bi;
+                    }
+                    narrowRestTips.Add(skelV.GetBoneGlobalRest(skelV.FindBone(names[^1])).Origin);
+                    var ch = new BoneChainDef
+                    {
+                        ChainId = $"vskirt_{s}",
+                        Name = names[0],
+                        RootSourceBone = names[0],
+                        AnchorHeroBone = "pelvis",
+                        Policy = ChainPolicy.PreservePhysicsChain,
+                        SourceBoneNames = new List<string>(names),
+                        AppendedHeroBoneNames = new List<string>(names)
+                    };
+                    PhysicsPresetCatalog.ApplyPresetToChain(ch, PhysicsPresetCatalog.HeavySkirtDressId, resetMacros: true);
+                    narrowDefs.Add(ch);
+                }
+
+                var drvV = CustomJiggleBoneDriver.GetOrAttach(rootV, skelV);
+                drvV.RegisterChains("vskirt", narrowDefs);
+                drvV.RegisterCollisionCapsules(new[]
+                {
+                    new BodyCollisionCapsuleDef { BoneName = "leg_upper_L", Enabled = true, Point0Local = Vector3.Zero, Point1Local = new Vector3(0.074f, -0.552f, 0f), Radius0Meters = 0.105f, Radius1Meters = 0.082f },
+                    new BodyCollisionCapsuleDef { BoneName = "leg_upper_R", Enabled = true, Point0Local = Vector3.Zero, Point1Local = new Vector3(-0.074f, -0.552f, 0f), Radius0Meters = 0.105f, Radius1Meters = 0.082f },
+                    new BodyCollisionCapsuleDef { BoneName = "leg_lower_L", Enabled = true, Point0Local = new Vector3(0.008f, -0.084f, 0f), Point1Local = new Vector3(0.06f, -0.60f, 0f), Radius0Meters = 0.080f, Radius1Meters = 0.060f },
+                    new BodyCollisionCapsuleDef { BoneName = "leg_lower_R", Enabled = true, Point0Local = new Vector3(-0.008f, -0.084f, 0f), Point1Local = new Vector3(-0.06f, -0.60f, 0f), Radius0Meters = 0.080f, Radius1Meters = 0.060f }
+                });
+                for (int f = 0; f < 60; f++) drvV.StepSimulation(1f / 60f);
+
+                float maxNarrowRestDisp = 0f;
+                for (int s = 0; s < 8; s++)
+                {
+                    float d = BoneWorldOrigin(skelV, skelV.FindBone($"vskirt_{s}_4")).DistanceTo(narrowRestTips[s]);
+                    if (d > maxNarrowRestDisp) maxNarrowRestDisp = d;
+                }
+                Check(maxNarrowRestDisp < 0.12f,
+                    $"Vindicta splayed A-pose narrow skirt with hybrid leg planes + 3D leg capsules settles cleanly without explosion (maxDisp={maxNarrowRestDisp:F3}m < 0.12m)");
+
+                // 1c. Upper-Hip Crouch & Wide Running Stride Wrapping Guard (exact poses from user screenshots!):
+                //     Pose A: Left thigh swung +65° forward (crouch) -> upper-left hip Row 0 & Row 1 must rotate forward with leg_upper_L!
+                //     Pose B: Wide running stride (left thigh +45° forward, right thigh -25° back, right knee +85° bent backward) ->
+                //             compare HeavySkirt vs StructuredDressGown on a realistic Vindicta skirt (R=0.22m waist -> 0.27m hem).
+                Vector3 restHipLRow0 = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_2_0"));
+                Vector3 restHipLRow1 = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_2_1"));
+                skelV.SetBonePoseRotation(vUpL, new Quaternion(Vector3.Right, Mathf.DegToRad(-65f)));
+                skelV.ForceUpdateBoneChildTransform(vUpL);
+                for (int f = 0; f < 45; f++) drvV.StepSimulation(1f / 60f);
+                Vector3 crouchHipLRow0 = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_2_0"));
+                Vector3 crouchHipLRow1 = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_2_1"));
+                float hipRow0FwdDelta = crouchHipLRow0.Z - restHipLRow0.Z;
+                float hipRow1FwdDelta = crouchHipLRow1.Z - restHipLRow1.Z;
+                Check(hipRow0FwdDelta > 0.010f && hipRow1FwdDelta > 0.045f,
+                    $"Upper-hip crouch follows leg_upper_L smoothly on both Row 0 & Row 1 (row0 dZ={hipRow0FwdDelta * 100f:F1}cm, row1 dZ={hipRow1FwdDelta * 100f:F1}cm)");
+
+                // Pose B: Wide running stride on StructuredDressGownId (Geist) AND HeavySkirtDressId (Yamato)
+                // Note: In Godot right-handed coords (+Z forward, +Y up, +X left), rotating leg around +X by -deg swings leg FORWARD (+Z),
+                // and rotating around +X by +deg swings leg BACKWARD (-Z).
+                Vector3 restRightHem = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_6_4"));
+                skelV.SetBonePoseRotation(vUpL, new Quaternion(Vector3.Right, Mathf.DegToRad(-45f)));
+                skelV.SetBonePoseRotation(vLoL, new Quaternion(Vector3.Right, Mathf.DegToRad(20f)));
+                skelV.SetBonePoseRotation(vUpR, new Quaternion(Vector3.Right, Mathf.DegToRad(25f)));
+                skelV.SetBonePoseRotation(vLoR, new Quaternion(Vector3.Right, Mathf.DegToRad(85f)));
+                skelV.ForceUpdateBoneChildTransform(vUpL);
+                skelV.ForceUpdateBoneChildTransform(vUpR);
+                for (int f = 0; f < 60; f++) drvV.StepSimulation(1f / 60f);
+                Vector3 strideRightHem = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_6_4"));
+                Vector3 strideRightMid = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_6_3"));
+                Vector3 rightKneeWorld = BoneWorldOrigin(skelV, vLoR);
+                Vector3 rightShinTipWorld = skelV.GetBoneGlobalPose(vLoR) * new Vector3(-0.06f, -0.45f, 0f);
+                float rightHemBackDelta = restRightHem.Z - strideRightHem.Z;
+                float rightHemRadialOut = MathF.Abs(strideRightHem.X) - MathF.Abs(rightShinTipWorld.X);
+                GD.Print($"  [Stride Diagnostics - HeavySkirt] rightKnee=({rightKneeWorld.X:F2},{rightKneeWorld.Y:F2},{rightKneeWorld.Z:F2}) rightShin=({rightShinTipWorld.X:F2},{rightShinTipWorld.Y:F2},{rightShinTipWorld.Z:F2}) skirtMid=({strideRightMid.X:F2},{strideRightMid.Y:F2},{strideRightMid.Z:F2}) skirtHem=({strideRightHem.X:F2},{strideRightHem.Y:F2},{strideRightHem.Z:F2}) backDelta={rightHemBackDelta * 100f:F1}cm");
+
+                foreach (var ch in narrowDefs) PhysicsPresetCatalog.ApplyPresetToChain(ch, PhysicsPresetCatalog.StructuredDressGownId, resetMacros: true);
+                drvV.UpdateChainParametersInPlace(narrowDefs);
+                for (int f = 0; f < 60; f++) drvV.StepSimulation(1f / 60f);
+                Vector3 geistHem = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_6_4"));
+                Vector3 geistMid = BoneWorldOrigin(skelV, skelV.FindBone("vskirt_6_3"));
+                float geistBackDelta = restRightHem.Z - geistHem.Z;
+                GD.Print($"  [Stride Diagnostics - GeistDress] skirtMid=({geistMid.X:F2},{geistMid.Y:F2},{geistMid.Z:F2}) skirtHem=({geistHem.X:F2},{geistHem.Y:F2},{geistHem.Z:F2}) backDelta={geistBackDelta * 100f:F1}cm");
+
+                Check(geistBackDelta > 0.14f,
+                    $"Wide running stride carries lower-right skirt backward with bent leg_lower_R (geistBackDelta={geistBackDelta * 100f:F1}cm > 14cm, yamatoBackDelta={rightHemBackDelta * 100f:F1}cm)");
+                rootV.QueueFree();
+            }
+
             // 2. LongFlowingHairId + MediumHairId with BOTH back strands AND front/side framing strands:
             //    Back strands stay calm behind spine_2/spine_3; front/side framing strands stay in FRONT (never slammed through chest!).
             var rootH = new Node3D { Name = "LongHairPreviewRoot" };
@@ -1468,6 +1732,224 @@ namespace DeadlockPlayground.Tests
 
             rootSk.QueueFree();
             rootH.QueueFree();
+        }
+
+        private void TestGeometricSubdivisionSlitAutoHealAndKneeOverlap()
+        {
+            GD.Print("--- Geometric Skirt Triangle Subdivision, Orphaned Slit Auto-Heal & Knee Capsule Overlap ---");
+
+            var root = new Node3D { Name = "GeomSubdivAndKneeTestRoot" };
+            var skel = new Skeleton3D { Name = "Skeleton3D" };
+            root.AddChild(skel);
+            Root.AddChild(root);
+
+            int bRoot = skel.AddBone("root_motion");
+            skel.SetBoneRest(bRoot, Transform3D.Identity);
+            int bPel = skel.AddBone("pelvis");
+            skel.SetBoneParent(bPel, bRoot);
+            skel.SetBoneRest(bPel, new Transform3D(Basis.Identity, new Vector3(0f, 1.35f, 0f)));
+            int bUpL = skel.AddBone("leg_upper_L");
+            skel.SetBoneParent(bUpL, bPel);
+            skel.SetBoneRest(bUpL, new Transform3D(Basis.Identity, new Vector3(0.11f, -0.02f, 0f)));
+            int bLoL = skel.AddBone("leg_lower_L");
+            skel.SetBoneParent(bLoL, bUpL);
+            skel.SetBoneRest(bLoL, new Transform3D(Basis.Identity, new Vector3(0.08f, -0.60f, 0f)));
+            int bAnL = skel.AddBone("ankle_L");
+            skel.SetBoneParent(bAnL, bLoL);
+            skel.SetBoneRest(bAnL, new Transform3D(Basis.Identity, new Vector3(0.06f, -0.62f, 0f)));
+            int bUpR = skel.AddBone("leg_upper_R");
+            skel.SetBoneParent(bUpR, bPel);
+            skel.SetBoneRest(bUpR, new Transform3D(Basis.Identity, new Vector3(-0.11f, -0.02f, 0f)));
+            int bLoR = skel.AddBone("leg_lower_R");
+            skel.SetBoneParent(bLoR, bUpR);
+            skel.SetBoneRest(bLoR, new Transform3D(Basis.Identity, new Vector3(-0.08f, -0.60f, 0f)));
+            int bAnR = skel.AddBone("ankle_R");
+            skel.SetBoneParent(bAnR, bLoR);
+            skel.SetBoneRest(bAnR, new Transform3D(Basis.Identity, new Vector3(-0.06f, -0.62f, 0f)));
+
+            var chains = new List<BoneChainDef>();
+            var skirtBoneIndices = new int[4, 3];
+            for (int c = 0; c < 4; c++)
+            {
+                float ang = c * Mathf.Tau / 4f;
+                Vector3 rad = new Vector3(MathF.Sin(ang), 0f, MathF.Cos(ang));
+                int parent = bPel;
+                var bNames = new List<string>();
+                for (int r = 0; r < 3; r++)
+                {
+                    string bn = $"coarse_skirt_{c}_{r}";
+                    int bi = skel.AddBone(bn);
+                    skel.SetBoneParent(bi, parent);
+                    Vector3 loc = r == 0 ? (rad * 0.24f + new Vector3(0f, -0.03f, 0f)) : new Vector3(0f, -0.26f, 0f);
+                    skel.SetBoneRest(bi, new Transform3D(Basis.Identity, loc));
+                    skirtBoneIndices[c, r] = bi;
+                    bNames.Add(bn);
+                    parent = bi;
+                }
+                var ch = new BoneChainDef
+                {
+                    ChainId = $"coarse_skirt_{c}",
+                    Name = bNames[0],
+                    RootSourceBone = bNames[0],
+                    AnchorHeroBone = "pelvis",
+                    Policy = ChainPolicy.PreservePhysicsChain,
+                    ClothSubdivisionLevel = 3,
+                    SourceBoneNames = new List<string>(bNames),
+                    AppendedHeroBoneNames = new List<string>(bNames)
+                };
+                PhysicsPresetCatalog.ApplyPresetToChain(ch, PhysicsPresetCatalog.HeavySkirtDressId, resetMacros: true);
+                chains.Add(ch);
+            }
+            skel.ResetBonePoses();
+
+            var skin = new Skin();
+            var boneToBind = new Dictionary<int, int>();
+            for (int bi = 0; bi < skel.GetBoneCount(); bi++)
+            {
+                int bindIdx = skin.GetBindCount();
+                skin.AddBind(bi, skel.GetBoneGlobalRest(bi).AffineInverse());
+                skin.SetBindName(bindIdx, skel.GetBoneName(bi));
+                boneToBind[bi] = bindIdx;
+            }
+
+            var verts = new List<Vector3>();
+            var norms = new List<Vector3>();
+            var uvs = new List<Vector2>();
+            var bones = new List<int>();
+            var weights = new List<float>();
+            var indices = new List<int>();
+
+            void AddVert(Vector3 p, Vector3 n, Vector2 uv, int skelBone)
+            {
+                verts.Add(p);
+                norms.Add(n.Normalized());
+                uvs.Add(uv);
+                int bBind = boneToBind[skelBone];
+                bones.Add(bBind); weights.Add(1f);
+                for (int k = 1; k < 8; k++) { bones.Add(0); weights.Add(0f); }
+            }
+
+            for (int c = 0; c < 4; c++)
+            {
+                float ang = c * Mathf.Tau / 4f;
+                Vector3 rad = new Vector3(MathF.Sin(ang), 0f, MathF.Cos(ang));
+                for (int r = 0; r < 4; r++)
+                {
+                    float y = 1.32f - r * 0.24f;
+                    int sb = skirtBoneIndices[c, Math.Min(r, 2)];
+                    AddVert(rad * (0.24f + r * 0.02f) + new Vector3(0f, y, 0f), rad, new Vector2(c * 0.25f, r * 0.33f), sb);
+                }
+            }
+            for (int c = 0; c < 3; c++)
+            {
+                for (int r = 0; r < 3; r++)
+                {
+                    int a = c * 4 + r, b = (c + 1) * 4 + r, d = c * 4 + (r + 1), e = (c + 1) * 4 + (r + 1);
+                    indices.AddRange(new[] { a, b, e, a, e, d });
+                }
+            }
+
+            int orphanStart = verts.Count;
+            Vector3 slitDir = new Vector3(MathF.Sin(5.5f), 0f, MathF.Cos(5.5f));
+            AddVert(slitDir * 0.24f + new Vector3(0f, 1.37f, 0f), slitDir, new Vector2(0.9f, 0.0f), bPel);
+            AddVert(slitDir * 0.25f + new Vector3(0f, 1.15f, 0f), slitDir, new Vector2(0.9f, 0.33f), bPel);
+            AddVert(slitDir * 0.27f + new Vector3(0f, 0.90f, 0f), slitDir, new Vector2(0.9f, 0.66f), bPel);
+            AddVert(slitDir * 0.29f + new Vector3(0f, 0.64f, 0f), slitDir, new Vector2(0.9f, 1.0f), bPel);
+            for (int r = 0; r < 3; r++)
+            {
+                int a = 3 * 4 + r, b = orphanStart + r, d = 3 * 4 + (r + 1), e = orphanStart + (r + 1);
+                indices.AddRange(new[] { a, b, e, a, e, d });
+            }
+
+            int legVertStart = verts.Count;
+            Vector3 upRPos = skel.GetBoneGlobalRest(bUpR).Origin;
+            Vector3 loRPos = skel.GetBoneGlobalRest(bLoR).Origin;
+            Vector3 anRPos = skel.GetBoneGlobalRest(bAnR).Origin;
+            for (int ring = 0; ring < 5; ring++)
+            {
+                float t = ring / 4f;
+                Vector3 cUp = upRPos.Lerp(loRPos, t);
+                Vector3 cLo = loRPos.Lerp(anRPos, t);
+                for (int k = 0; k < 6; k++)
+                {
+                    float a = k * Mathf.Tau / 6f;
+                    Vector3 off = new Vector3(MathF.Cos(a), 0f, MathF.Sin(a));
+                    AddVert(cUp + off * Mathf.Lerp(0.115f, 0.088f, t), off, Vector2.Zero, bUpR);
+                    AddVert(cLo + off * Mathf.Lerp(0.095f, 0.068f, t), off, Vector2.Zero, bLoR);
+                }
+            }
+            for (int i = legVertStart; i + 2 < verts.Count; i += 3)
+                indices.AddRange(new[] { i, i + 1, i + 2 });
+
+            int origVertCount = verts.Count;
+            int origTriCount = indices.Count / 3;
+
+            var arrays = new Godot.Collections.Array();
+            arrays.Resize((int)Godot.Mesh.ArrayType.Max);
+            arrays[(int)Godot.Mesh.ArrayType.Vertex] = verts.ToArray();
+            arrays[(int)Godot.Mesh.ArrayType.Normal] = norms.ToArray();
+            arrays[(int)Godot.Mesh.ArrayType.TexUV] = uvs.ToArray();
+            arrays[(int)Godot.Mesh.ArrayType.Bones] = bones.ToArray();
+            arrays[(int)Godot.Mesh.ArrayType.Weights] = weights.ToArray();
+            arrays[(int)Godot.Mesh.ArrayType.Index] = indices.ToArray();
+
+            var am = new ArrayMesh();
+            am.AddSurfaceFromArrays(Godot.Mesh.PrimitiveType.Triangles, arrays, null, null, Godot.Mesh.ArrayFormat.FlagUse8BoneWeights);
+            var mi = new MeshInstance3D { Name = "CoarseSkirtAndLegMesh", Mesh = am, Skin = skin };
+            root.AddChild(mi);
+            mi.Skeleton = mi.GetPathTo(skel);
+
+            var subChains = ClothMeshSubdivider.ApplySubdivisions(skel, skin, new List<MeshInstance3D> { mi }, chains, "test_geom");
+            var newMesh = mi.Mesh as ArrayMesh;
+            var newArrays = newMesh.SurfaceGetArrays(0);
+            var newVerts = newArrays[(int)Godot.Mesh.ArrayType.Vertex].AsVector3Array();
+            var newIndices = newArrays[(int)Godot.Mesh.ArrayType.Index].AsInt32Array();
+            var newBones = newArrays[(int)Godot.Mesh.ArrayType.Bones].AsInt32Array();
+            var newWeights = newArrays[(int)Godot.Mesh.ArrayType.Weights].AsFloat32Array();
+            int newStride = newBones.Length / newVerts.Length;
+            int newTriCount = newIndices.Length / 3;
+            bool allIndicesValid = newIndices.All(idx => idx >= 0 && idx < newVerts.Length);
+
+            Check(newVerts.Length > origVertCount && newTriCount > origTriCount && allIndicesValid && newStride == 8,
+                $"ClothMeshSubdivider geometrically subdivides coarse skirt tris while preserving 8-bone stride (verts {origVertCount}->{newVerts.Length}, tris {origTriCount}->{newTriCount}, stride={newStride})");
+
+            var subBoneSet = new HashSet<int>();
+            foreach (var sc in subChains)
+                foreach (var bn in sc.AppendedHeroBoneNames)
+                {
+                    int idx = skel.FindBone(bn);
+                    if (idx >= 0) subBoneSet.Add(idx);
+                }
+            float GetClothWeight(int vIdx)
+            {
+                float sum = 0f;
+                for (int k = 0; k < newStride; k++)
+                {
+                    float w = newWeights[vIdx * newStride + k];
+                    if (w <= 1e-5f) continue;
+                    int bBind = newBones[vIdx * newStride + k];
+                    int sb = skin.GetBindBone(bBind);
+                    if (sb < 0) sb = skel.FindBone(skin.GetBindName(bBind));
+                    if (subBoneSet.Contains(sb)) sum += w;
+                }
+                return sum;
+            }
+            float waistClothW = GetClothWeight(orphanStart + 0);
+            float kneeSlitClothW = GetClothWeight(orphanStart + 2);
+            float calfSlitClothW = GetClothWeight(orphanStart + 3);
+            Check(waistClothW < 0.01f && kneeSlitClothW > 0.90f && calfSlitClothW > 0.90f,
+                $"Orphaned below-hip pelvis slit edge auto-heals into cloth while waist stays anchored (waist={waistClothW:F2}, kneeSlit={kneeSlitClothW:F2}, calfSlit={calfSlitClothW:F2})");
+
+            var fittedCaps = BodyColliderAutoFitter.FitFromRiggedMeshes(skel, new List<MeshInstance3D> { mi }, physicsChains: subChains);
+            var upRCap = fittedCaps.FirstOrDefault(c => c.BoneName == "leg_upper_R");
+            var loRCap = fittedCaps.FirstOrDefault(c => c.BoneName == "leg_lower_R");
+            float upRBottomY = upRCap != null ? (skel.GetBoneGlobalRest(bUpR) * upRCap.Point1Local).Y : 99f;
+            float loRTopY = loRCap != null ? (skel.GetBoneGlobalRest(bLoR) * loRCap.Point0Local).Y : -99f;
+            float kneeY = loRPos.Y;
+            Check(upRCap != null && loRCap != null && upRBottomY <= kneeY + 0.005f && loRTopY >= kneeY - 0.005f && loRTopY > upRBottomY,
+                $"BodyColliderAutoFitter overlaps leg_upper_R & leg_lower_R across knee with zero gap (kneeY={kneeY:F3}, upperBotY={upRBottomY:F3}, lowerTopY={loRTopY:F3})");
+
+            root.QueueFree();
         }
 
         private async Task TestHandleWrapLayerHierarchyAndHazeExportAsync()

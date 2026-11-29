@@ -544,7 +544,7 @@ namespace DeadlockPlayground.Importer
                     AppendPreservedSourceChainToHeroSkeleton(
                         sourceSkeleton, skelToHero, targetSkeleton, heroSkin,
                         chain, activeSlotKey, options.DisabledSourceBones,
-                        preservedSrcToAppendedTgt, result.Report, headSeg, pelvisOffset);
+                        preservedSrcToAppendedTgt, result.Report, headSeg, pelvisOffset, leftLeg, rightLeg);
                     if (result.Report != null)
                         result.Report.Stats.ClothBoneCount += chain.AppendedHeroBoneNames.Count;
                 }
@@ -612,10 +612,16 @@ namespace DeadlockPlayground.Importer
             int origCoreBoneCount = targetSkeleton.HasMeta("OriginalHeroBoneCount")
                 ? targetSkeleton.GetMeta("OriginalHeroBoneCount").AsInt32()
                 : tgtBoneCount;
-            // 0 = none, 1 = leftArm, 2 = rightArm, 3 = leftLeg, 4 = rightLeg, 5 = headSeg, 6 = pelvis, 7 = lowerSpine (0.60x), 8 = midSpine (0.25x)
+            // 0 = none, 1 = leftArm, 2 = rightArm, 3 = leftLeg, 4 = rightLeg, 5 = headSeg,
+            // 6 = pelvis, 7 = lowerSpine (0.60x), 8 = midSpine (0.25x),
+            // 9 = pelvis-anchored skirt/cloth (pelvisOffset + below-hip leg-splay),
+            // 10 = spine_0..3-anchored skirt/coat (0/spineOffset above hip + below-hip leg-splay)
             int spine0Bone = targetSkeleton.FindBone("spine_0");
             int spine1Bone = targetSkeleton.FindBone("spine_1");
+            int spine2Bone = targetSkeleton.FindBone("spine_2");
+            int spine3Bone = targetSkeleton.FindBone("spine_3");
             bool hasMappedSpine0 = spine0Bone >= 0 && FindSourceBoneForTarget(sourceToTargetBoneMap, spine0Bone) >= 0;
+            bool enableSkirtLegSplay = doSnapLegs && leftLeg != null && rightLeg != null;
             byte[] tgtSegmentKind = new byte[tgtBoneCount];
             for (int tb = 0; tb < tgtBoneCount; tb++)
             {
@@ -626,8 +632,9 @@ namespace DeadlockPlayground.Importer
                 else if (headSeg != null && headSeg.AppliesTo(tb, targetSkeleton)) tgtSegmentKind[tb] = 5;
                 else
                 {
-                    // Walk appended/synthetic bones (e.g. skirt chains anchored to pelvis/spine_0/spine_1)
+                    // Walk appended/synthetic bones (e.g. skirt/coat chains anchored to pelvis or spine_0..spine_3)
                     // up to their hero anchor so painted overrides inherit the exact same alignment offset.
+                    bool isAppendedBone = tb >= origCoreBoneCount;
                     int anchor = tb;
                     int guard = 0;
                     while (anchor >= origCoreBoneCount && guard++ < 32)
@@ -636,9 +643,14 @@ namespace DeadlockPlayground.Importer
                         if (p < 0) break;
                         anchor = p;
                     }
-                    if (anchor == pelvisBone) tgtSegmentKind[tb] = 6;
-                    else if (anchor == spine0Bone) tgtSegmentKind[tb] = 7;
-                    else if (anchor == spine1Bone) tgtSegmentKind[tb] = hasMappedSpine0 ? (byte)8 : (byte)7;
+                    if (anchor == pelvisBone)
+                        tgtSegmentKind[tb] = (isAppendedBone && enableSkirtLegSplay) ? (byte)9 : (byte)6;
+                    else if (anchor == spine0Bone)
+                        tgtSegmentKind[tb] = (isAppendedBone && enableSkirtLegSplay) ? (byte)10 : (byte)7;
+                    else if (anchor == spine1Bone)
+                        tgtSegmentKind[tb] = (isAppendedBone && enableSkirtLegSplay) ? (byte)10 : (hasMappedSpine0 ? (byte)8 : (byte)7);
+                    else if (isAppendedBone && enableSkirtLegSplay && (anchor == spine2Bone || anchor == spine3Bone))
+                        tgtSegmentKind[tb] = 10;
                 }
             }
 
@@ -765,13 +777,18 @@ namespace DeadlockPlayground.Importer
                             surfaceOverride.Weights != null && surfaceOverride.Weights.Length >= vCount * 4;
 
                         int[] ovPaletteToTgt = null;
+                        bool[] ovPaletteIsDroppedSubdiv = null;
                         if (hasSurfaceOverride && surfaceOverride.BonePalette != null)
                         {
                             ovPaletteToTgt = new int[surfaceOverride.BonePalette.Length];
+                            ovPaletteIsDroppedSubdiv = new bool[surfaceOverride.BonePalette.Length];
                             for (int p = 0; p < surfaceOverride.BonePalette.Length; p++)
                             {
                                 // Keep -1 when a bone was deleted (e.g. deleted synthetic cloth chain) so we NEVER dump its weight onto bone 0 (root_motion)!
-                                ovPaletteToTgt[p] = FindBoneIndexCaseInsensitive(targetSkeleton, surfaceOverride.BonePalette[p]);
+                                string pName = surfaceOverride.BonePalette[p];
+                                int resolved = FindBoneIndexCaseInsensitive(targetSkeleton, pName);
+                                ovPaletteToTgt[p] = resolved;
+                                ovPaletteIsDroppedSubdiv[p] = resolved < 0 && ClothMeshSubdivider.IsSubdividedClothBoneName(pName);
                             }
                         }
 
@@ -797,41 +814,21 @@ namespace DeadlockPlayground.Importer
 
                             Span<int> topBones = stackalloc int[4];
                             Span<float> topWeights = stackalloc float[4];
+                            Span<int> alignBones = stackalloc int[4];
+                            Span<float> alignWeights = stackalloc float[4];
 
-                            if (hasSurfaceOverride)
-                            {
-                                int baseOff = v * 4;
-                                float sumOv = 0f;
-                                for (int k = 0; k < 4; k++)
-                                {
-                                    int pIdx = surfaceOverride.PaletteIndices[baseOff + k];
-                                    int tb = (ovPaletteToTgt != null && pIdx >= 0 && pIdx < ovPaletteToTgt.Length) ? ovPaletteToTgt[pIdx] : -1;
-                                    float w = tb >= 0 ? Math.Max(0f, surfaceOverride.Weights[baseOff + k]) : 0f;
-                                    topBones[k] = tb >= 0 ? tb : 0;
-                                    topWeights[k] = w;
-                                    sumOv += w;
-                                }
-                                if (sumOv > 0.0001f)
-                                {
-                                    for (int k = 0; k < 4; k++) topWeights[k] /= sumOv;
-                                }
-                                else
-                                {
-                                    topBones[0] = unskinnedFallbackTgtBone; topWeights[0] = 1f;
-                                    topBones[1] = 0; topWeights[1] = 0f;
-                                    topBones[2] = 0; topWeights[2] = 0f;
-                                    topBones[3] = 0; topWeights[3] = 0f;
-                                }
-                            }
-                            else if (isUnskinnedSurface)
+                            // Always compute source-rig weights first for bind-pose Hero-Space Segment Registration
+                            // so user-painted CustomSkinWeightOverrides (e.g. blending upper skirt onto leg_upper_L/R
+                            // in Weight Paint) NEVER retroactively distort/inflate the rest-pose geometry on Confirm!
+                            if (isUnskinnedSurface)
                             {
                                 // Unskinned static submesh inside a pre-rigged model (e.g. Roblox Blender export where the
                                 // Head + Hair + Face mesh has skin=None): bind to nearest core hero bone instead of bone 0 (pelvis)!
-                                topBones[0] = unskinnedFallbackTgtBone;
-                                topWeights[0] = 1.0f;
-                                topBones[1] = 0; topWeights[1] = 0f;
-                                topBones[2] = 0; topWeights[2] = 0f;
-                                topBones[3] = 0; topWeights[3] = 0f;
+                                alignBones[0] = unskinnedFallbackTgtBone;
+                                alignWeights[0] = 1.0f;
+                                alignBones[1] = 0; alignWeights[1] = 0f;
+                                alignBones[2] = 0; alignWeights[2] = 0f;
+                                alignBones[3] = 0; alignWeights[3] = 0f;
                             }
                             else
                             {
@@ -883,45 +880,107 @@ namespace DeadlockPlayground.Importer
                                     }
                                     if (bestIdx != -1 && maxVal > 0.0001f)
                                     {
-                                        topBones[top] = localAccumBones[bestIdx];
-                                        topWeights[top] = maxVal;
+                                        alignBones[top] = localAccumBones[bestIdx];
+                                        alignWeights[top] = maxVal;
                                         localAccumWeights[bestIdx] = -1f; // mark used
                                     }
                                     else
                                     {
-                                        topBones[top] = 0;
-                                        topWeights[top] = 0f;
+                                        alignBones[top] = 0;
+                                        alignWeights[top] = 0f;
                                     }
                                 }
 
-                                float sumW = topWeights[0] + topWeights[1] + topWeights[2] + topWeights[3];
+                                float sumW = alignWeights[0] + alignWeights[1] + alignWeights[2] + alignWeights[3];
                                 if (sumW > 0.0001f)
                                 {
-                                    topWeights[0] /= sumW;
-                                    topWeights[1] /= sumW;
-                                    topWeights[2] /= sumW;
-                                    topWeights[3] /= sumW;
+                                    alignWeights[0] /= sumW;
+                                    alignWeights[1] /= sumW;
+                                    alignWeights[2] /= sumW;
+                                    alignWeights[3] /= sumW;
                                 }
                                 else
                                 {
-                                    topBones[0] = 0;
-                                    topWeights[0] = 1.0f;
+                                    alignBones[0] = 0;
+                                    alignWeights[0] = 1.0f;
+                                }
+                            }
+
+                            if (hasSurfaceOverride)
+                            {
+                                int baseOff = v * 4;
+                                float sumOv = 0f;
+                                bool hasDroppedSubdiv = false;
+                                for (int k = 0; k < 4; k++)
+                                {
+                                    int pIdx = surfaceOverride.PaletteIndices[baseOff + k];
+                                    float rawW = Math.Max(0f, surfaceOverride.Weights[baseOff + k]);
+                                    if (rawW > 0.01f && ovPaletteIsDroppedSubdiv != null && pIdx >= 0 && pIdx < ovPaletteIsDroppedSubdiv.Length && ovPaletteIsDroppedSubdiv[pIdx])
+                                    {
+                                        hasDroppedSubdiv = true;
+                                        break;
+                                    }
+                                    int tb = (ovPaletteToTgt != null && pIdx >= 0 && pIdx < ovPaletteToTgt.Length) ? ovPaletteToTgt[pIdx] : -1;
+                                    float w = tb >= 0 ? rawW : 0f;
+                                    topBones[k] = tb >= 0 ? tb : 0;
+                                    topWeights[k] = w;
+                                    sumOv += w;
+                                }
+                                if (hasDroppedSubdiv)
+                                {
+                                    // Self-heal vertices whose saved override referenced temporary subdivided cloth bones:
+                                    // restore clean source-rig cloth weights so ClothMeshSubdivider re-subdivides them intact!
+                                    for (int k = 0; k < 4; k++)
+                                    {
+                                        topBones[k] = alignBones[k];
+                                        topWeights[k] = alignWeights[k];
+                                    }
+                                }
+                                else if (sumOv > 0.0001f)
+                                {
+                                    for (int k = 0; k < 4; k++) topWeights[k] /= sumOv;
+                                }
+                                else if (!isUnskinnedSurface)
+                                {
+                                    for (int k = 0; k < 4; k++)
+                                    {
+                                        topBones[k] = alignBones[k];
+                                        topWeights[k] = alignWeights[k];
+                                    }
+                                }
+                                else
+                                {
+                                    topBones[0] = unskinnedFallbackTgtBone; topWeights[0] = 1f;
+                                    topBones[1] = 0; topWeights[1] = 0f;
+                                    topBones[2] = 0; topWeights[2] = 0f;
+                                    topBones[3] = 0; topWeights[3] = 0f;
+                                }
+                            }
+                            else
+                            {
+                                for (int k = 0; k < 4; k++)
+                                {
+                                    topBones[k] = alignBones[k];
+                                    topWeights[k] = alignWeights[k];
                                 }
 
-                                // Axial Wrist Twist Gradient Blending (for already-posed source rigs; synthetic pin rigs transform vertices first)
-                                bool isSyntheticPinRigPre = options.Method == RiggingMethod.LandmarkAutoRig ||
-                                    (options.Method == RiggingMethod.PartialBodyAutoRig && options.PartialEngine == PartialBodyEngine.SemiBodyPins);
-                                if (!isSyntheticPinRigPre &&
-                                    ApplyWristTwistBlending(vHero, topBones, topWeights, leftArm, rightArm, tgtTwistL, tgtTwistR))
+                                if (!isUnskinnedSurface)
                                 {
-                                    wristMask[v] = true;
-                                    System.Threading.Interlocked.Increment(ref wristCount);
-                                }
+                                    // Axial Wrist Twist Gradient Blending (for already-posed source rigs; synthetic pin rigs transform vertices first)
+                                    bool isSyntheticPinRigPre = options.Method == RiggingMethod.LandmarkAutoRig ||
+                                        (options.Method == RiggingMethod.PartialBodyAutoRig && options.PartialEngine == PartialBodyEngine.SemiBodyPins);
+                                    if (!isSyntheticPinRigPre &&
+                                        ApplyWristTwistBlending(vHero, topBones, topWeights, leftArm, rightArm, tgtTwistL, tgtTwistR))
+                                    {
+                                        wristMask[v] = true;
+                                        System.Threading.Interlocked.Increment(ref wristCount);
+                                    }
 
-                                // Stabilize neck weights against floating-head stretch (e.g. Paradox/Chrono)
-                                if (options.StabilizeNeckFloatingHead)
-                                {
-                                    StabilizeNeckFloatingHeadVertex(topBones, topWeights, headBonePre, neckBonePre, spine3BonePre, spine2BonePre, vHero.Y);
+                                    // Stabilize neck weights against floating-head stretch (e.g. Paradox/Chrono)
+                                    if (options.StabilizeNeckFloatingHead)
+                                    {
+                                        StabilizeNeckFloatingHeadVertex(topBones, topWeights, headBonePre, neckBonePre, spine3BonePre, spine2BonePre, vHero.Y);
+                                    }
                                 }
                             }
 
@@ -933,14 +992,15 @@ namespace DeadlockPlayground.Importer
                             }
 
                             // Pure Hero-Space Linear Blend Alignment (T_arm_upper, T_arm_lower, T_hand, T_body)
+                            // Uses source-rig alignBones/alignWeights so painted weight overrides remain 100% WYSIWYG.
                             Vector3 blendedPos = Vector3.Zero;
                             Vector3 blendedNorm = Vector3.Zero;
 
                             for (int k = 0; k < 4; k++)
                             {
-                                float w = topWeights[k];
+                                float w = alignWeights[k];
                                 if (w <= 0.0001f) continue;
-                                int tgtBone = topBones[k];
+                                int tgtBone = alignBones[k];
                                 byte segKind = (tgtBone >= 0 && tgtBone < tgtSegmentKind.Length) ? tgtSegmentKind[tgtBone] : (byte)0;
 
                                 Vector3 tPos;
@@ -964,8 +1024,28 @@ namespace DeadlockPlayground.Importer
                                         (tPos, tRot) = headSeg.Evaluate(tgtBone, null, vHero);
                                         break;
                                     case 6:
-                                        tPos = vHero + pelvisOffset;
-                                        tRot = Quaternion.Identity;
+                                        if (enableSkirtLegSplay)
+                                        {
+                                            // If a dropped/disabled skirt edge collapsed onto pelvis strictly below the groin/hip
+                                            // socket, smoothly follow the leg splay too so slit edges never rip away from the skirt.
+                                            Vector3 hipC = (leftLeg.As + rightLeg.As) * 0.5f;
+                                            Vector3 kneeC = (leftLeg.Bs + rightLeg.Bs) * 0.5f;
+                                            Vector3 thV = kneeC - hipC;
+                                            float thLen = thV.Length();
+                                            float dFrac = thLen > 0.10f ? (vHero - hipC).Dot(thV / thLen) / thLen : 0f;
+                                            if (dFrac > 0.18f)
+                                                (tPos, tRot) = EvaluateSkirtLegSplayForBindPose(vHero, leftLeg, rightLeg, pelvisOffset);
+                                            else
+                                            {
+                                                tPos = vHero + pelvisOffset;
+                                                tRot = Quaternion.Identity;
+                                            }
+                                        }
+                                        else
+                                        {
+                                            tPos = vHero + pelvisOffset;
+                                            tRot = Quaternion.Identity;
+                                        }
                                         break;
                                     case 7:
                                         tPos = vHero + pelvisOffset * 0.60f;
@@ -974,6 +1054,12 @@ namespace DeadlockPlayground.Importer
                                     case 8:
                                         tPos = vHero + pelvisOffset * 0.25f;
                                         tRot = Quaternion.Identity;
+                                        break;
+                                    case 9:
+                                        (tPos, tRot) = EvaluateSkirtLegSplayForBindPose(vHero, leftLeg, rightLeg, pelvisOffset);
+                                        break;
+                                    case 10:
+                                        (tPos, tRot) = EvaluateSkirtLegSplayForBindPose(vHero, leftLeg, rightLeg, Vector3.Zero);
                                         break;
                                     default:
                                         tPos = vHero;

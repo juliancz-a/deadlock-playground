@@ -67,10 +67,11 @@ namespace DeadlockPlayground.UI
         private Control _boxTab3WeightPaintHost;
         private HFlowContainer _boxTab3WeightBoneChips;
         private Button _btnChainWeightPaintToggle;
+        private PanelContainer _boxClothSubdivCard;
+        private readonly Button[] _clothSubdivButtons = new Button[3];
+        private Label _lblClothSubdivBadge;
         private HSlider _sliderSelStiffRoot;
         private HSlider _sliderSelStiffTip;
-        private HSlider _sliderSelDamping;
-        private HSlider _sliderSelGravity;
         private HSlider _sliderSelColRadius;
         private HSlider _sliderSelStrayRadius;
         private CheckBox _chkSelStrayUnlimited;
@@ -93,8 +94,6 @@ namespace DeadlockPlayground.UI
         private Label _lblValExtrudeTwist;
         private Label _lblValStiffRoot;
         private Label _lblValStiffTip;
-        private Label _lblValDamping;
-        private Label _lblValGravity;
         private Label _lblValColRadius;
         private Label _lblValStrayRadius;
         private bool _isUpdatingChainInspector;
@@ -126,6 +125,10 @@ namespace DeadlockPlayground.UI
         private float _stressCurHeadPitchDeg = 0f;
         private float _stressCurCrouchLeanDeg = 0f;
         private bool _stressWalkBackShake = false;
+        private bool _stressDeepCrouch = false;
+        private bool _stressSideSlide = false;
+        private float _stressCurDeepCrouchBlend = 0f;
+        private float _stressSideSlideTimer = 0f;
         private float _stressShakePhase = 0f;
         private bool _stressPoseWasActive = false;
         private Vector3 _stressSavedHeroPos = Vector3.Zero;
@@ -139,6 +142,8 @@ namespace DeadlockPlayground.UI
         private HSlider _sliderStressCrouchLean;
         private Label _lblValStressCrouchLean;
         private Button _btnStressWalkShake;
+        private Button _btnStressDeepCrouch;
+        private Button _btnStressSideSlide;
         private Button _btnStressVentMid;
         private Button _btnStressVentEndgame;
         private OptionButton _optStressVentDir;
@@ -792,6 +797,94 @@ namespace DeadlockPlayground.UI
             };
             inspBox.AddChild(_btnSelectPresetCard);
 
+            // Prominent Cloth Mesh Subdivision Card (Yamato / Geist / Cloak dense grid mode — always visible for ProxyCloth)
+            _boxClothSubdivCard = new PanelContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                Visible = false
+            };
+            var subCardStyle = new StyleBoxFlat
+            {
+                BgColor = new Color(0.11f, 0.14f, 0.17f, 0.94f),
+                BorderColor = new Color(0.76f, 0.67f, 0.46f, 0.65f),
+                BorderWidthLeft = 2,
+                BorderWidthRight = 2,
+                BorderWidthTop = 2,
+                BorderWidthBottom = 2,
+                CornerRadiusTopLeft = 8,
+                CornerRadiusTopRight = 8,
+                CornerRadiusBottomLeft = 8,
+                CornerRadiusBottomRight = 8,
+                ContentMarginLeft = 10,
+                ContentMarginRight = 10,
+                ContentMarginTop = 8,
+                ContentMarginBottom = 8
+            };
+            _boxClothSubdivCard.AddThemeStyleboxOverride("panel", subCardStyle);
+            var subCol = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            subCol.AddThemeConstantOverride("separation", 6);
+            _boxClothSubdivCard.AddChild(subCol);
+
+            var subHdrRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            subHdrRow.AddThemeConstantOverride("separation", 6);
+            var lblSubHdr = new Label
+            {
+                Text = "CLOTH MESH SUBDIVISION",
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+            };
+            ImporterStyle.ApplyFontSize(lblSubHdr, ImporterStyle.FontHint);
+            lblSubHdr.AddThemeColorOverride("font_color", PlaygroundThemeHelper.Parchment);
+            _accentLabels.Add(lblSubHdr);
+            subHdrRow.AddChild(lblSubHdr);
+
+            _lblClothSubdivBadge = new Label
+            {
+                Text = "1× Original",
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            ImporterStyle.ApplyFontSize(_lblClothSubdivBadge, ImporterStyle.FontHint);
+            _lblClothSubdivBadge.AddThemeColorOverride("font_color", ThemeManager.GetColor(nameof(ThemePaletteData.SemanticSuccess)));
+            subHdrRow.AddChild(_lblClothSubdivBadge);
+            subCol.AddChild(subHdrRow);
+
+            var subBtnRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            subBtnRow.AddThemeConstantOverride("separation", 6);
+            (string lbl, int lvl, string tip)[] subOpts =
+            {
+                ("1× Original", 1, "Use the model's original sparse cloth bones without subdivision."),
+                ("2× Medium", 2, "Subdivide this cloth group 2× around & down, snapped to the cloth mesh surface (recommended for skirts, dresses, capes & cloaks)."),
+                ("3× High (Yamato)", 3, "High-density cloth grid (up to 24×9) matching Valve's Yamato / Lady Geist smoothness. Eliminates chord-clipping across knees & torso.")
+            };
+            for (int si = 0; si < subOpts.Length; si++)
+            {
+                var (sLbl, sLvl, sTip) = subOpts[si];
+                var bSub = new Button
+                {
+                    Text = sLbl,
+                    ToggleMode = true,
+                    ThemeTypeVariation = "ToolbarButton",
+                    CustomMinimumSize = new Vector2(0, 32),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = sTip
+                };
+                ImporterStyle.ApplyFontSize(bSub, ImporterStyle.FontHint);
+                bSub.Pressed += () => OnClothSubdivisionLevelSelected(sLvl);
+                _clothSubdivButtons[si] = bSub;
+                subBtnRow.AddChild(bSub);
+            }
+            subCol.AddChild(subBtnRow);
+
+            var lblSubHint = new Label
+            {
+                Text = "Auto-subdivides skirts, dresses, capes & cloaks onto a dense surface grid. Works on single-mesh models using existing chain weights (body & leg vertices are untouched).",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            ImporterStyle.ApplyHintStyle(lblSubHint);
+            _secondaryLabels.Add(lblSubHint);
+            subCol.AddChild(lblSubHint);
+
+            inspBox.AddChild(_boxClothSubdivCard);
+
             // Quick Action Row: Apply to Siblings | Paint Weights -> | Pin Root Rigid
             var topQuickRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             topQuickRow.AddThemeConstantOverride("h_separation", 6);
@@ -902,8 +995,8 @@ namespace DeadlockPlayground.UI
             (_sliderMacroColMargin, _lblValMacroColMargin) = AddExplainedSlider(
                 macroStack,
                 "Collision Margin",
-                "Scales the chain's body-clearance sphere radius (1.0× = exact Valve preset).",
-                0.5, 2.0, 0.05, "F2",
+                "Scales the chain's Source 2 cloth_collision_radius$0 sphere radius (1.0× = exact Valve preset, up to 8.0 in).",
+                0.25, 2.50, 0.05, "F2",
                 (v) =>
                 {
                     if (_lblValMacroColMargin != null) _lblValMacroColMargin.Text = $"{v:F2}×";
@@ -913,7 +1006,7 @@ namespace DeadlockPlayground.UI
                         {
                             float ratio = _selectedChain.MacroCollisionScale > 0.05f ? (float)v / _selectedChain.MacroCollisionScale : 1f;
                             _selectedChain.MacroCollisionScale = (float)v;
-                            _selectedChain.CollisionRadiusTipInches = Mathf.Clamp(_selectedChain.CollisionRadiusTipInches * ratio, 0.1f, 6.0f);
+                            _selectedChain.CollisionRadiusTipInches = Mathf.Clamp(_selectedChain.CollisionRadiusTipInches * ratio, 0.1f, 8.0f);
                         }
                         else
                         {
@@ -921,6 +1014,7 @@ namespace DeadlockPlayground.UI
                         }
                         SyncAdvancedSlidersFromSelectedChain();
                         ApplyChainParamsLiveToDriver();
+                        if (_showColliders) RedrawColliderWireframe();
                     }
                 });
             inspBox.AddChild(macroStack);
@@ -1083,46 +1177,11 @@ namespace DeadlockPlayground.UI
                     }
                 });
 
-            (_sliderSelDamping, _lblValDamping) = AddExplainedSlider(
-                sliderStack,
-                "Damping / Air Drag",
-                "Compiled Source 2 PointDamping (0.00 = Valve default 0.000, 1.00 = 0.750).",
-                0.00, 1.00, 0.02, "F2",
-                (v) =>
-                {
-                    float pd = PhysicsParamResolver.ResolveCompiledPointDamping((float)v);
-                    if (_lblValDamping != null) _lblValDamping.Text = $"{v:F2} (pDamp {pd:F2})";
-                    if (!_isUpdatingChainInspector && _selectedChain != null)
-                    {
-                        _selectedChain.Damping = (float)v;
-                        _sliderMacroDamping?.SetValueNoSignal(v);
-                        if (_lblValMacroDamping != null) _lblValMacroDamping.Text = $"{v * 100.0:F0}%";
-                        ApplyChainParamsLiveToDriver();
-                    }
-                });
-
-            (_sliderSelGravity, _lblValGravity) = AddExplainedSlider(
-                sliderStack,
-                "Gravity",
-                "Downward pull (1.0 = 360 in/s² standard, 3.0 = Yamato kimono).",
-                0.0, 3.5, 0.05, "F2",
-                (v) =>
-                {
-                    if (_lblValGravity != null) _lblValGravity.Text = $"{v:F2} ({v * 360.0:F0})";
-                    if (!_isUpdatingChainInspector && _selectedChain != null)
-                    {
-                        _selectedChain.Gravity = (float)v;
-                        _sliderMacroGravity?.SetValueNoSignal(v);
-                        if (_lblValMacroGravity != null) _lblValMacroGravity.Text = $"{v:F2}×";
-                        ApplyChainParamsLiveToDriver();
-                    }
-                });
-
             (_sliderSelColRadius, _lblValColRadius) = AddExplainedSlider(
                 sliderStack,
                 "Tip Collision Radius (in)",
-                "Lower collision sphere radius against body capsules.",
-                0.0, 6.0, 0.1, "F1",
+                "Source 2 cloth_collision_radius$0 at chain tip (inches, resolved via PhysicsParamResolver).",
+                0.0, 8.0, 0.1, "F1",
                 (v) =>
                 {
                     if (_lblValColRadius != null) _lblValColRadius.Text = $"{v:F1} in";
@@ -1131,6 +1190,7 @@ namespace DeadlockPlayground.UI
                         MarkSelectedChainCustomPreset();
                         _selectedChain.CollisionRadiusTipInches = (float)v;
                         ApplyChainParamsLiveToDriver();
+                        if (_showColliders) RedrawColliderWireframe();
                     }
                 });
 
@@ -1397,14 +1457,23 @@ namespace DeadlockPlayground.UI
             _accentLabels.Add(_lblSelectedJointTitle);
             var btnResetJoint = new Button
             {
-                Text = "Reset to Curve",
-                CustomMinimumSize = new Vector2(118, 28),
+                Text = "Reset Bone",
+                CustomMinimumSize = new Vector2(88, 28),
                 ThemeTypeVariation = "ToolbarButton",
-                TooltipText = "Clear custom overrides on this bone so it inherits the chain's root-to-tip curve."
+                TooltipText = "Clear custom overrides on this bone so it inherits the chain's Source 2 root-to-tip curve."
             };
             btnResetJoint.Pressed += ResetSelectedChainJointOverride;
+            var btnResetAllJoints = new Button
+            {
+                Text = "Reset All",
+                CustomMinimumSize = new Vector2(82, 28),
+                ThemeTypeVariation = "ToolbarButton",
+                TooltipText = "Clear ALL per-bone overrides across this entire chain."
+            };
+            btnResetAllJoints.Pressed += ResetAllSelectedChainJointOverrides;
             jointHdrRow.AddChild(_lblSelectedJointTitle);
             jointHdrRow.AddChild(btnResetJoint);
+            jointHdrRow.AddChild(btnResetAllJoints);
             jointEdBox.AddChild(jointHdrRow);
 
             _chkJointSimulate = new CheckBox
@@ -1470,6 +1539,7 @@ namespace DeadlockPlayground.UI
                     jov.CollisionRadiusInches = (float)v;
                     ApplyChainParamsLiveToDriver();
                     RefreshChainJointListUI();
+                    if (_showColliders) RedrawColliderWireframe();
                 });
 
             _chkJointStrayUnlimited = new CheckBox
@@ -2547,8 +2617,6 @@ namespace DeadlockPlayground.UI
                 _sliderSelStiffTip.SetValueNoSignal(_selectedChain.StiffnessTip);
                 _sliderSelTaperPower?.SetValueNoSignal(_selectedChain.GoalTaperPower);
                 if (_lblValTaperPower != null) _lblValTaperPower.Text = $"{_selectedChain.GoalTaperPower:F2}";
-                _sliderSelDamping.SetValueNoSignal(_selectedChain.Damping);
-                _sliderSelGravity.SetValueNoSignal(_selectedChain.Gravity);
                 _sliderSelColRadius.SetValueNoSignal(_selectedChain.CollisionRadiusTipInches);
                 bool strayUnlim = _selectedChain.StrayRadiusInches < 0f;
                 _chkSelStrayUnlimited?.SetPressedNoSignal(strayUnlim);
@@ -2559,12 +2627,10 @@ namespace DeadlockPlayground.UI
                 }
                 float rfDisp = PhysicsParamResolver.ResolveRootGoalForce(_selectedChain.StiffnessRoot);
                 float tfDisp = PhysicsParamResolver.ResolveTipGoalForce(_selectedChain.StiffnessTip, rfDisp);
-                float pdDisp = PhysicsParamResolver.ResolveCompiledPointDamping(_selectedChain.Damping);
                 if (_lblValStiffRoot != null) _lblValStiffRoot.Text = $"{_selectedChain.StiffnessRoot:F2} (gF {rfDisp:F2})";
                 if (_lblValStiffTip != null) _lblValStiffTip.Text = $"{_selectedChain.StiffnessTip:F2} (gF {tfDisp:F3})";
-                if (_lblValDamping != null) _lblValDamping.Text = $"{_selectedChain.Damping:F2} (pDamp {pdDisp:F2})";
-                if (_lblValGravity != null) _lblValGravity.Text = $"{_selectedChain.Gravity:F2} ({_selectedChain.Gravity * 360f:F0})";
                 if (_lblValColRadius != null) _lblValColRadius.Text = $"{_selectedChain.CollisionRadiusTipInches:F1} in";
+                SyncClothSubdivisionCardUI();
                 if (_lblValStrayRadius != null) _lblValStrayRadius.Text = strayUnlim ? "Unlimited (-1)" : $"{_selectedChain.StrayRadiusInches:F1} in";
                 _chkSelPlanarizeBack?.SetPressedNoSignal(_selectedChain.PlanarizeBackBarrier);
                 _chkSelFloorCollision?.SetPressedNoSignal(_selectedChain.FloorCollision);
@@ -2720,19 +2786,13 @@ namespace DeadlockPlayground.UI
                 var ov = _selectedChain.FindJointOverride(bName, appName);
 
                 float t = bones.Count > 1 ? k / (float)(bones.Count - 1) : 0f;
-                float taper = MathF.Pow(1.0f - t, 1.85f);
-                float defRootGoal = Mathf.Clamp(0.55f + 0.30f * _selectedChain.StiffnessRoot, 0.30f, 0.85f);
-                float defTipGoal = Mathf.Clamp(_selectedChain.StiffnessTip * 0.28f, 0.0f, defRootGoal);
-                float defGoal = Mathf.Lerp(defTipGoal, defRootGoal, taper);
-                float defDamp = Mathf.Clamp(_selectedChain.Damping * 0.12f, 0.0f, 0.18f) * (1.0f - t * 0.88f);
-                float defCol = Mathf.Lerp(Mathf.Min(1.6f, _selectedChain.CollisionRadiusTipInches * 0.72f), _selectedChain.CollisionRadiusTipInches, t);
-                float defStray = _selectedChain.StrayRadiusInches;
+                var defResolved = PhysicsParamResolver.ResolveClothNode(_selectedChain, t, k == 0, null);
 
                 bool sim = ov?.Simulate ?? true;
-                float goal = ov?.GoalStrength ?? defGoal;
-                float damp = ov?.GoalDamping ?? defDamp;
-                float col = ov?.CollisionRadiusInches ?? defCol;
-                float stray = ov?.StrayRadiusInches ?? defStray;
+                float goal = ov?.GoalStrength ?? defResolved.GoalStrengthInput;
+                float damp = ov?.GoalDamping ?? defResolved.GoalDamping;
+                float col = ov?.CollisionRadiusInches ?? defResolved.CollisionRadiusInches;
+                float stray = ov?.StrayRadiusInches ?? defResolved.StrayRadiusInches;
                 bool strayUnlim = stray < 0f;
 
                 if (_lblSelectedJointTitle != null)
@@ -2767,6 +2827,83 @@ namespace DeadlockPlayground.UI
             _selectedChain.JointOverrides.RemoveAll(j => j != null && string.Equals(j.BoneName, bName, StringComparison.OrdinalIgnoreCase));
             ApplyChainParamsLiveToDriver();
             RefreshChainJointListUI();
+            if (_showColliders) RedrawColliderWireframe();
+        }
+
+        private void ResetAllSelectedChainJointOverrides()
+        {
+            if (_selectedChain == null) return;
+            int count = _selectedChain.JointOverrides?.Count ?? 0;
+            _selectedChain.JointOverrides?.Clear();
+            ApplyChainParamsLiveToDriver();
+            RefreshChainJointListUI();
+            UpdateSelectedJointEditorUI();
+            if (_showColliders) RedrawColliderWireframe();
+            SetBottomStatus(count > 0
+                ? $"Cleared {count} per-bone override(s) on '{_selectedChain.RootSourceBone}'."
+                : $"No per-bone overrides to clear on '{_selectedChain.RootSourceBone}'.", StatusTone.Info);
+        }
+
+        private void SyncClothSubdivisionCardUI()
+        {
+            if (_boxClothSubdivCard == null) return;
+            if (_selectedChain == null || _selectedChain.Simulation != SimulationKind.ProxyCloth)
+            {
+                _boxClothSubdivCard.Visible = false;
+                return;
+            }
+            _boxClothSubdivCard.Visible = true;
+            int lvl = Math.Clamp(_selectedChain.ClothSubdivisionLevel, 1, 3);
+            for (int i = 0; i < _clothSubdivButtons.Length; i++)
+                _clothSubdivButtons[i]?.SetPressedNoSignal((i + 1) == lvl);
+
+            if (_lblClothSubdivBadge != null)
+            {
+                var sibs = GetSiblingGroupChains(_selectedChain);
+                int origCols = Math.Max(1, sibs.Count);
+                int origRows = Math.Max(2, GetActiveChainBoneNames(_selectedChain).Count);
+                int origBones = origCols * origRows;
+                if (lvl <= 1)
+                {
+                    _lblClothSubdivBadge.Text = $"1× Original ({origBones} bones)";
+                }
+                else
+                {
+                    int colSub = origCols == 1 ? 1 : lvl;
+                    while (colSub > 1 && origCols * colSub > 24) colSub--;
+                    int estCols = origCols == 1 ? 1 : (_selectedChain.OpenSheet ? (origCols - 1) * colSub + 1 : origCols * colSub);
+                    int estRows = Math.Clamp(origRows * lvl, origRows, 9);
+                    _lblClothSubdivBadge.Text = $"{lvl}× ({origBones} → ~{estCols * estRows} bones)";
+                }
+            }
+        }
+
+        private void OnClothSubdivisionLevelSelected(int level)
+        {
+            if (_isUpdatingChainInspector || _selectedChain == null) return;
+            int clamped = Math.Clamp(level, 1, 3);
+            var group = GetSiblingGroupChains(_selectedChain);
+            if (!group.Contains(_selectedChain)) group.Add(_selectedChain);
+
+            int updated = 0;
+            foreach (var ch in group)
+            {
+                if (ch == null) continue;
+                if (ch.ClothSubdivisionLevel != clamped)
+                {
+                    ch.ClothSubdivisionLevel = clamped;
+                    updated++;
+                }
+            }
+            SyncClothSubdivisionCardUI();
+            if (updated > 0)
+            {
+                _baselineSkinOverrides.Clear();
+                MarkRemapStaleAndRefresh();
+                RefreshClothingChainsPanel();
+                string label = clamped == 1 ? "1× Original" : (clamped == 2 ? "2× Medium" : "3× High (Yamato / Geist)");
+                SetBottomStatus($"Set Cloth Mesh Subdivision to {label} across {group.Count} chain(s) — live preview rebuilt.", StatusTone.Success);
+            }
         }
 
         private void SetPhysicsStressTestPose(float headPitchDeg, float crouchLeanDeg, bool walkShake, bool stopVent = false)
@@ -2781,6 +2918,11 @@ namespace DeadlockPlayground.UI
             _btnStressWalkShake?.SetPressedNoSignal(walkShake);
             if (stopVent)
             {
+                _stressDeepCrouch = false;
+                _stressSideSlide = false;
+                _stressSideSlideTimer = 0f;
+                _btnStressDeepCrouch?.SetPressedNoSignal(false);
+                _btnStressSideSlide?.SetPressedNoSignal(false);
                 SetVentStressMode(VentStressMode.None);
             }
             if (!walkShake && _stressHasSavedHeroPos && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
@@ -2822,15 +2964,20 @@ namespace DeadlockPlayground.UI
             if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton)) return false;
 
             // Smoothly sweep current stress pose toward target (~240 deg/s) so preset clicks behave
-            // like real mouse look / crouch transitions instead of teleporting hair through the chest.
+            // like real mouse look / crouch transitions instead of teleporting hair/skirt through the body.
             float stepDeg = MathF.Max(1f, (float)delta * 240f);
             _stressCurHeadPitchDeg = Mathf.MoveToward(_stressCurHeadPitchDeg, _stressHeadPitchDeg, stepDeg);
             _stressCurCrouchLeanDeg = Mathf.MoveToward(_stressCurCrouchLeanDeg, _stressCrouchLeanDeg, stepDeg);
+            float targetDeepCrouch = (_stressDeepCrouch || (_stressSideSlide && _stressSideSlideTimer >= 1.4f)) ? 1.0f : 0.0f;
+            _stressCurDeepCrouchBlend = Mathf.MoveToward(_stressCurDeepCrouchBlend, targetDeepCrouch, (float)delta * 4.5f);
 
             bool anyActive = MathF.Abs(_stressHeadPitchDeg) > 0.25f ||
                              MathF.Abs(_stressCrouchLeanDeg) > 0.25f ||
                              MathF.Abs(_stressCurHeadPitchDeg) > 0.25f ||
                              MathF.Abs(_stressCurCrouchLeanDeg) > 0.25f ||
+                             _stressDeepCrouch ||
+                             _stressCurDeepCrouchBlend > 0.005f ||
+                             _stressSideSlide ||
                              _stressWalkBackShake ||
                              _stressVentMode != VentStressMode.None;
 
@@ -2946,6 +3093,45 @@ namespace DeadlockPlayground.UI
                             _stressVentTimer = 0f;
                         }
                     }
+                    else if (_stressSideSlide)
+                    {
+                        // Deadlock lateral strafe (+-8.5 m/s) + crouch-slide burst (14.5 m/s diagonal deceleration)
+                        // so skirt/coat lateral tension and slide stretching are exposed honestly 1:1 in Godot!
+                        const float cycleDur = 3.2f;
+                        _stressSideSlideTimer = (_stressSideSlideTimer + (float)delta) % cycleDur;
+                        Vector3 localVel;
+                        string phaseLabel;
+                        if (_stressSideSlideTimer < 0.70f)
+                        {
+                            localVel = new Vector3(8.5f, 0f, 0f);
+                            phaseLabel = "STRAFE LEFT  |  8.5 m/s (335 in/s)";
+                        }
+                        else if (_stressSideSlideTimer < 1.40f)
+                        {
+                            localVel = new Vector3(-8.5f, 0f, 0f);
+                            phaseLabel = "STRAFE RIGHT  |  8.5 m/s (335 in/s)";
+                        }
+                        else if (_stressSideSlideTimer < 2.60f)
+                        {
+                            float slideU = (_stressSideSlideTimer - 1.40f) / 1.20f;
+                            float speed = Mathf.Lerp(14.5f, 1.5f, slideU);
+                            localVel = new Vector3(0.65f, 0f, 0.76f) * speed;
+                            phaseLabel = $"CROUCH SLIDE  |  {speed:F1} m/s ({speed / 0.0254f:F0} in/s)";
+                        }
+                        else
+                        {
+                            localVel = Vector3.Zero;
+                            phaseLabel = "SLIDE STOP  |  0.0 m/s  |  Settling...";
+                        }
+                        Basis heroBasis = _previewHeroClone.GlobalTransform.Basis.Orthonormalized();
+                        jiggleDrv.SetVirtualHeroVelocity(heroBasis * localVel, active: true);
+                        jiggleDrv.StrictValveSingleIterationMode = false;
+                        if (_lblStressVentTelemetry != null)
+                        {
+                            _lblStressVentTelemetry.Text = phaseLabel;
+                            _lblStressVentTelemetry.AddThemeColorOverride("font_color", new Color(0.45f, 0.88f, 0.98f));
+                        }
+                    }
                     else
                     {
                         jiggleDrv.SetVirtualHeroVelocity(Vector3.Zero, active: false);
@@ -3026,24 +3212,50 @@ namespace DeadlockPlayground.UI
                 _previewHeroSkeleton.SetBonePoseRotation(bIdx, (deltaQ * baseRot).Normalized());
             }
 
-            ApplyHeroPitchToBone(_stressCurCrouchLeanDeg * 0.30f, "spine_1");
-            ApplyHeroPitchToBone(_stressCurCrouchLeanDeg * 0.35f, "spine_2");
-            ApplyHeroPitchToBone(_stressCurCrouchLeanDeg * 0.35f, "spine_3");
+            float totalCrouchLean = _stressCurCrouchLeanDeg + (_stressCurDeepCrouchBlend * 22.0f);
+            ApplyHeroPitchToBone(totalCrouchLean * 0.30f, "spine_1");
+            ApplyHeroPitchToBone(totalCrouchLean * 0.35f, "spine_2");
+            ApplyHeroPitchToBone(totalCrouchLean * 0.35f, "spine_3");
             // Positive _stressCurHeadPitchDeg = Look Up => negative rotation around +X
             ApplyHeroPitchToBone(-_stressCurHeadPitchDeg * 0.30f, "neck_0", "neck");
             ApplyHeroPitchToBone(-_stressCurHeadPitchDeg * 0.70f, "head");
+
+            // Procedural Deep Crouch (90° thigh forward lift + knee bend + pelvis drop) for live skirt-clipping testing
+            if (_stressCurDeepCrouchBlend > 0.005f)
+            {
+                int pelIdx = FindBoneCI("pelvis");
+                if (pelIdx >= 0)
+                {
+                    int pelParent = _previewHeroSkeleton.GetBoneParent(pelIdx);
+                    Basis pelParentBasis = pelParent >= 0
+                        ? _previewHeroSkeleton.GetBoneGlobalPose(pelParent).Basis.Orthonormalized()
+                        : Basis.Identity;
+                    Vector3 basePelPos = animPlaying
+                        ? _previewHeroSkeleton.GetBonePosePosition(pelIdx)
+                        : _previewHeroSkeleton.GetBoneRest(pelIdx).Origin;
+                    Vector3 dropLocal = pelParentBasis.Inverse() * new Vector3(0f, -0.34f * _stressCurDeepCrouchBlend, 0f);
+                    _previewHeroSkeleton.SetBonePosePosition(pelIdx, basePelPos + dropLocal);
+                }
+                // Rotate thighs forward (-80° around +X) and knees back (+95° around +X)
+                ApplyHeroPitchToBone(-80.0f * _stressCurDeepCrouchBlend, "leg_upper_L");
+                ApplyHeroPitchToBone(-80.0f * _stressCurDeepCrouchBlend, "leg_upper_R");
+                ApplyHeroPitchToBone(95.0f * _stressCurDeepCrouchBlend, "leg_lower_L");
+                ApplyHeroPitchToBone(95.0f * _stressCurDeepCrouchBlend, "leg_lower_R");
+            }
             return true;
         }
 
         private void ResetStressTestBonesToRest()
         {
             if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton)) return;
-            string[] stressBones = { "spine_1", "spine_2", "spine_3", "neck_0", "head" };
+            string[] stressBones = { "pelvis", "spine_1", "spine_2", "spine_3", "neck_0", "head", "leg_upper_L", "leg_upper_R", "leg_lower_L", "leg_lower_R" };
             foreach (string bn in stressBones)
             {
                 int bIdx = _previewHeroSkeleton.FindBone(bn);
                 if (bIdx < 0) continue;
-                _previewHeroSkeleton.SetBonePoseRotation(bIdx, _previewHeroSkeleton.GetBoneRest(bIdx).Basis.Orthonormalized().GetRotationQuaternion());
+                var rest = _previewHeroSkeleton.GetBoneRest(bIdx);
+                _previewHeroSkeleton.SetBonePosePosition(bIdx, rest.Origin);
+                _previewHeroSkeleton.SetBonePoseRotation(bIdx, rest.Basis.Orthonormalized().GetRotationQuaternion());
             }
         }
 
@@ -3257,19 +3469,15 @@ namespace DeadlockPlayground.UI
                 _sliderSelStiffRoot?.SetValueNoSignal(_selectedChain.StiffnessRoot);
                 _sliderSelStiffTip?.SetValueNoSignal(_selectedChain.StiffnessTip);
                 _sliderSelTaperPower?.SetValueNoSignal(_selectedChain.GoalTaperPower);
-                _sliderSelDamping?.SetValueNoSignal(_selectedChain.Damping);
-                _sliderSelGravity?.SetValueNoSignal(_selectedChain.Gravity);
                 _sliderSelColRadius?.SetValueNoSignal(_selectedChain.CollisionRadiusTipInches);
                 float rfDisp = PhysicsParamResolver.ResolveRootGoalForce(_selectedChain.StiffnessRoot);
                 float tfDisp = PhysicsParamResolver.ResolveTipGoalForce(_selectedChain.StiffnessTip, rfDisp);
-                float pdDisp = PhysicsParamResolver.ResolveCompiledPointDamping(_selectedChain.Damping);
                 if (_lblValStiffRoot != null) _lblValStiffRoot.Text = $"{_selectedChain.StiffnessRoot:F2} (gF {rfDisp:F2})";
                 if (_lblValStiffTip != null) _lblValStiffTip.Text = $"{_selectedChain.StiffnessTip:F2} (gF {tfDisp:F3})";
                 if (_lblValTaperPower != null) _lblValTaperPower.Text = $"{_selectedChain.GoalTaperPower:F2}";
-                if (_lblValDamping != null) _lblValDamping.Text = $"{_selectedChain.Damping:F2} (pDamp {pdDisp:F2})";
-                if (_lblValGravity != null) _lblValGravity.Text = $"{_selectedChain.Gravity:F2} ({_selectedChain.Gravity * 360f:F0})";
                 if (_lblValColRadius != null) _lblValColRadius.Text = $"{_selectedChain.CollisionRadiusTipInches:F1} in";
                 SyncSelectedPresetCardUI();
+                SyncClothSubdivisionCardUI();
             }
             finally
             {
@@ -3759,6 +3967,7 @@ namespace DeadlockPlayground.UI
                 ch.FloorCollision = _selectedChain.FloorCollision;
                 ch.AnchorFreeRotate = _selectedChain.AnchorFreeRotate;
                 ch.OpenSheet = _selectedChain.OpenSheet;
+                ch.ClothSubdivisionLevel = _selectedChain.ClothSubdivisionLevel;
                 ch.Friction = _selectedChain.Friction;
                 ch.EnableRibbonExtrude = _selectedChain.EnableRibbonExtrude;
                 ch.ExtrudeRadiusInches = _selectedChain.ExtrudeRadiusInches;
@@ -4250,6 +4459,7 @@ namespace DeadlockPlayground.UI
                 ch.FloorCollision = _selectedChain.FloorCollision;
                 ch.AnchorFreeRotate = _selectedChain.AnchorFreeRotate;
                 ch.OpenSheet = _selectedChain.OpenSheet;
+                ch.ClothSubdivisionLevel = _selectedChain.ClothSubdivisionLevel;
                 ch.Friction = _selectedChain.Friction;
                 ch.EnableRibbonExtrude = _selectedChain.EnableRibbonExtrude;
                 ch.ExtrudeRadiusInches = _selectedChain.ExtrudeRadiusInches;

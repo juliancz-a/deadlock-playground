@@ -555,6 +555,7 @@ namespace DeadlockPlayground.Workspace
                         FloorCollision = c.FloorCollision,
                         AnchorFreeRotate = c.AnchorFreeRotate,
                         OpenSheet = c.OpenSheet,
+                        ClothSubdivisionLevel = c.ClothSubdivisionLevel > 1 ? c.ClothSubdivisionLevel : null,
                         Friction = c.Friction,
                         EnableRibbonExtrude = c.EnableRibbonExtrude,
                         ExtrudeRadiusInches = c.ExtrudeRadiusInches,
@@ -997,6 +998,7 @@ namespace DeadlockPlayground.Workspace
                         FloorCollision = ce.FloorCollision ?? false,
                         AnchorFreeRotate = ce.AnchorFreeRotate ?? false,
                         OpenSheet = ce.OpenSheet ?? true,
+                        ClothSubdivisionLevel = Math.Clamp(ce.ClothSubdivisionLevel ?? 1, 1, 3),
                         Friction = ce.Friction ?? 0.15f,
                         EnableRibbonExtrude = ce.EnableRibbonExtrude ?? false,
                         ExtrudeRadiusInches = ce.ExtrudeRadiusInches ?? 1.0f,
@@ -1142,6 +1144,7 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("floor_collision")] public bool? FloorCollision { get; set; }
         [JsonPropertyName("anchor_free_rotate")] public bool? AnchorFreeRotate { get; set; }
         [JsonPropertyName("open_sheet")] public bool? OpenSheet { get; set; }
+        [JsonPropertyName("cloth_subdivision")] public int? ClothSubdivisionLevel { get; set; }
         [JsonPropertyName("friction")] public float? Friction { get; set; }
         [JsonPropertyName("enable_ribbon_extrude")] public bool? EnableRibbonExtrude { get; set; }
         [JsonPropertyName("extrude_radius")] public float? ExtrudeRadiusInches { get; set; }
