@@ -14,6 +14,8 @@ namespace DeadlockPlayground.UI
         private OptionCardGroup _replaceModeCards;
         private Control _boxHeroKeepSection;
         private Control _boxReplaceModeSection;
+        private Control _boxImportedPartsSection;
+        private Control _boxDonorVanillaSection;
         private MeshThumbnailService _meshThumbService;
         private string _isolatedSubmeshName = "";
 
@@ -222,6 +224,11 @@ namespace DeadlockPlayground.UI
             // =================================================================
             // Section 1: Your model's parts (inside a dedicated scrollable box)
             // =================================================================
+            var importedPartsSection = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            importedPartsSection.AddThemeConstantOverride("separation", ImporterStyle.Gap);
+            _boxImportedPartsSection = importedPartsSection;
+            vBox.AddChild(importedPartsSection);
+
             var partsHeaderRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             partsHeaderRow.AddThemeConstantOverride("separation", 6);
             var lblParts = new Label
@@ -287,7 +294,7 @@ namespace DeadlockPlayground.UI
             ImporterStyle.ApplyFontSize(btnSculptImported, ImporterStyle.FontHint);
             btnSculptImported.Pressed += () => EnterImportedSculptModeForMesh(null);
             partsHeaderRow.AddChild(btnSculptImported);
-            vBox.AddChild(partsHeaderRow);
+            importedPartsSection.AddChild(partsHeaderRow);
 
             // Filter search + chip filters above the scrollable mesh grid
             var chipRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -341,11 +348,11 @@ namespace DeadlockPlayground.UI
             };
             ImporterStyle.ApplyFontSize(_chkLinkWeaponSubmeshes, ImporterStyle.FontHint);
             chipRow.AddChild(_chkLinkWeaponSubmeshes);
-            vBox.AddChild(chipRow);
+            importedPartsSection.AddChild(chipRow);
 
             // Contained scrollable mesh box so long mesh lists scroll cleanly inside this area
             var importedScrollPanel = CreateScrollableMeshArea(320, out _scrollImportedSubmeshes, out _boxImportedSubmeshes);
-            vBox.AddChild(importedScrollPanel);
+            importedPartsSection.AddChild(importedScrollPanel);
 
             // =================================================================
             // Section 2: Keep from original hero (shown only in Partial mode)
@@ -472,12 +479,17 @@ namespace DeadlockPlayground.UI
             // =================================================================
             // Section 3 (Bottom): Lazy-load other Vanilla Game Models + Settings
             // =================================================================
-            vBox.AddChild(new HSeparator());
+            var donorSectionBox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            donorSectionBox.AddThemeConstantOverride("separation", ImporterStyle.Gap);
+            _boxDonorVanillaSection = donorSectionBox;
+            vBox.AddChild(donorSectionBox);
+
+            donorSectionBox.AddChild(new HSeparator());
 
             var (donorCard, donorBody) = CreateInspectorCard(
                 "Add Meshes from Other Vanilla Heroes",
                 "Lazy-load another Deadlock hero (other than the one you are replacing) to borrow its meshes, weapons, or outfit parts.");
-            vBox.AddChild(donorCard);
+            donorSectionBox.AddChild(donorCard);
 
             var donorPickerRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             donorPickerRow.AddThemeConstantOverride("separation", 6);

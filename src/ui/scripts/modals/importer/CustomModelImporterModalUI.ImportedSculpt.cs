@@ -26,22 +26,43 @@ namespace DeadlockPlayground.UI
         private string _activeImpSculptTargetMesh; // null or empty = All Active Meshes
         private bool _impSculptIsolateTarget;
         private bool _impSculptShowShapeDrawer;
+        private bool _impSculptShowExpandDrawer;
 
         private Control _importedSculptViewportHud;
+        private Control _importedSculptLeftRailHud;
+        private Control _importedSculptBottomPillHud;
+        private Control _boxHudShapeScalePopover;
         private Button _btnHudSculptModeBrush;
         private Button _btnHudSculptModeFaces;
+        private Button _btnHudSculptModeCut;
         private OptionButton _optHudSculptTarget;
         private Button _btnHudSculptIsolate;
+        private Button _btnHudHeroVisCycle;
 
-        private HBoxContainer _boxHudBrushTools;
-        private HBoxContainer _boxHudFaceTools;
+        private VBoxContainer _boxHudBrushTools;
+        private VBoxContainer _boxHudFaceTools;
         private HBoxContainer _boxHudBrushSubRow;
         private HBoxContainer _boxHudFaceSubRow;
+        private HBoxContainer _boxHudExtrudeActiveRow;
+        private Label _lblHudExtrudeLiveStatus;
         private HBoxContainer _boxHudShapeScaleRow;
+        private HBoxContainer _boxHudExpandRow;
+        private Button _btnHudExpandDrawerToggle;
+        private Label _lblExpandLoopStatus;
+        private SpinBox _spinExpandLengthCm;
+        private SpinBox _spinExpandSegments;
+        private SpinBox _spinExpandTaper;
+        private Button _btnExpandUndo;
+        private Button _btnExpandClear;
+        private readonly List<MeshExpansionOp> _importedMeshExpansionOps = new();
+        private List<MeshBoundaryLoop> _detectedBoundaryLoops = new();
+        private int _selectedBoundaryLoopIdx = -1;
+        private int _hoveredBoundaryLoopIdx = -1;
+        private MeshInstance3D _boundaryLoopOverlayMesh;
 
         private readonly Button[] _hudSculptModeBtns = new Button[5];
-        private readonly Button[] _hudFaceSelectBtns = new Button[4];
-        private readonly Button[] _hudFaceTransformBtns = new Button[3];
+        private readonly Button[] _hudFaceSelectBtns = new Button[5];
+        private readonly Button[] _hudFaceTransformBtns = new Button[4];
         private readonly Button[] _hudFaceAxisBtns = new Button[4];
         private readonly Button[] _hudSculptHeroVisBtns = new Button[3];
 
@@ -82,13 +103,125 @@ namespace DeadlockPlayground.UI
         private readonly Dictionary<string, float> _perMeshTopFlare = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, float> _perMeshInflateMeters = new(StringComparer.OrdinalIgnoreCase);
 
+        // Vanilla hero mesh non-destructive edit state (unified with Mesh Editor)
+        private bool _isEditingVanillaTarget;
+        private readonly List<MeshExpansionOp> _vanillaMeshExpansionOps = new();
+        private readonly Dictionary<string, Vector3> _vanillaPerMeshScaleXyz = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, float> _vanillaPerMeshBottomFlare = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, float> _vanillaPerMeshTopFlare = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, float> _vanillaPerMeshInflateMeters = new(StringComparer.OrdinalIgnoreCase);
+
         private readonly Dictionary<string, Dictionary<int, Vector3>> _importedSculptDeltas = new(StringComparer.OrdinalIgnoreCase);
-        private readonly List<Dictionary<string, Dictionary<int, Vector3>>> _importedSculptUndoStack = new();
-        private Dictionary<string, Dictionary<int, Vector3>> _pendingImpSculptUndoSnapshot;
+        private readonly MeshEditHistoryManager _meshEditHistory = new(maxSteps: 40);
+        private MeshEditHistorySnapshot _pendingMeshEditSnapshot;
+        private MeshEditHistorySnapshot _pendingScaleParamSnapshot;
+        private bool _impSculptStrokeMutated;
+        private Button _btnImpSculptRedo;
         private bool _isImpSculptBrushing;
         private bool _isSyncingImpSculptUi;
         private Action _impSculptOriginalMeshRestore;
         private readonly Dictionary<MeshInstance3D, Mesh> _impSculptPristineMeshes = new();
+
+        private Dictionary<string, Dictionary<int, Vector3>> GetActiveSculptDeltaDict()
+            => _isEditingVanillaTarget ? _deformSculptDeltas : _importedSculptDeltas;
+
+        private List<MeshExpansionOp> GetActiveExpansionOpsList()
+            => _isEditingVanillaTarget ? _vanillaMeshExpansionOps : _importedMeshExpansionOps;
+
+        private MeshEditHistorySnapshot CaptureMeshEditHistorySnapshot(string label = "Mesh Edit")
+        {
+            return new MeshEditHistorySnapshot
+            {
+                ActionLabel = label,
+                ImportedSculptDeltas = MeshEditHistorySnapshot.DeepCloneDeltas(_importedSculptDeltas),
+                ImportedExpansionOps = MeshEditHistorySnapshot.DeepCloneOps(_importedMeshExpansionOps),
+                ImportedCutMasks = MeshEditHistorySnapshot.DeepCloneMasks(_importedMeshCutMasks),
+                PerMeshScaleXyz = new Dictionary<string, Vector3>(_perMeshScaleXyz, StringComparer.OrdinalIgnoreCase),
+                PerMeshBottomFlare = new Dictionary<string, float>(_perMeshBottomFlare, StringComparer.OrdinalIgnoreCase),
+                PerMeshTopFlare = new Dictionary<string, float>(_perMeshTopFlare, StringComparer.OrdinalIgnoreCase),
+                PerMeshInflateMeters = new Dictionary<string, float>(_perMeshInflateMeters, StringComparer.OrdinalIgnoreCase),
+                GlobalBottomFlare = _globalImpBottomFlare,
+                GlobalTopFlare = _globalImpTopFlare,
+                GlobalInflateMeters = _globalImpInflateMeters,
+                VanillaSculptDeltas = MeshEditHistorySnapshot.DeepCloneDeltas(_deformSculptDeltas),
+                VanillaExpansionOps = MeshEditHistorySnapshot.DeepCloneOps(_vanillaMeshExpansionOps),
+                VanillaCutMasks = MeshEditHistorySnapshot.DeepCloneMasks(_originalMeshCutMasks),
+                VanillaScaleXyz = new Dictionary<string, Vector3>(_vanillaPerMeshScaleXyz, StringComparer.OrdinalIgnoreCase),
+                VanillaBottomFlare = new Dictionary<string, float>(_vanillaPerMeshBottomFlare, StringComparer.OrdinalIgnoreCase),
+                VanillaTopFlare = new Dictionary<string, float>(_vanillaPerMeshTopFlare, StringComparer.OrdinalIgnoreCase),
+                VanillaInflateMeters = new Dictionary<string, float>(_vanillaPerMeshInflateMeters, StringComparer.OrdinalIgnoreCase),
+                SelectedFacesBySurfaceKey = MeshEditHistorySnapshot.DeepCloneFaceSelection(_faceEditSelectedTris),
+                SelectedBoundaryLoopIdx = _selectedBoundaryLoopIdx
+            };
+        }
+
+        private void RestoreMeshEditHistorySnapshot(MeshEditHistorySnapshot snap, bool rebuildPreview = true)
+        {
+            if (snap == null) return;
+
+            _importedSculptDeltas.Clear();
+            foreach (var (k, v) in snap.ImportedSculptDeltas)
+                _importedSculptDeltas[k] = new Dictionary<int, Vector3>(v);
+
+            _importedMeshExpansionOps.Clear();
+            foreach (var op in snap.ImportedExpansionOps)
+                _importedMeshExpansionOps.Add(op.Clone());
+
+            _importedMeshCutMasks.Clear();
+            foreach (var (k, v) in snap.ImportedCutMasks)
+                _importedMeshCutMasks[k] = (int[])v.Clone();
+
+            _perMeshScaleXyz.Clear();
+            foreach (var (k, v) in snap.PerMeshScaleXyz) _perMeshScaleXyz[k] = v;
+            _perMeshBottomFlare.Clear();
+            foreach (var (k, v) in snap.PerMeshBottomFlare) _perMeshBottomFlare[k] = v;
+            _perMeshTopFlare.Clear();
+            foreach (var (k, v) in snap.PerMeshTopFlare) _perMeshTopFlare[k] = v;
+            _perMeshInflateMeters.Clear();
+            foreach (var (k, v) in snap.PerMeshInflateMeters) _perMeshInflateMeters[k] = v;
+            _globalImpBottomFlare = snap.GlobalBottomFlare;
+            _globalImpTopFlare = snap.GlobalTopFlare;
+            _globalImpInflateMeters = snap.GlobalInflateMeters;
+
+            _deformSculptDeltas.Clear();
+            foreach (var (k, v) in snap.VanillaSculptDeltas)
+                _deformSculptDeltas[k] = new Dictionary<int, Vector3>(v);
+
+            _vanillaMeshExpansionOps.Clear();
+            foreach (var op in snap.VanillaExpansionOps)
+                _vanillaMeshExpansionOps.Add(op.Clone());
+
+            _originalMeshCutMasks.Clear();
+            foreach (var (k, v) in snap.VanillaCutMasks)
+                _originalMeshCutMasks[k] = (int[])v.Clone();
+
+            _vanillaPerMeshScaleXyz.Clear();
+            foreach (var (k, v) in snap.VanillaScaleXyz) _vanillaPerMeshScaleXyz[k] = v;
+            _vanillaPerMeshBottomFlare.Clear();
+            foreach (var (k, v) in snap.VanillaBottomFlare) _vanillaPerMeshBottomFlare[k] = v;
+            _vanillaPerMeshTopFlare.Clear();
+            foreach (var (k, v) in snap.VanillaTopFlare) _vanillaPerMeshTopFlare[k] = v;
+            _vanillaPerMeshInflateMeters.Clear();
+            foreach (var (k, v) in snap.VanillaInflateMeters) _vanillaPerMeshInflateMeters[k] = v;
+
+            _faceEditSelectedTris.Clear();
+            foreach (var (sk, tris) in snap.SelectedFacesBySurfaceKey)
+            {
+                if (tris != null && tris.Length > 0)
+                    _faceEditSelectedTris[sk] = new HashSet<int>(tris);
+            }
+            _selectedBoundaryLoopIdx = snap.SelectedBoundaryLoopIdx;
+
+            SyncShapeScaleControlsFromTarget();
+            UpdateImportedSculptStatusLabel();
+            if (rebuildPreview)
+            {
+                if (IsImportedSculptActive())
+                    RefreshImportedSculptPreviewFromCurrentSettings();
+                else
+                    ExecuteLiveRigUpdate();
+            }
+        }
 
         // Live grab-drag state
         private Vector3 _impGrabStartWorld;
@@ -130,197 +263,489 @@ namespace DeadlockPlayground.UI
             return copy.Count > 0 ? copy : null;
         }
 
+        private Button CreateHudIconButton(string iconRes, string tip, bool toggle = false, bool pressed = false, int size = 30, int iconPx = 16, string text = "", string variation = "ToolbarButton")
+        {
+            var btn = CreateViewportHudButton(text, string.IsNullOrEmpty(text) ? size : Math.Max(size, 52), 28, toggle: toggle, pressed: pressed, variation: variation, tip: tip);
+            if (!string.IsNullOrEmpty(iconRes))
+            {
+                SetButtonIcon(btn, iconRes, iconPx);
+                if (string.IsNullOrEmpty(text))
+                    btn.IconAlignment = HorizontalAlignment.Center;
+            }
+            return btn;
+        }
+
+        private void SetMeshEditorHudVisible(bool visible)
+        {
+            if (_importedSculptViewportHud != null) _importedSculptViewportHud.Visible = visible;
+            if (_importedSculptLeftRailHud != null) _importedSculptLeftRailHud.Visible = visible;
+            if (_importedSculptBottomPillHud != null) _importedSculptBottomPillHud.Visible = visible;
+            if (!visible && _boxHudShapeScalePopover != null) _boxHudShapeScalePopover.Visible = false;
+        }
+
+        private void SwitchFromSculptToMeshCutMode()
+        {
+            string targetMesh = _activeImpSculptTargetMesh;
+            bool isVanilla = _isEditingVanillaTarget;
+            ExitImportedSculptMode(bakeToRig: false);
+
+            if (isVanilla)
+            {
+                string keepKey = targetMesh;
+                if (string.IsNullOrEmpty(keepKey))
+                {
+                    var firstKept = _heroKeepCheckboxes.FirstOrDefault(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed && c.HasMeta("SubmeshName"));
+                    keepKey = firstKept != null ? firstKept.GetMeta("SubmeshName").AsString() : "";
+                }
+                if (!string.IsNullOrEmpty(keepKey))
+                {
+                    EnterMeshCutModeForOriginalHero(keepKey, keepKey);
+                    return;
+                }
+            }
+
+            string impMesh = targetMesh;
+            if (string.IsNullOrEmpty(impMesh))
+            {
+                var firstImp = _importedSubmeshCheckboxes.FirstOrDefault(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed && c.HasMeta("SubmeshName"));
+                impMesh = firstImp != null ? firstImp.GetMeta("SubmeshName").AsString() : "";
+            }
+            if (!string.IsNullOrEmpty(impMesh))
+            {
+                EnterMeshCutModeForImportedMesh(impMesh, impMesh);
+            }
+            else
+            {
+                SetBottomStatus("Select a specific mesh in the target dropdown to enter Cut mode.", StatusTone.Warning);
+                EnterImportedSculptModeForMesh(targetMesh, isVanilla);
+            }
+        }
+
         private void BuildImportedSculptViewportHud(Control viewportPanel)
         {
             if (viewportPanel == null) return;
 
-            var margin = new MarginContainer
+            // =====================================================================
+            // ZONE 1: SLIM SINGLE-ROW TOP HEADER BAR
+            // [ Target Dropdown ] [Isolate] | [Sculpt] [Edit] [Cut] | [Mirror] [HeroVis] | [Undo][Redo] [Reset] [Done]
+            // =====================================================================
+            var topMargin = new MarginContainer
             {
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 SizeFlagsVertical = Control.SizeFlags.ExpandFill,
                 MouseFilter = Control.MouseFilterEnum.Ignore
             };
-            margin.AddThemeConstantOverride("margin_left", 10);
-            margin.AddThemeConstantOverride("margin_right", 10);
-            margin.AddThemeConstantOverride("margin_top", 10);
-            viewportPanel.AddChild(margin);
+            topMargin.AddThemeConstantOverride("margin_left", 10);
+            topMargin.AddThemeConstantOverride("margin_right", 10);
+            topMargin.AddThemeConstantOverride("margin_top", 10);
+            viewportPanel.AddChild(topMargin);
 
-            var panel = new PanelContainer
+            var topPanel = new PanelContainer
             {
                 Visible = false,
                 SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
                 SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
                 MouseFilter = Control.MouseFilterEnum.Stop
             };
-            panel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
-            margin.AddChild(panel);
-            _importedSculptViewportHud = panel;
+            topPanel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            topMargin.AddChild(topPanel);
+            _importedSculptViewportHud = topPanel;
 
-            var pad = new MarginContainer();
-            pad.AddThemeConstantOverride("margin_left", 10);
-            pad.AddThemeConstantOverride("margin_right", 10);
-            pad.AddThemeConstantOverride("margin_top", 6);
-            pad.AddThemeConstantOverride("margin_bottom", 6);
-            panel.AddChild(pad);
+            var topPad = new MarginContainer();
+            topPad.AddThemeConstantOverride("margin_left", 8);
+            topPad.AddThemeConstantOverride("margin_right", 8);
+            topPad.AddThemeConstantOverride("margin_top", 5);
+            topPad.AddThemeConstantOverride("margin_bottom", 5);
+            topPanel.AddChild(topPad);
 
-            var root = new VBoxContainer();
-            root.AddThemeConstantOverride("separation", 5);
-            pad.AddChild(root);
+            var topRow = new HBoxContainer();
+            topRow.AddThemeConstantOverride("separation", 5);
+            topPad.AddChild(topRow);
 
-            // =====================================================================
-            // ROW 1: [Brush | Edit Faces] | Target + Isolate | Tools | Mirror | Shape&Scale | Hero | Undo | Reset | Done
-            // =====================================================================
-            var row1 = new HBoxContainer();
-            row1.AddThemeConstantOverride("separation", 5);
-            root.AddChild(row1);
-
-            _btnHudSculptModeBrush = CreateViewportHudButton("Brush", 48, 24, toggle: true, pressed: true, tip: "Freeform 3D sculpt brushes (Grab, Inflate, Shrink, Smooth, Erase)");
-            _btnHudSculptModeBrush.Pressed += () => SetSculptSubMode(faceEdit: false);
-            row1.AddChild(_btnHudSculptModeBrush);
-
-            _btnHudSculptModeFaces = CreateViewportHudButton("Edit Faces", 68, 24, toggle: true, pressed: false, tip: "Blender-style Face Selection & Proportional Drag (Lasso/Box/Paint/Island + G/S/Alt+S)");
-            _btnHudSculptModeFaces.Pressed += () => SetSculptSubMode(faceEdit: true);
-            row1.AddChild(_btnHudSculptModeFaces);
-
-            row1.AddChild(CreateViewportHudSeparator());
-
-            _optHudSculptTarget = new OptionButton { CustomMinimumSize = new Vector2(108, 24), FocusMode = Control.FocusModeEnum.None, TooltipText = "Mesh targeted by Sculpt, Face Edit, and per-mesh Scale/Reshape" };
-            ConfigureOptionButton(_optHudSculptTarget, 108);
+            _optHudSculptTarget = new OptionButton
+            {
+                CustomMinimumSize = new Vector2(148, 28),
+                FocusMode = Control.FocusModeEnum.None,
+                TooltipText = "Target mesh (supports both Imported meshes and Vanilla Hero meshes)"
+            };
+            ConfigureOptionButton(_optHudSculptTarget, 148);
             _optHudSculptTarget.ItemSelected += (idx) =>
             {
                 if (_isSyncingImpSculptUi) return;
                 string meta = _optHudSculptTarget.GetItemMetadata((int)idx).AsString();
-                _activeImpSculptTargetMesh = string.IsNullOrEmpty(meta) ? null : meta;
+                if (meta.StartsWith("vanilla::", StringComparison.OrdinalIgnoreCase))
+                {
+                    _isEditingVanillaTarget = true;
+                    string vKey = meta["vanilla::".Length..];
+                    _activeImpSculptTargetMesh = string.IsNullOrEmpty(vKey) ? null : vKey;
+                }
+                else
+                {
+                    _isEditingVanillaTarget = false;
+                    _activeImpSculptTargetMesh = string.IsNullOrEmpty(meta) ? null : meta;
+                }
                 ClearFaceEditSelection(refreshVisual: false);
+                _selectedBoundaryLoopIdx = -1;
+                _hoveredBoundaryLoopIdx = -1;
                 ApplyImpSculptIsolationVisibility();
                 RefreshImportedSculptPreviewFromCurrentSettings();
                 SyncShapeScaleControlsFromTarget();
                 SyncImportedSculptViewportHud();
             };
-            row1.AddChild(_optHudSculptTarget);
+            topRow.AddChild(_optHudSculptTarget);
 
-            _btnHudSculptIsolate = CreateViewportHudButton("Isolate", 50, 24, toggle: true, pressed: false, tip: "Temporarily hide other submeshes while editing this mesh");
+            _btnHudSculptIsolate = CreateHudIconButton("res://assets/at-icons/target.svg", "Isolate target mesh (temporarily hide other parts)", toggle: true, pressed: false);
             _btnHudSculptIsolate.Toggled += (on) =>
             {
                 _impSculptIsolateTarget = on;
                 ApplyImpSculptIsolationVisibility();
                 ApplyHudSubtleToggleVisual(_btnHudSculptIsolate, on);
             };
-            row1.AddChild(_btnHudSculptIsolate);
+            topRow.AddChild(_btnHudSculptIsolate);
 
-            row1.AddChild(CreateViewportHudSeparator());
+            topRow.AddChild(CreateViewportHudSeparator());
 
-            // Brush tool chips
-            _boxHudBrushTools = new HBoxContainer();
-            _boxHudBrushTools.AddThemeConstantOverride("separation", 4);
-            string[] modeLabels = { "Grab", "Inflate", "Shrink", "Smooth", "Erase" };
-            string[] modeTips =
+            _btnHudSculptModeBrush = CreateHudIconButton("res://assets/at-icons/brush.svg", "Sculpt Mode — Freeform 3D brushes (Grab, Inflate, Shrink, Smooth, Erase)", toggle: true, pressed: true, size: 68, iconPx: 14, text: "Sculpt");
+            _btnHudSculptModeBrush.Pressed += () => SetSculptSubMode(faceEdit: false);
+            topRow.AddChild(_btnHudSculptModeBrush);
+
+            _btnHudSculptModeFaces = CreateHudIconButton("res://assets/at-icons/face.svg", "Edit Mode — Select faces or open rims, then Move (G), Scale (S), Extrude (E), Fill (F), Graft, Flip, or Delete (X)", toggle: true, pressed: false, size: 58, iconPx: 14, text: "Edit");
+            _btnHudSculptModeFaces.Pressed += () => SetSculptSubMode(faceEdit: true);
+            topRow.AddChild(_btnHudSculptModeFaces);
+
+            _btnHudSculptModeCut = CreateHudIconButton("res://assets/at-icons/scissors.svg", "Cut Mode — Delete, isolate, or restore triangles (with Bone Region & Restore tools)", toggle: true, pressed: false, size: 56, iconPx: 14, text: "Cut");
+            _btnHudSculptModeCut.Pressed += SwitchFromSculptToMeshCutMode;
+            topRow.AddChild(_btnHudSculptModeCut);
+
+            topRow.AddChild(CreateViewportHudSeparator());
+
+            _btnImpSculptMirror = CreateHudIconButton("res://assets/at-icons/mirror_horizontally.svg", "Mirror X symmetry for strokes, face selection & extrude", toggle: true, pressed: true);
+            _btnImpSculptMirror.Toggled += (on) => ApplyHudSubtleToggleVisual(_btnImpSculptMirror, on);
+            topRow.AddChild(_btnImpSculptMirror);
+
+            _btnHudHeroVisCycle = CreateHudIconButton("res://assets/at-icons/ghost.svg", "Reference Hero Visibility: Ghost (click or press H to cycle Ghost / Show / Hide)");
+            _btnHudHeroVisCycle.Pressed += () =>
             {
-                "Grab / Pull — drag vertices freely",
-                "Inflate — push vertices outward along normals",
-                "Shrink — tuck vertices inward along normals",
-                "Smooth — relax creases",
-                "Erase — restore sculpted vertices"
+                SetPinEditHeroVisMode((_pinEditHeroVisMode + 1) % 3);
+                SyncImportedSculptViewportHud();
+            };
+            topRow.AddChild(_btnHudHeroVisCycle);
+
+            topRow.AddChild(CreateViewportHudSeparator());
+
+            _btnImpSculptUndo = CreateHudIconButton("res://assets/at-icons/undo.svg", "Undo (Ctrl+Z)");
+            _btnImpSculptUndo.Disabled = true;
+            _btnImpSculptUndo.Pressed += OnImportedSculptUndoPressed;
+            topRow.AddChild(_btnImpSculptUndo);
+
+            _btnImpSculptRedo = CreateHudIconButton("res://assets/at-icons/redo.svg", "Redo (Ctrl+Y / Ctrl+Shift+Z)");
+            _btnImpSculptRedo.Disabled = true;
+            _btnImpSculptRedo.Pressed += OnImportedSculptRedoPressed;
+            topRow.AddChild(_btnImpSculptRedo);
+
+            _btnImpSculptReset = CreateHudIconButton("res://assets/at-icons/arrow_counterclockwise.svg", "Reset all mesh edits on current target (undoable)");
+            _btnImpSculptReset.Disabled = true;
+            _btnImpSculptReset.Pressed += OnImportedSculptResetPressed;
+            topRow.AddChild(_btnImpSculptReset);
+
+            var btnDone = CreateHudIconButton("res://assets/at-icons/checkmark.svg", "Finish editing and bake changes onto the hero rig (Esc)", size: 66, iconPx: 14, text: "Done", variation: "ImporterPrimaryButton");
+            btnDone.Pressed += () => ExitImportedSculptMode(bakeToRig: true);
+            topRow.AddChild(btnDone);
+
+            // =====================================================================
+            // ZONE 2: LEFT VERTICAL BLENDER-STYLE ICON TOOL RAIL + SCALE/FIT POPOVER
+            // =====================================================================
+            var leftMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Ignore
+            };
+            leftMargin.AddThemeConstantOverride("margin_left", 10);
+            leftMargin.AddThemeConstantOverride("margin_top", 52);
+            leftMargin.AddThemeConstantOverride("margin_bottom", 56);
+            viewportPanel.AddChild(leftMargin);
+
+            var leftRow = new HBoxContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                MouseFilter = Control.MouseFilterEnum.Ignore
+            };
+            leftRow.AddThemeConstantOverride("separation", 8);
+            leftMargin.AddChild(leftRow);
+
+            var railPanel = new PanelContainer
+            {
+                Visible = false,
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                MouseFilter = Control.MouseFilterEnum.Stop
+            };
+            railPanel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            leftRow.AddChild(railPanel);
+            _importedSculptLeftRailHud = railPanel;
+
+            var railPad = new MarginContainer();
+            railPad.AddThemeConstantOverride("margin_left", 5);
+            railPad.AddThemeConstantOverride("margin_right", 5);
+            railPad.AddThemeConstantOverride("margin_top", 6);
+            railPad.AddThemeConstantOverride("margin_bottom", 6);
+            railPanel.AddChild(railPad);
+
+            var railRoot = new VBoxContainer();
+            railRoot.AddThemeConstantOverride("separation", 4);
+            railPad.AddChild(railRoot);
+
+            // Sculpt Brush Tool Rail
+            _boxHudBrushTools = new VBoxContainer();
+            _boxHudBrushTools.AddThemeConstantOverride("separation", 4);
+            (string Icon, string Tip)[] brushDefs =
+            {
+                ("res://assets/at-icons/hand.svg", "Grab / Pull — drag vertices freely in 3D"),
+                ("res://assets/at-icons/expand.svg", "Inflate — push vertices outward along normals"),
+                ("res://assets/at-icons/arrow_double_diagonal_reverse.svg", "Shrink — tuck vertices inward along normals"),
+                ("res://assets/at-icons/wave.svg", "Smooth — relax creases and jagged seams"),
+                ("res://assets/at-icons/eraser.svg", "Erase — gradually restore original vertex positions")
             };
             for (int i = 0; i < 5; i++)
             {
                 int cap = i;
-                var mb = CreateViewportHudButton(modeLabels[i], 44, 24, toggle: true, pressed: i == 0, tip: modeTips[i]);
+                var mb = CreateHudIconButton(brushDefs[i].Icon, brushDefs[i].Tip, toggle: true, pressed: i == 0, size: 32, iconPx: 17);
                 mb.Pressed += () => SetActiveImportedSculptMode((ImportedSculptBrushMode)cap);
                 _hudSculptModeBtns[i] = mb;
                 _boxHudBrushTools.AddChild(mb);
             }
-            row1.AddChild(_boxHudBrushTools);
-
-            // Face Edit tool chips
-            _boxHudFaceTools = new HBoxContainer { Visible = false };
-            _boxHudFaceTools.AddThemeConstantOverride("separation", 4);
-            string[] fSelLabels = { "Lasso", "Box", "Paint", "Island" };
-            string[] fSelTips = { "Lasso face select (L)", "Box face select (B)", "Brush paint select (C)", "Linked island select (I)" };
-            for (int i = 0; i < 4; i++)
-            {
-                int cap = i;
-                var fb = CreateViewportHudButton(fSelLabels[i], 44, 24, toggle: true, pressed: i == 0, tip: fSelTips[i]);
-                fb.Pressed += () => { _faceEditSelectTool = (FaceEditSelectTool)cap; SyncImportedSculptViewportHud(); };
-                _hudFaceSelectBtns[i] = fb;
-                _boxHudFaceTools.AddChild(fb);
-            }
-            _boxHudFaceTools.AddChild(CreateViewportHudSeparator());
-            string[] fTrLabels = { "Move (G)", "Scale (S)", "Inflate" };
-            string[] fTrTips = { "Move selected faces (G) — X/Y/Z axis lock", "Scale selected faces (S) — X/Y/Z axis lock", "Inflate/Shrink selected faces along normals (Alt+S)" };
-            for (int i = 0; i < 3; i++)
-            {
-                int cap = i + 1;
-                var tb = CreateViewportHudButton(fTrLabels[i], 54, 24, toggle: true, pressed: false, tip: fTrTips[i]);
-                tb.Pressed += () => BeginFaceEditTransform((FaceEditTransformMode)cap);
-                _hudFaceTransformBtns[i] = tb;
-                _boxHudFaceTools.AddChild(tb);
-            }
-            row1.AddChild(_boxHudFaceTools);
-
-            row1.AddChild(CreateViewportHudSeparator());
-
-            _btnImpSculptMirror = CreateViewportHudButton("Mirror", 46, 24, toggle: true, pressed: true, tip: "Mirror strokes & face selections across X");
-            _btnImpSculptMirror.Toggled += (on) => ApplyHudSubtleToggleVisual(_btnImpSculptMirror, on);
-            row1.AddChild(_btnImpSculptMirror);
-
-            _btnHudShapeDrawerToggle = CreateViewportHudButton("Scale/Fit ▾", 70, 24, toggle: true, pressed: false, tip: "Toggle per-mesh Non-Uniform Scale (SX/SY/SZ) and Bottom Flare / Top Width / Inflate sliders");
+            _boxHudBrushTools.AddChild(new HSeparator());
+            _btnHudShapeDrawerToggle = CreateHudIconButton("res://assets/at-icons/sliders.svg", "Scale & Parametric Fit — Non-uniform SX/SY/SZ, Bottom Flare, Top Width, Inflate", toggle: true, pressed: false, size: 32, iconPx: 17);
             _btnHudShapeDrawerToggle.Toggled += (on) =>
             {
                 _impSculptShowShapeDrawer = on;
-                if (_boxHudShapeScaleRow != null) _boxHudShapeScaleRow.Visible = on;
+                if (_boxHudShapeScalePopover != null) _boxHudShapeScalePopover.Visible = on;
                 ApplyHudSubtleToggleVisual(_btnHudShapeDrawerToggle, on);
             };
-            row1.AddChild(_btnHudShapeDrawerToggle);
+            _boxHudBrushTools.AddChild(_btnHudShapeDrawerToggle);
+            railRoot.AddChild(_boxHudBrushTools);
 
-            row1.AddChild(CreateViewportHudSeparator());
-
-            // Hero Visibility (Show | Ghost | Hide)
-            string[] hvLabels = { "Show", "Ghost", "Hide" };
-            for (int hv = 0; hv < 3; hv++)
+            // Edit Mode Tool Rail (Selection Group + Transform & Essential Topology Group)
+            _boxHudFaceTools = new VBoxContainer { Visible = false };
+            _boxHudFaceTools.AddThemeConstantOverride("separation", 4);
+            (string Icon, string Tip)[] selDefs =
             {
-                int modeIdx = hv;
-                var hb = CreateViewportHudButton(hvLabels[hv], hv == 1 ? 42 : 38, 24, toggle: true, pressed: hv == _pinEditHeroVisMode, tip: "Original hero mesh visibility (Shortcut: H)");
-                hb.Pressed += () => { SetPinEditHeroVisMode(modeIdx); SyncImportedSculptViewportHud(); };
-                _hudSculptHeroVisBtns[hv] = hb;
-                row1.AddChild(hb);
+                ("res://assets/at-icons/lasso.svg", "Lasso Select Faces (L) — Shift: +Add, Alt: -Remove"),
+                ("res://assets/at-icons/selection_square.svg", "Box Select Faces (B) — Shift: +Add, Alt: -Remove"),
+                ("res://assets/at-icons/selection_circle.svg", "Paint Select Faces (C) — [ / ] resizes brush, Alt: -Remove"),
+                ("res://assets/at-icons/mesh_polygon.svg", "Island Select (I) — click any face to select its connected part"),
+                ("res://assets/at-icons/ring.svg", "Open Rim Picker (R) — hover & click any open boundary rim directly in 3D")
+            };
+            for (int i = 0; i < 5; i++)
+            {
+                int cap = i;
+                var fb = CreateHudIconButton(selDefs[i].Icon, selDefs[i].Tip, toggle: true, pressed: i == 0, size: 32, iconPx: 17);
+                fb.Pressed += () =>
+                {
+                    _faceEditSelectTool = (FaceEditSelectTool)cap;
+                    if (_faceEditSelectTool == FaceEditSelectTool.RimLoop)
+                        RefreshDetectedBoundaryLoopsAndOverlay();
+                    else
+                        UpdateBoundaryLoopOverlayVisual();
+                    SyncImportedSculptViewportHud();
+                };
+                _hudFaceSelectBtns[i] = fb;
+                _boxHudFaceTools.AddChild(fb);
             }
 
-            row1.AddChild(CreateViewportHudSeparator());
+            _boxHudFaceTools.AddChild(new HSeparator());
 
-            _btnImpSculptUndo = CreateViewportHudButton("", 26, 24, tip: "Undo last sculpt/face transform (Ctrl+Z)");
-            SetButtonIcon(_btnImpSculptUndo, "res://assets/at-icons/undo.svg", 14);
-            _btnImpSculptUndo.Disabled = true;
-            _btnImpSculptUndo.Pressed += OnImportedSculptUndoPressed;
-            row1.AddChild(_btnImpSculptUndo);
+            (string Icon, string Tip, FaceEditTransformMode Mode)[] trDefs =
+            {
+                ("res://assets/at-icons/move.svg", "Move Selected Faces (G) — X/Y/Z axis lock, O Proportional", FaceEditTransformMode.Move),
+                ("res://assets/at-icons/arrow_double_diagonal.svg", "Scale Selected Faces (S) — X/Y/Z axis lock", FaceEditTransformMode.Scale),
+                ("res://assets/at-icons/sphere.svg", "Inflate / Shrink Selected Faces along Normals (Alt+S)", FaceEditTransformMode.Inflate),
+                ("res://assets/at-icons/cube.svg", "Extrude Selected Faces or Rim (E) — Blender-style live drag, Scroll for rings, X/Y/Z lock", FaceEditTransformMode.Extrude)
+            };
+            for (int i = 0; i < 4; i++)
+            {
+                var capturedMode = trDefs[i].Mode;
+                var tb = CreateHudIconButton(trDefs[i].Icon, trDefs[i].Tip, toggle: true, pressed: false, size: 32, iconPx: 17);
+                tb.Pressed += () =>
+                {
+                    if (capturedMode == FaceEditTransformMode.Extrude)
+                        BeginInteractiveExtrude();
+                    else
+                        BeginFaceEditTransform(capturedMode);
+                };
+                _hudFaceTransformBtns[i] = tb;
+                _boxHudFaceTools.AddChild(tb);
+            }
 
-            _btnImpSculptReset = CreateViewportHudButton("Reset", 44, 24, tip: "Reset reshape, non-uniform scale & sculpt offsets on current target");
-            _btnImpSculptReset.Disabled = true;
-            _btnImpSculptReset.Pressed += OnImportedSculptResetPressed;
-            row1.AddChild(_btnImpSculptReset);
+            var btnGraft = CreateHudIconButton("res://assets/at-icons/sewing_needle.svg", "Graft to Body — Extrude & shrinkwrap selected rim/faces onto the hero body collar", size: 32, iconPx: 17);
+            btnGraft.Pressed += () => ExecuteContextualMeshAction(MeshExpansionOpKind.GraftLoopToHeroBody);
+            _boxHudFaceTools.AddChild(btnGraft);
 
-            var btnDone = CreateViewportHudButton("Done ✓", 56, 24, variation: "ImporterPrimaryButton", tip: "Finish sculpting and bake onto the hero rig (Esc)");
-            btnDone.Pressed += ExitImportedSculptMode;
-            row1.AddChild(btnDone);
+            var btnFill = CreateHudIconButton("res://assets/at-icons/bucket_fill.svg", "Fill Hole (F) — Cap the selected open rim or hole with clean triangles", size: 32, iconPx: 17);
+            btnFill.Pressed += () => ExecuteContextualMeshAction(MeshExpansionOpKind.FillBoundaryHole);
+            _boxHudFaceTools.AddChild(btnFill);
+
+            var btnFlip = CreateHudIconButton("res://assets/at-icons/reverse.svg", "Flip Normals — Reverse winding on selected faces (or entire target if none selected)", size: 32, iconPx: 17);
+            btnFlip.Pressed += () => ExecuteContextualMeshAction(MeshExpansionOpKind.FlipNormals);
+            _boxHudFaceTools.AddChild(btnFlip);
+
+            var btnDelFaces = CreateHudIconButton("res://assets/at-icons/trash_can.svg", "Delete / Cut Selected Faces (X / Del) — Non-destructive triangle cut (undoable)", size: 32, iconPx: 17);
+            btnDelFaces.Pressed += DeleteSelectedFacesInEditMode;
+            _boxHudFaceTools.AddChild(btnDelFaces);
+
+            railRoot.AddChild(_boxHudFaceTools);
+
+            // Compact Floating Scale / Fit Popover (beside left rail when toggled)
+            var scalePopover = new PanelContainer
+            {
+                Visible = false,
+                CustomMinimumSize = new Vector2(236, 0),
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                MouseFilter = Control.MouseFilterEnum.Stop
+            };
+            scalePopover.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            leftRow.AddChild(scalePopover);
+            _boxHudShapeScalePopover = scalePopover;
+
+            var popPad = new MarginContainer();
+            popPad.AddThemeConstantOverride("margin_left", 10);
+            popPad.AddThemeConstantOverride("margin_right", 10);
+            popPad.AddThemeConstantOverride("margin_top", 8);
+            popPad.AddThemeConstantOverride("margin_bottom", 8);
+            scalePopover.AddChild(popPad);
+
+            var popCol = new VBoxContainer();
+            popCol.AddThemeConstantOverride("separation", 6);
+            popPad.AddChild(popCol);
+
+            var popHdr = new HBoxContainer();
+            var lblPopTitle = new Label { Text = "Scale & Fit", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            ImporterStyle.ApplyFontSize(lblPopTitle, ImporterStyle.FontBody);
+            popHdr.AddChild(lblPopTitle);
+            var btnScale11 = CreateViewportHudButton("1:1", 34, 22, tip: "Reset non-uniform scale on target to 1.0");
+            btnScale11.Pressed += () =>
+            {
+                BeginScaleParamHistoryCapture();
+                _isSyncingImpSculptUi = true;
+                _spinMeshScaleX.SetValueNoSignal(1.0);
+                _spinMeshScaleY.SetValueNoSignal(1.0);
+                _spinMeshScaleZ.SetValueNoSignal(1.0);
+                _isSyncingImpSculptUi = false;
+                OnPerMeshScaleOrParamChanged();
+                CommitScaleParamHistoryCapture();
+            };
+            popHdr.AddChild(btnScale11);
+            popCol.AddChild(popHdr);
+
+            SpinBox MakeMeshScaleSpin(string labelText)
+            {
+                var row = new HBoxContainer();
+                row.AddThemeConstantOverride("separation", 6);
+                var l = new Label { Text = labelText, CustomMinimumSize = new Vector2(54, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+                ImporterStyle.ApplyHintStyle(l, wrap: false);
+                var sb = new SpinBox
+                {
+                    MinValue = 0.05, MaxValue = 5.0, Step = 0.005, CustomArrowStep = 0.02, Value = 1.0,
+                    CustomMinimumSize = new Vector2(146, 26),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
+                };
+                ImporterStyle.ApplyFontSize(sb, ImporterStyle.FontHint);
+                sb.ValueChanged += (_) => OnPerMeshScaleOrParamChanged(pushImmediateUndo: true);
+                row.AddChild(l);
+                row.AddChild(sb);
+                popCol.AddChild(row);
+                return sb;
+            }
+
+            _spinMeshScaleX = MakeMeshScaleSpin("Scale X");
+            _spinMeshScaleY = MakeMeshScaleSpin("Scale Y");
+            _spinMeshScaleZ = MakeMeshScaleSpin("Scale Z");
+            popCol.AddChild(new HSeparator());
+
+            (HSlider sld, Label val) AddCompactParam(string lbl, double min, double max, double step, bool pct)
+            {
+                var row = new HBoxContainer();
+                row.AddThemeConstantOverride("separation", 6);
+                var l = new Label { Text = lbl, CustomMinimumSize = new Vector2(54, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+                ImporterStyle.ApplyHintStyle(l, wrap: false);
+                var s = new HSlider { MinValue = min, MaxValue = max, Step = step, Value = 0.0, CustomMinimumSize = new Vector2(106, 20), SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter, FocusMode = Control.FocusModeEnum.None };
+                var v = new Label { Text = pct ? "0%" : "0.0cm", CustomMinimumSize = new Vector2(44, 0), HorizontalAlignment = HorizontalAlignment.Right, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+                ImporterStyle.ApplyHintStyle(v, wrap: false);
+                s.DragStarted += BeginScaleParamHistoryCapture;
+                s.DragEnded += (_) => CommitScaleParamHistoryCapture();
+                s.ValueChanged += (nv) =>
+                {
+                    v.Text = pct ? $"{(nv > 0 ? "+" : "")}{Mathf.RoundToInt((float)nv * 100)}%" : $"{(nv > 0 ? "+" : "")}{nv * 100.0:F1}cm";
+                    OnPerMeshScaleOrParamChanged();
+                };
+                row.AddChild(l);
+                row.AddChild(s);
+                row.AddChild(v);
+                popCol.AddChild(row);
+                return (s, v);
+            }
+
+            (_sliderImpBottomFlare, _lblImpBottomFlareVal) = AddCompactParam("Bottom", -0.50, 0.80, 0.01, true);
+            (_sliderImpTopFlare, _lblImpTopFlareVal) = AddCompactParam("Top", -0.50, 0.80, 0.01, true);
+            (_sliderImpInflate, _lblImpInflateVal) = AddCompactParam("Inflate", -0.05, 0.10, 0.002, false);
 
             // =====================================================================
-            // ROW 2A: Brush Size & Power (shown in Brush mode)
+            // ZONE 3: SINGLE-LINE CONTEXTUAL BOTTOM OPTIONS PILL
             // =====================================================================
+            var bottomMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Ignore
+            };
+            bottomMargin.AddThemeConstantOverride("margin_left", 10);
+            bottomMargin.AddThemeConstantOverride("margin_right", 10);
+            bottomMargin.AddThemeConstantOverride("margin_bottom", 12);
+            viewportPanel.AddChild(bottomMargin);
+
+            var bottomPanel = new PanelContainer
+            {
+                Visible = false,
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkEnd,
+                MouseFilter = Control.MouseFilterEnum.Stop
+            };
+            bottomPanel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            bottomMargin.AddChild(bottomPanel);
+            _importedSculptBottomPillHud = bottomPanel;
+
+            var bottomPad = new MarginContainer();
+            bottomPad.AddThemeConstantOverride("margin_left", 10);
+            bottomPad.AddThemeConstantOverride("margin_right", 10);
+            bottomPad.AddThemeConstantOverride("margin_top", 5);
+            bottomPad.AddThemeConstantOverride("margin_bottom", 5);
+            bottomPanel.AddChild(bottomPad);
+
+            var bottomStack = new VBoxContainer();
+            bottomStack.AddThemeConstantOverride("separation", 0);
+            bottomPad.AddChild(bottomStack);
+
+            // Contextual Row A: Sculpt Brush Size & Power
             _boxHudBrushSubRow = new HBoxContainer();
             _boxHudBrushSubRow.AddThemeConstantOverride("separation", 6);
-            root.AddChild(_boxHudBrushSubRow);
+            bottomStack.AddChild(_boxHudBrushSubRow);
 
-            var lblSz = new Label { Text = "Brush Size:", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+            var lblSz = new Label { Text = "Size", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(lblSz, wrap: false);
             _boxHudBrushSubRow.AddChild(lblSz);
             _sliderImpSculptRadius = new HSlider
             {
                 MinValue = 0.03, MaxValue = 0.35, Step = 0.005, Value = 0.12,
-                CustomMinimumSize = new Vector2(110, 20),
+                CustomMinimumSize = new Vector2(115, 20),
                 SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
-                FocusMode = Control.FocusModeEnum.None
+                FocusMode = Control.FocusModeEnum.None,
+                TooltipText = "Brush radius in meters (Shortcuts: [ and ])"
             };
-            _lblImpSculptRadiusVal = new Label { Text = "0.12m", CustomMinimumSize = new Vector2(40, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+            _lblImpSculptRadiusVal = new Label { Text = "0.12m", CustomMinimumSize = new Vector2(42, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(_lblImpSculptRadiusVal, wrap: false);
             _sliderImpSculptRadius.ValueChanged += (v) => { if (_lblImpSculptRadiusVal != null) _lblImpSculptRadiusVal.Text = $"{v:F2}m"; };
             _boxHudBrushSubRow.AddChild(_sliderImpSculptRadius);
@@ -328,46 +753,44 @@ namespace DeadlockPlayground.UI
 
             _boxHudBrushSubRow.AddChild(CreateViewportHudSeparator());
 
-            var lblPw = new Label { Text = "Power:", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+            var lblPw = new Label { Text = "Power", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(lblPw, wrap: false);
             _boxHudBrushSubRow.AddChild(lblPw);
             _sliderImpSculptStrength = new HSlider
             {
                 MinValue = 0.05, MaxValue = 1.0, Step = 0.01, Value = 0.55,
-                CustomMinimumSize = new Vector2(100, 20),
+                CustomMinimumSize = new Vector2(105, 20),
                 SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
                 FocusMode = Control.FocusModeEnum.None
             };
-            _lblImpSculptStrengthVal = new Label { Text = "55%", CustomMinimumSize = new Vector2(34, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+            _lblImpSculptStrengthVal = new Label { Text = "55%", CustomMinimumSize = new Vector2(36, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(_lblImpSculptStrengthVal, wrap: false);
             _sliderImpSculptStrength.ValueChanged += (v) => { if (_lblImpSculptStrengthVal != null) _lblImpSculptStrengthVal.Text = $"{Mathf.RoundToInt((float)v * 100)}%"; };
             _boxHudBrushSubRow.AddChild(_sliderImpSculptStrength);
             _boxHudBrushSubRow.AddChild(_lblImpSculptStrengthVal);
 
-            // =====================================================================
-            // ROW 2B: Face Edit Controls (Proportional Editing, Axis Lock, Grow/Shrink)
-            // =====================================================================
+            // Contextual Row B: Edit Mode Options (X-Ray, Grow/Shrink/Clear, Prop Edit, Axis, Count)
             _boxHudFaceSubRow = new HBoxContainer { Visible = false };
             _boxHudFaceSubRow.AddThemeConstantOverride("separation", 5);
-            root.AddChild(_boxHudFaceSubRow);
+            bottomStack.AddChild(_boxHudFaceSubRow);
 
-            _btnFaceSelThrough = CreateViewportHudButton("Through (T)", 72, 22, toggle: true, pressed: true, tip: "Select faces through front & back sides (T)");
+            _btnFaceSelThrough = CreateHudIconButton("res://assets/at-icons/box_wireframe.svg", "Select Through / X-Ray (T) — select both front & back faces", toggle: true, pressed: true, size: 28, iconPx: 15);
             _btnFaceSelThrough.Toggled += (on) => { _faceEditSelectThrough = on; RefreshFaceEditOverlay3D(); ApplyHudSubtleToggleVisual(_btnFaceSelThrough, on); };
             _boxHudFaceSubRow.AddChild(_btnFaceSelThrough);
 
-            var btnGrow = CreateViewportHudButton("Grow +", 50, 22, tip: "Grow selection (+)");
+            var btnGrow = CreateHudIconButton("res://assets/at-icons/plus_sign_in_square.svg", "Grow selection (+)", size: 28, iconPx: 15);
             btnGrow.Pressed += () => GrowOrShrinkFaceSelection(true);
-            var btnShrink = CreateViewportHudButton("Shrink -", 54, 22, tip: "Shrink selection (-)");
+            var btnShrink = CreateHudIconButton("res://assets/at-icons/dash_in_square.svg", "Shrink selection (-)", size: 28, iconPx: 15);
             btnShrink.Pressed += () => GrowOrShrinkFaceSelection(false);
-            var btnClearSel = CreateViewportHudButton("Clear", 42, 22, tip: "Clear face selection (Ctrl+D)");
-            btnClearSel.Pressed += () => ClearFaceEditSelection();
+            var btnClearSel = CreateHudIconButton("res://assets/at-icons/cross.svg", "Clear selection (Ctrl+D)", size: 28, iconPx: 14);
+            btnClearSel.Pressed += () => { ClearFaceEditSelection(); _selectedBoundaryLoopIdx = -1; UpdateBoundaryLoopOverlayVisual(); SyncImportedSculptViewportHud(); };
             _boxHudFaceSubRow.AddChild(btnGrow);
             _boxHudFaceSubRow.AddChild(btnShrink);
             _boxHudFaceSubRow.AddChild(btnClearSel);
 
             _boxHudFaceSubRow.AddChild(CreateViewportHudSeparator());
 
-            _btnFacePropEdit = CreateViewportHudButton("Prop. Edit (O)", 82, 22, toggle: true, pressed: true, tip: "Proportional Editing (O) — smoothly pulls nearby vertices within falloff radius");
+            _btnFacePropEdit = CreateHudIconButton("res://assets/at-icons/magnet.svg", "Proportional Editing (O) — smoothly pulls nearby vertices within radius", toggle: true, pressed: true, size: 28, iconPx: 15);
             _btnFacePropEdit.Toggled += (on) => { _faceEditProportional = on; ApplyHudSubtleToggleVisual(_btnFacePropEdit, on); };
             _boxHudFaceSubRow.AddChild(_btnFacePropEdit);
 
@@ -377,7 +800,7 @@ namespace DeadlockPlayground.UI
                 CustomMinimumSize = new Vector2(80, 20),
                 SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
                 FocusMode = Control.FocusModeEnum.None,
-                TooltipText = "Proportional falloff radius in meters (scroll wheel while dragging)"
+                TooltipText = "Proportional falloff radius in meters (scroll wheel while moving)"
             };
             _lblFacePropRadiusVal = new Label { Text = "0.14m", CustomMinimumSize = new Vector2(38, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(_lblFacePropRadiusVal, wrap: false);
@@ -391,78 +814,26 @@ namespace DeadlockPlayground.UI
             for (int a = 0; a < 4; a++)
             {
                 int cap = a;
-                var ab = CreateViewportHudButton(axisLabels[a], a == 0 ? 36 : 24, 22, toggle: true, pressed: a == 0, tip: $"Axis lock: {axisLabels[a]}");
+                var ab = CreateViewportHudButton(axisLabels[a], a == 0 ? 36 : 24, 24, toggle: true, pressed: a == 0, tip: $"Axis lock: {axisLabels[a]}");
                 ab.Pressed += () => { _faceEditAxisLock = cap; UpdateFaceEditAxisGuideVisual(); SyncImportedSculptViewportHud(); };
                 _hudFaceAxisBtns[a] = ab;
                 _boxHudFaceSubRow.AddChild(ab);
             }
 
+            _boxHudFaceSubRow.AddChild(CreateViewportHudSeparator());
+
             _lblFaceSelCount = new Label { Text = "0 faces", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(_lblFaceSelCount, wrap: false);
             _boxHudFaceSubRow.AddChild(_lblFaceSelCount);
 
-            // =====================================================================
-            // ROW 3: Per-Mesh Non-Uniform Scale (SX/SY/SZ) + Parametric Fit Drawer
-            // =====================================================================
-            _boxHudShapeScaleRow = new HBoxContainer { Visible = false };
-            _boxHudShapeScaleRow.AddThemeConstantOverride("separation", 5);
-            root.AddChild(_boxHudShapeScaleRow);
+            // Contextual Row C: Active Interactive Extrude (E) Live Readout
+            _boxHudExtrudeActiveRow = new HBoxContainer { Visible = false };
+            _boxHudExtrudeActiveRow.AddThemeConstantOverride("separation", 8);
+            bottomStack.AddChild(_boxHudExtrudeActiveRow);
 
-            SpinBox MakeMeshScaleSpin(string prefix)
-            {
-                var sb = new SpinBox
-                {
-                    MinValue = 0.05, MaxValue = 5.0, Step = 0.001, CustomArrowStep = 0.01, Value = 1.0,
-                    Prefix = prefix, CustomMinimumSize = new Vector2(72, 24),
-                    SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
-                };
-                ImporterStyle.ApplyFontSize(sb, ImporterStyle.FontHint);
-                sb.ValueChanged += (_) => OnPerMeshScaleOrParamChanged();
-                return sb;
-            }
-
-            _spinMeshScaleX = MakeMeshScaleSpin("SX:");
-            _spinMeshScaleY = MakeMeshScaleSpin("SY:");
-            _spinMeshScaleZ = MakeMeshScaleSpin("SZ:");
-            _boxHudShapeScaleRow.AddChild(_spinMeshScaleX);
-            _boxHudShapeScaleRow.AddChild(_spinMeshScaleY);
-            _boxHudShapeScaleRow.AddChild(_spinMeshScaleZ);
-
-            var btnScale11 = CreateViewportHudButton("1:1", 30, 24, tip: "Reset non-uniform scale on this mesh to 1:1:1");
-            btnScale11.Pressed += () =>
-            {
-                _isSyncingImpSculptUi = true;
-                _spinMeshScaleX.SetValueNoSignal(1.0);
-                _spinMeshScaleY.SetValueNoSignal(1.0);
-                _spinMeshScaleZ.SetValueNoSignal(1.0);
-                _isSyncingImpSculptUi = false;
-                OnPerMeshScaleOrParamChanged();
-            };
-            _boxHudShapeScaleRow.AddChild(btnScale11);
-
-            _boxHudShapeScaleRow.AddChild(CreateViewportHudSeparator());
-
-            (HSlider sld, Label val) AddCompactParam(string lbl, double min, double max, double step, bool pct)
-            {
-                var l = new Label { Text = lbl, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
-                ImporterStyle.ApplyHintStyle(l, wrap: false);
-                var s = new HSlider { MinValue = min, MaxValue = max, Step = step, Value = 0.0, CustomMinimumSize = new Vector2(72, 20), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter, FocusMode = Control.FocusModeEnum.None };
-                var v = new Label { Text = pct ? "0%" : "0.0cm", CustomMinimumSize = new Vector2(40, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
-                ImporterStyle.ApplyHintStyle(v, wrap: false);
-                s.ValueChanged += (nv) =>
-                {
-                    v.Text = pct ? $"{(nv > 0 ? "+" : "")}{Mathf.RoundToInt((float)nv * 100)}%" : $"{(nv > 0 ? "+" : "")}{nv * 100.0:F1}cm";
-                    OnPerMeshScaleOrParamChanged();
-                };
-                _boxHudShapeScaleRow.AddChild(l);
-                _boxHudShapeScaleRow.AddChild(s);
-                _boxHudShapeScaleRow.AddChild(v);
-                return (s, v);
-            }
-
-            (_sliderImpBottomFlare, _lblImpBottomFlareVal) = AddCompactParam("Bot:", -0.50, 0.80, 0.01, true);
-            (_sliderImpTopFlare, _lblImpTopFlareVal) = AddCompactParam("Top:", -0.50, 0.80, 0.01, true);
-            (_sliderImpInflate, _lblImpInflateVal) = AddCompactParam("Inf:", -0.05, 0.10, 0.002, false);
+            _lblHudExtrudeLiveStatus = new Label { Text = "Extrude: +0.0 cm  |  Rings: 1 (Scroll)  |  Axis: Normal (X/Y/Z)  |  LMB Confirm · RMB Cancel", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+            ImporterStyle.ApplyFontSize(_lblHudExtrudeLiveStatus, ImporterStyle.FontHint);
+            _boxHudExtrudeActiveRow.AddChild(_lblHudExtrudeLiveStatus);
 
             SyncImportedSculptViewportHud();
         }
@@ -475,26 +846,85 @@ namespace DeadlockPlayground.UI
             try
             {
                 _optHudSculptTarget.Clear();
-                _optHudSculptTarget.AddItem("All Active Meshes", 0);
-                _optHudSculptTarget.SetItemMetadata(0, "");
+                int selIdx = -1;
+                int id = 0;
 
-                int selIdx = 0;
-                int id = 1;
-                foreach (var chk in _importedSubmeshCheckboxes)
+                // Group 1: Imported Meshes (if any exist)
+                var activeImp = _importedSubmeshCheckboxes
+                    .Where(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed && c.HasMeta("SubmeshName"))
+                    .Select(c => c.GetMeta("SubmeshName").AsString())
+                    .ToList();
+
+                if (activeImp.Count > 0)
                 {
-                    if (!GodotObject.IsInstanceValid(chk) || !chk.ButtonPressed || !chk.HasMeta("SubmeshName")) continue;
-                    string mName = chk.GetMeta("SubmeshName").AsString();
-                    _optHudSculptTarget.AddItem(mName, id);
-                    _optHudSculptTarget.SetItemMetadata(id, mName);
-                    if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
-                        string.Equals(_activeImpSculptTargetMesh, mName, StringComparison.OrdinalIgnoreCase))
-                    {
+                    _optHudSculptTarget.AddItem("All Imported Meshes", id);
+                    _optHudSculptTarget.SetItemMetadata(id, "");
+                    if (!_isEditingVanillaTarget && string.IsNullOrEmpty(_activeImpSculptTargetMesh))
                         selIdx = id;
-                    }
                     id++;
+
+                    foreach (string mName in activeImp)
+                    {
+                        _optHudSculptTarget.AddItem(mName, id);
+                        _optHudSculptTarget.SetItemMetadata(id, mName);
+                        if (!_isEditingVanillaTarget && !string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
+                            string.Equals(_activeImpSculptTargetMesh, mName, StringComparison.OrdinalIgnoreCase))
+                        {
+                            selIdx = id;
+                        }
+                        id++;
+                    }
                 }
-                _optHudSculptTarget.Select(selIdx);
-                if (selIdx == 0) _activeImpSculptTargetMesh = null;
+
+                // Group 2: Vanilla Hero Meshes
+                var vanillaEntries = new List<(string Key, string Label)>();
+                foreach (var chk in _heroKeepCheckboxes)
+                {
+                    if (!GodotObject.IsInstanceValid(chk) || !chk.HasMeta("SubmeshName")) continue;
+                    string key = chk.GetMeta("SubmeshName").AsString();
+                    string lbl = string.IsNullOrWhiteSpace(chk.Text) ? key : chk.Text;
+                    vanillaEntries.Add((key, lbl));
+                }
+
+                if (vanillaEntries.Count > 0)
+                {
+                    if (id > 0)
+                    {
+                        _optHudSculptTarget.AddSeparator("Vanilla Hero Meshes");
+                        id++;
+                    }
+                    _optHudSculptTarget.AddItem("All Vanilla Hero Meshes", id);
+                    _optHudSculptTarget.SetItemMetadata(id, "vanilla::");
+                    if (_isEditingVanillaTarget && string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+                        selIdx = id;
+                    id++;
+
+                    foreach (var (vKey, vLbl) in vanillaEntries)
+                    {
+                        _optHudSculptTarget.AddItem($"[Vanilla] {vLbl}", id);
+                        _optHudSculptTarget.SetItemMetadata(id, "vanilla::" + vKey);
+                        if (_isEditingVanillaTarget && !string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
+                            string.Equals(_activeImpSculptTargetMesh, vKey, StringComparison.OrdinalIgnoreCase))
+                        {
+                            selIdx = id;
+                        }
+                        id++;
+                    }
+                }
+
+                if (selIdx < 0 && _optHudSculptTarget.ItemCount > 0)
+                {
+                    selIdx = 0;
+                    string fallbackMeta = _optHudSculptTarget.GetItemMetadata(0).AsString();
+                    _isEditingVanillaTarget = fallbackMeta.StartsWith("vanilla::", StringComparison.OrdinalIgnoreCase);
+                    _activeImpSculptTargetMesh = _isEditingVanillaTarget
+                        ? fallbackMeta["vanilla::".Length..]
+                        : (string.IsNullOrEmpty(fallbackMeta) ? null : fallbackMeta);
+                    if (string.IsNullOrEmpty(_activeImpSculptTargetMesh)) _activeImpSculptTargetMesh = null;
+                }
+
+                if (selIdx >= 0 && selIdx < _optHudSculptTarget.ItemCount)
+                    _optHudSculptTarget.Select(selIdx);
             }
             finally
             {
@@ -533,9 +963,28 @@ namespace DeadlockPlayground.UI
             }
         }
 
-        private void OnPerMeshScaleOrParamChanged()
+        private void BeginScaleParamHistoryCapture()
+        {
+            _pendingScaleParamSnapshot ??= CaptureMeshEditHistorySnapshot("Scale / Fit");
+        }
+
+        private void CommitScaleParamHistoryCapture()
+        {
+            if (_pendingScaleParamSnapshot != null)
+            {
+                _meshEditHistory.PushBeforeMutation(_pendingScaleParamSnapshot, "Scale / Fit");
+                _pendingScaleParamSnapshot = null;
+                UpdateImportedSculptStatusLabel();
+            }
+        }
+
+        private void OnPerMeshScaleOrParamChanged(bool pushImmediateUndo = false)
         {
             if (_isSyncingImpSculptUi) return;
+            if (pushImmediateUndo && _pendingScaleParamSnapshot == null)
+            {
+                _meshEditHistory.PushBeforeMutation(CaptureMeshEditHistorySnapshot("Scale / Fit"), "Scale / Fit");
+            }
             Vector3 sc = new Vector3(
                 (float)(_spinMeshScaleX?.Value ?? 1.0),
                 (float)(_spinMeshScaleY?.Value ?? 1.0),
@@ -544,21 +993,26 @@ namespace DeadlockPlayground.UI
             float top = (float)(_sliderImpTopFlare?.Value ?? 0.0);
             float inf = (float)(_sliderImpInflate?.Value ?? 0.0);
 
+            var scaleDict = _isEditingVanillaTarget ? _vanillaPerMeshScaleXyz : _perMeshScaleXyz;
+            var botDict = _isEditingVanillaTarget ? _vanillaPerMeshBottomFlare : _perMeshBottomFlare;
+            var topDict = _isEditingVanillaTarget ? _vanillaPerMeshTopFlare : _perMeshTopFlare;
+            var infDict = _isEditingVanillaTarget ? _vanillaPerMeshInflateMeters : _perMeshInflateMeters;
+
             if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
             {
-                if (sc.IsEqualApprox(Vector3.One)) _perMeshScaleXyz.Remove(_activeImpSculptTargetMesh);
-                else _perMeshScaleXyz[_activeImpSculptTargetMesh] = sc;
+                if (sc.IsEqualApprox(Vector3.One)) scaleDict.Remove(_activeImpSculptTargetMesh);
+                else scaleDict[_activeImpSculptTargetMesh] = sc;
 
-                if (MathF.Abs(bot) < 1e-4f) _perMeshBottomFlare.Remove(_activeImpSculptTargetMesh);
-                else _perMeshBottomFlare[_activeImpSculptTargetMesh] = bot;
+                if (MathF.Abs(bot) < 1e-4f) botDict.Remove(_activeImpSculptTargetMesh);
+                else botDict[_activeImpSculptTargetMesh] = bot;
 
-                if (MathF.Abs(top) < 1e-4f) _perMeshTopFlare.Remove(_activeImpSculptTargetMesh);
-                else _perMeshTopFlare[_activeImpSculptTargetMesh] = top;
+                if (MathF.Abs(top) < 1e-4f) topDict.Remove(_activeImpSculptTargetMesh);
+                else topDict[_activeImpSculptTargetMesh] = top;
 
-                if (MathF.Abs(inf) < 1e-5f) _perMeshInflateMeters.Remove(_activeImpSculptTargetMesh);
-                else _perMeshInflateMeters[_activeImpSculptTargetMesh] = inf;
+                if (MathF.Abs(inf) < 1e-5f) infDict.Remove(_activeImpSculptTargetMesh);
+                else infDict[_activeImpSculptTargetMesh] = inf;
             }
-            else
+            else if (!_isEditingVanillaTarget)
             {
                 // Apply to all active meshes when "All Active Meshes" is selected
                 _globalImpBottomFlare = bot;
@@ -602,11 +1056,15 @@ namespace DeadlockPlayground.UI
         {
             ApplyHudSubtleToggleVisual(_btnHudSculptModeBrush, !_isFaceEditSubMode);
             ApplyHudSubtleToggleVisual(_btnHudSculptModeFaces, _isFaceEditSubMode);
+            ApplyHudSubtleToggleVisual(_btnHudSculptModeCut, false);
+
+            bool isExtruding = _isFaceEditSubMode && _faceEditTransformMode == FaceEditTransformMode.Extrude;
             if (_boxHudBrushTools != null) _boxHudBrushTools.Visible = !_isFaceEditSubMode;
             if (_boxHudFaceTools != null) _boxHudFaceTools.Visible = _isFaceEditSubMode;
             if (_boxHudBrushSubRow != null) _boxHudBrushSubRow.Visible = !_isFaceEditSubMode;
-            if (_boxHudFaceSubRow != null) _boxHudFaceSubRow.Visible = _isFaceEditSubMode;
-            if (_boxHudShapeScaleRow != null) _boxHudShapeScaleRow.Visible = _impSculptShowShapeDrawer;
+            if (_boxHudFaceSubRow != null) _boxHudFaceSubRow.Visible = _isFaceEditSubMode && !isExtruding;
+            if (_boxHudExtrudeActiveRow != null) _boxHudExtrudeActiveRow.Visible = isExtruding;
+            if (_boxHudShapeScalePopover != null) _boxHudShapeScalePopover.Visible = !_isFaceEditSubMode && _impSculptShowShapeDrawer && _isImpSculptModeActive;
 
             for (int i = 0; i < _hudSculptModeBtns.Length; i++)
                 ApplyHudSubtleToggleVisual(_hudSculptModeBtns[i], i == (int)_activeImpSculptMode);
@@ -624,14 +1082,86 @@ namespace DeadlockPlayground.UI
             ApplyHudSubtleToggleVisual(_btnFacePropEdit, _faceEditProportional);
             if (_sliderFacePropRadius != null) _sliderFacePropRadius.SetValueNoSignal(_faceEditPropRadius);
             if (_lblFacePropRadiusVal != null) _lblFacePropRadiusVal.Text = $"{_faceEditPropRadius:F2}m";
-            if (_lblFaceSelCount != null) _lblFaceSelCount.Text = $"{GetFaceEditSelectedTriCount():N0} faces";
 
-            for (int hv = 0; hv < _hudSculptHeroVisBtns.Length; hv++)
-                ApplyHudSubtleToggleVisual(_hudSculptHeroVisBtns[hv], hv == _pinEditHeroVisMode);
+            if (_lblFaceSelCount != null)
+            {
+                int faceCnt = GetFaceEditSelectedTriCount();
+                if (faceCnt > 0)
+                    _lblFaceSelCount.Text = $"{faceCnt:N0} faces";
+                else if (_selectedBoundaryLoopIdx >= 0 && _selectedBoundaryLoopIdx < _detectedBoundaryLoops.Count)
+                    _lblFaceSelCount.Text = $"Rim ({_detectedBoundaryLoops[_selectedBoundaryLoopIdx].Edges.Count} edges)";
+                else
+                    _lblFaceSelCount.Text = "0 sel";
+            }
+
+            if (_btnHudHeroVisCycle != null)
+            {
+                string hvIcon = _pinEditHeroVisMode switch
+                {
+                    0 => "res://assets/at-icons/eye.svg",
+                    1 => "res://assets/at-icons/ghost.svg",
+                    _ => "res://assets/at-icons/eye_closed.svg"
+                };
+                string hvName = _pinEditHeroVisMode switch { 0 => "Show", 1 => "Ghost", _ => "Hide" };
+                SetButtonIcon(_btnHudHeroVisCycle, hvIcon, 16);
+                _btnHudHeroVisCycle.TooltipText = $"Reference Hero Visibility: {hvName} (click or press H to cycle)";
+                ApplyHudSubtleToggleVisual(_btnHudHeroVisCycle, _pinEditHeroVisMode != 2);
+            }
         }
 
         private void ApplyImpSculptIsolationVisibility()
         {
+            if (_isEditingVanillaTarget)
+            {
+                // When editing a vanilla hero mesh, ensure the preview hero is visible (solid, not hidden)
+                if (_pinEditHeroVisMode == 2)
+                {
+                    SetPinEditHeroVisMode(0);
+                }
+                if (_previewModelInstance != null && GodotObject.IsInstanceValid(_previewModelInstance))
+                {
+                    foreach (var mi in CustomModelAutoRigger.CollectMeshes(_previewModelInstance))
+                        mi.Visible = !_impSculptIsolateTarget;
+                }
+                if (_previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+                {
+                    HashSet<string> keptSet = null;
+                    if (_heroKeepCheckboxes != null && _heroKeepCheckboxes.Count > 0)
+                    {
+                        keptSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (var chk in _heroKeepCheckboxes)
+                        {
+                            if (GodotObject.IsInstanceValid(chk) && chk.ButtonPressed && chk.HasMeta("SubmeshName"))
+                                keptSet.Add(chk.GetMeta("SubmeshName").AsString());
+                        }
+                    }
+
+                    foreach (var mi in CustomModelAutoRigger.CollectMeshes(_previewHeroClone))
+                    {
+                        if (mi?.Mesh == null) continue;
+                        string miName = mi.Name.ToString();
+                        bool matchesTarget = !string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
+                                             string.Equals(miName, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase);
+                        bool matchesKept = keptSet == null || keptSet.Contains(miName);
+                        for (int s = 0; s < mi.Mesh.GetSurfaceCount(); s++)
+                        {
+                            string dk = CustomModelAutoRigger.MakeOriginalSurfaceDeformKey(mi, s);
+                            if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
+                                string.Equals(dk, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase))
+                                matchesTarget = true;
+                            if (keptSet != null && keptSet.Contains(dk))
+                                matchesKept = true;
+                        }
+
+                        if (_impSculptIsolateTarget && !string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+                            mi.Visible = matchesTarget;
+                        else
+                            mi.Visible = matchesKept || matchesTarget;
+                    }
+                }
+                return;
+            }
+
             if (_previewModelInstance == null || !GodotObject.IsInstanceValid(_previewModelInstance)) return;
             var filter = GetActiveImportedSubmeshFilter();
             foreach (var mi in CustomModelAutoRigger.CollectMeshes(_previewModelInstance))
@@ -646,7 +1176,7 @@ namespace DeadlockPlayground.UI
             }
         }
 
-        private void EnterImportedSculptModeForMesh(string meshName)
+        private void EnterImportedSculptModeForMesh(string meshName, bool isVanillaTarget = false, bool startInFaceEdit = false)
         {
             if (_isMeshCutModeActive) ExitMeshCutMode();
             if (IsWeaponSocketHudActive()) ExitWeaponSocketHud();
@@ -659,8 +1189,12 @@ namespace DeadlockPlayground.UI
                 _isEditReferenceBonesMode = false;
             if (_optGizmoTarget != null) SelectGizmoTargetById(0);
 
+            _isEditingVanillaTarget = isVanillaTarget;
             _activeImpSculptTargetMesh = string.IsNullOrEmpty(meshName) ? null : meshName;
             _isImpSculptModeActive = true;
+            _isFaceEditSubMode = startInFaceEdit;
+            _selectedBoundaryLoopIdx = -1;
+            _hoveredBoundaryLoopIdx = -1;
             ClearFaceEditSelection(refreshVisual: false);
 
             PopulateSculptTargetDropdown();
@@ -671,12 +1205,14 @@ namespace DeadlockPlayground.UI
             ApplyLandmarkPreviewState();
             ApplyImpSculptIsolationVisibility();
             RefreshImportedSculptPreviewFromCurrentSettings();
-            if (_importedSculptViewportHud != null) _importedSculptViewportHud.Visible = true;
+            SetMeshEditorHudVisible(true);
             UpdateImportedSculptStatusLabel();
             SyncImportedSculptViewportHud();
 
-            string scopeLbl = string.IsNullOrEmpty(_activeImpSculptTargetMesh) ? "All Meshes" : _activeImpSculptTargetMesh;
-            SetBottomStatus($"3D Sculpt & Face Edit ({scopeLbl}) — Brush or Edit Faces (G/S/Alt+S), Scale/Fit drawer, H for Hero Ghost, Esc or Done to bake.", StatusTone.Info);
+            string scopeLbl = string.IsNullOrEmpty(_activeImpSculptTargetMesh)
+                ? (_isEditingVanillaTarget ? "All Vanilla Hero Meshes" : "All Imported Meshes")
+                : _activeImpSculptTargetMesh;
+            SetBottomStatus($"Mesh Editor ({scopeLbl}) — Sculpt, Edit (G/S/E/F/X), or Cut. Ctrl+Z Undo · Ctrl+Y Redo · Esc Done.", StatusTone.Info);
         }
 
         private void CapturePristineImportedSculptMeshes()
@@ -703,12 +1239,13 @@ namespace DeadlockPlayground.UI
                 _impSculptPristineMeshes.Clear();
         }
 
-        private void ExitImportedSculptMode()
+        private void ExitImportedSculptMode(bool bakeToRig = true)
         {
             if (!_isImpSculptModeActive) return;
             CancelFaceEditTransform(restore: true);
             ClearFaceEditSelection(refreshVisual: false);
             DestroyFaceEditOverlays3D();
+            DestroyBoundaryLoopOverlay3D();
             _meshCutOverlay2D?.Cancel();
 
             _isImpSculptModeActive = false;
@@ -717,28 +1254,60 @@ namespace DeadlockPlayground.UI
             _impGrabVerts.Clear();
             _impGrabInitialDeltas.Clear();
             UpdateBrushRingVisual(Vector3.Zero, Vector3.Up, 0.05f, false);
-            if (_importedSculptViewportHud != null) _importedSculptViewportHud.Visible = false;
+            SetMeshEditorHudVisible(false);
 
             RestorePristineImportedSculptMeshes(clearAfter: true);
             _impSculptCaches.Clear();
             SyncPreviewModelMeshVisibility();
 
-            ExecuteLiveRigUpdate();
-            ApplyLandmarkPreviewState();
-            RefreshAllMeshSculptCardBadges();
-            SetBottomStatus("Baked sculpted & scaled mesh onto hero rig.", StatusTone.Success);
+            if (bakeToRig)
+            {
+                ExecuteLiveRigUpdate();
+                ApplyLandmarkPreviewState();
+                RefreshAllMeshSculptCardBadges();
+                SetBottomStatus("Baked mesh edits onto hero rig.", StatusTone.Success);
+            }
         }
 
         private void RefreshImportedSculptPreviewFromCurrentSettings()
         {
+            if (_isEditingVanillaTarget)
+            {
+                ApplyPreviewHeroDeformation();
+                ApplyImpSculptIsolationVisibility();
+                RebuildImportedSculptCaches();
+                RefreshDetectedBoundaryLoopsAndOverlay();
+                RefreshFaceEditOverlay3D();
+                return;
+            }
+
             // Always restore true pristine meshes first so Undo back to 0 strokes cleanly reverts liveMesh edits!
             RestorePristineImportedSculptMeshes(clearAfter: false);
             if (_previewModelInstance == null || !GodotObject.IsInstanceValid(_previewModelInstance)) return;
             CapturePristineImportedSculptMeshes();
 
             var opts = GatherRiggingOptions();
+            if (_importedMeshExpansionOps.Count > 0)
+            {
+                MeshExpansionCore.ApplyExpansionOpsToScene(
+                    _previewModelInstance,
+                    _importedMeshExpansionOps,
+                    _previewHeroClone,
+                    _previewHeroSkeleton,
+                    BuildCurrentAlignedTransform(),
+                    opts.KeptOriginalSubmeshNames,
+                    _targetRigPrefix);
+            }
             _impSculptOriginalMeshRestore = CustomModelAutoRigger.ApplyImportedMeshSculptToScene(_previewModelInstance, opts);
+            if (_importedMeshCutMasks.Count > 0)
+            {
+                CustomModelAutoRigger.ApplyImportedMeshCutMasks(
+                    CustomModelAutoRigger.CollectMeshes(_previewModelInstance),
+                    _importedMeshCutMasks);
+            }
+            ApplyImpSculptIsolationVisibility();
             RebuildImportedSculptCaches();
+            RefreshDetectedBoundaryLoopsAndOverlay();
             RefreshFaceEditOverlay3D();
         }
 
@@ -754,7 +1323,10 @@ namespace DeadlockPlayground.UI
                                 (_perMeshTopFlare.TryGetValue(mName, out var pt) && MathF.Abs(pt) > 1e-4f) ||
                                 (_perMeshInflateMeters.TryGetValue(mName, out var pi) && MathF.Abs(pi) > 1e-5f);
                 bool hasSculpt = _importedSculptDeltas.Keys.Any(k => k.StartsWith(mName + CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.OrdinalIgnoreCase));
-                card.SetSculptBadge(hasScale || hasParam || hasSculpt);
+                bool hasExpand = _importedMeshExpansionOps.Any(o => o != null &&
+                    (string.Equals(o.TargetSurfaceKey, mName, StringComparison.OrdinalIgnoreCase) ||
+                     o.TargetSurfaceKey.StartsWith(mName + CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.OrdinalIgnoreCase)));
+                card.SetSculptBadge(hasScale || hasParam || hasSculpt || hasExpand);
             }
         }
 
@@ -762,50 +1334,125 @@ namespace DeadlockPlayground.UI
         {
             int vCnt = 0;
             foreach (var map in _importedSculptDeltas.Values) vCnt += map.Count;
+            foreach (var map in _deformSculptDeltas.Values) vCnt += map.Count;
             bool hasParam = MathF.Abs(_globalImpBottomFlare) > 0.001f ||
                             MathF.Abs(_globalImpTopFlare) > 0.001f ||
                             MathF.Abs(_globalImpInflateMeters) > 0.0005f ||
                             _perMeshScaleXyz.Count > 0 || _perMeshBottomFlare.Count > 0 ||
-                            _perMeshTopFlare.Count > 0 || _perMeshInflateMeters.Count > 0;
-            if (_btnImpSculptUndo != null) _btnImpSculptUndo.Disabled = _importedSculptUndoStack.Count == 0;
-            if (_btnImpSculptReset != null) _btnImpSculptReset.Disabled = vCnt == 0 && !hasParam;
+                            _perMeshTopFlare.Count > 0 || _perMeshInflateMeters.Count > 0 ||
+                            _vanillaPerMeshScaleXyz.Count > 0 || _vanillaPerMeshBottomFlare.Count > 0 ||
+                            _vanillaPerMeshTopFlare.Count > 0 || _vanillaPerMeshInflateMeters.Count > 0;
+            bool hasOps = _importedMeshExpansionOps.Count > 0 || _vanillaMeshExpansionOps.Count > 0;
+
+            if (_btnImpSculptUndo != null)
+            {
+                _btnImpSculptUndo.Disabled = !_meshEditHistory.CanUndo;
+                _btnImpSculptUndo.TooltipText = _meshEditHistory.CanUndo
+                    ? $"Undo: {_meshEditHistory.NextUndoLabel} (Ctrl+Z)"
+                    : "Undo (Ctrl+Z)";
+            }
+            if (_btnImpSculptRedo != null)
+            {
+                _btnImpSculptRedo.Disabled = !_meshEditHistory.CanRedo;
+                _btnImpSculptRedo.TooltipText = _meshEditHistory.CanRedo
+                    ? $"Redo: {_meshEditHistory.NextRedoLabel} (Ctrl+Y / Ctrl+Shift+Z)"
+                    : "Redo (Ctrl+Y / Ctrl+Shift+Z)";
+            }
+            if (_btnImpSculptReset != null) _btnImpSculptReset.Disabled = vCnt == 0 && !hasParam && !hasOps;
+            if (_btnExpandUndo != null) _btnExpandUndo.Disabled = !hasOps;
+            if (_btnExpandClear != null) _btnExpandClear.Disabled = !hasOps;
             RefreshAllMeshSculptCardBadges();
         }
 
         private void OnImportedSculptUndoPressed()
         {
-            if (_importedSculptUndoStack.Count == 0) return;
-            var prev = _importedSculptUndoStack[^1];
-            _importedSculptUndoStack.RemoveAt(_importedSculptUndoStack.Count - 1);
-            _importedSculptDeltas.Clear();
-            foreach (var (k, v) in prev) _importedSculptDeltas[k] = new Dictionary<int, Vector3>(v);
-            UpdateImportedSculptStatusLabel();
-            if (IsImportedSculptActive())
-                RefreshImportedSculptPreviewFromCurrentSettings();
-            else
-                ExecuteLiveRigUpdate();
+            // If user pressed Ctrl+Z mid-transform, cleanly cancel the active transform first!
+            if (_faceEditTransformMode != FaceEditTransformMode.None)
+            {
+                CancelFaceEditTransform(restore: true);
+                SetBottomStatus("Cancelled active transform.", StatusTone.Info);
+                return;
+            }
+            if (!_meshEditHistory.CanUndo) return;
+            var current = CaptureMeshEditHistorySnapshot();
+            if (_meshEditHistory.TryUndo(current, out var restored, out string label))
+            {
+                RestoreMeshEditHistorySnapshot(restored, rebuildPreview: true);
+                SyncImportedSculptViewportHud();
+                SetBottomStatus($"Undid: {label}", StatusTone.Info);
+            }
+        }
+
+        private void OnImportedSculptRedoPressed()
+        {
+            if (_faceEditTransformMode != FaceEditTransformMode.None)
+                CancelFaceEditTransform(restore: true);
+            if (!_meshEditHistory.CanRedo) return;
+            var current = CaptureMeshEditHistorySnapshot();
+            if (_meshEditHistory.TryRedo(current, out var restored, out string label))
+            {
+                RestoreMeshEditHistorySnapshot(restored, rebuildPreview: true);
+                SyncImportedSculptViewportHud();
+                SetBottomStatus($"Redid: {label}", StatusTone.Info);
+            }
         }
 
         private void OnImportedSculptResetPressed()
         {
-            if (_importedSculptDeltas.Count > 0)
-            {
-                _importedSculptUndoStack.Add(CloneImportedSculptDeltas(_importedSculptDeltas) ?? new());
-                if (_importedSculptUndoStack.Count > 30) _importedSculptUndoStack.RemoveAt(0);
-            }
+            var before = CaptureMeshEditHistorySnapshot("Reset Target");
+            bool hadAnything = false;
 
-            if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+            if (_isEditingVanillaTarget)
             {
-                _perMeshScaleXyz.Remove(_activeImpSculptTargetMesh);
-                _perMeshBottomFlare.Remove(_activeImpSculptTargetMesh);
-                _perMeshTopFlare.Remove(_activeImpSculptTargetMesh);
-                _perMeshInflateMeters.Remove(_activeImpSculptTargetMesh);
+                if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+                {
+                    hadAnything |= _vanillaPerMeshScaleXyz.Remove(_activeImpSculptTargetMesh);
+                    hadAnything |= _vanillaPerMeshBottomFlare.Remove(_activeImpSculptTargetMesh);
+                    hadAnything |= _vanillaPerMeshTopFlare.Remove(_activeImpSculptTargetMesh);
+                    hadAnything |= _vanillaPerMeshInflateMeters.Remove(_activeImpSculptTargetMesh);
+                    foreach (var k in _deformSculptDeltas.Keys.Where(k =>
+                        string.Equals(k, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase) ||
+                        k.StartsWith(_activeImpSculptTargetMesh + CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.OrdinalIgnoreCase)).ToList())
+                    {
+                        hadAnything |= _deformSculptDeltas.Remove(k);
+                    }
+                    hadAnything |= _vanillaMeshExpansionOps.RemoveAll(op => op != null &&
+                        (string.Equals(op.TargetSurfaceKey, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase) ||
+                         op.TargetSurfaceKey.StartsWith(_activeImpSculptTargetMesh + CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.OrdinalIgnoreCase))) > 0;
+                }
+                else
+                {
+                    hadAnything = _deformSculptDeltas.Count > 0 || _vanillaMeshExpansionOps.Count > 0 ||
+                                  _vanillaPerMeshScaleXyz.Count > 0 || _vanillaPerMeshBottomFlare.Count > 0 ||
+                                  _vanillaPerMeshTopFlare.Count > 0 || _vanillaPerMeshInflateMeters.Count > 0;
+                    _deformSculptDeltas.Clear();
+                    _vanillaMeshExpansionOps.Clear();
+                    _vanillaPerMeshScaleXyz.Clear();
+                    _vanillaPerMeshBottomFlare.Clear();
+                    _vanillaPerMeshTopFlare.Clear();
+                    _vanillaPerMeshInflateMeters.Clear();
+                }
+            }
+            else if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+            {
+                hadAnything |= _perMeshScaleXyz.Remove(_activeImpSculptTargetMesh);
+                hadAnything |= _perMeshBottomFlare.Remove(_activeImpSculptTargetMesh);
+                hadAnything |= _perMeshTopFlare.Remove(_activeImpSculptTargetMesh);
+                hadAnything |= _perMeshInflateMeters.Remove(_activeImpSculptTargetMesh);
                 foreach (var k in _importedSculptDeltas.Keys.Where(k => k.StartsWith(_activeImpSculptTargetMesh + CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.OrdinalIgnoreCase)).ToList())
-                    _importedSculptDeltas.Remove(k);
+                    hadAnything |= _importedSculptDeltas.Remove(k);
+                hadAnything |= _importedMeshExpansionOps.RemoveAll(op => op != null &&
+                    (string.Equals(op.TargetSurfaceKey, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase) ||
+                     op.TargetSurfaceKey.StartsWith(_activeImpSculptTargetMesh + CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.OrdinalIgnoreCase))) > 0;
             }
             else
             {
+                hadAnything = _importedSculptDeltas.Count > 0 || _importedMeshExpansionOps.Count > 0 ||
+                              _perMeshScaleXyz.Count > 0 || _perMeshBottomFlare.Count > 0 ||
+                              _perMeshTopFlare.Count > 0 || _perMeshInflateMeters.Count > 0 ||
+                              MathF.Abs(_globalImpBottomFlare) > 1e-4f || MathF.Abs(_globalImpTopFlare) > 1e-4f || MathF.Abs(_globalImpInflateMeters) > 1e-5f;
                 _importedSculptDeltas.Clear();
+                _importedMeshExpansionOps.Clear();
                 _perMeshScaleXyz.Clear();
                 _perMeshBottomFlare.Clear();
                 _perMeshTopFlare.Clear();
@@ -815,21 +1462,39 @@ namespace DeadlockPlayground.UI
                 _globalImpInflateMeters = 0f;
             }
 
+            if (hadAnything)
+                _meshEditHistory.PushBeforeMutation(before, "Reset Target");
+
             SyncShapeScaleControlsFromTarget();
             UpdateImportedSculptStatusLabel();
             if (IsImportedSculptActive())
                 RefreshImportedSculptPreviewFromCurrentSettings();
             else
                 ExecuteLiveRigUpdate();
+            if (hadAnything)
+                SetBottomStatus("Reset mesh edits on target (Ctrl+Z to undo).", StatusTone.Info);
         }
 
         private void ResetImportedSculptStateForModalOpen()
         {
             RestorePristineImportedSculptMeshes(clearAfter: true);
             DestroyFaceEditOverlays3D();
+            DestroyBoundaryLoopOverlay3D();
             _isImpSculptModeActive = false;
+            _isEditingVanillaTarget = false;
             _activeImpSculptTargetMesh = null;
             _impSculptIsolateTarget = false;
+            _impSculptShowExpandDrawer = false;
+            if (_boxHudExpandRow != null) _boxHudExpandRow.Visible = false;
+            _btnHudExpandDrawerToggle?.SetPressedNoSignal(false);
+            _importedMeshExpansionOps.Clear();
+            _vanillaMeshExpansionOps.Clear();
+            _vanillaPerMeshScaleXyz.Clear();
+            _vanillaPerMeshBottomFlare.Clear();
+            _vanillaPerMeshTopFlare.Clear();
+            _vanillaPerMeshInflateMeters.Clear();
+            _detectedBoundaryLoops.Clear();
+            _selectedBoundaryLoopIdx = 0;
             _isFaceEditSubMode = false;
             _faceEditSelectedTris.Clear();
             _faceEditTransformMode = FaceEditTransformMode.None;
@@ -841,11 +1506,13 @@ namespace DeadlockPlayground.UI
             _perMeshTopFlare.Clear();
             _perMeshInflateMeters.Clear();
             _importedSculptDeltas.Clear();
-            _importedSculptUndoStack.Clear();
+            _meshEditHistory.Clear();
             _impSculptCaches.Clear();
             _isImpSculptBrushing = false;
-            _pendingImpSculptUndoSnapshot = null;
-            if (_importedSculptViewportHud != null) _importedSculptViewportHud.Visible = false;
+            _pendingMeshEditSnapshot = null;
+            _pendingScaleParamSnapshot = null;
+            _impSculptStrokeMutated = false;
+            SetMeshEditorHudVisible(false);
             SyncShapeScaleControlsFromTarget();
             UpdateImportedSculptStatusLabel();
         }
@@ -877,13 +1544,254 @@ namespace DeadlockPlayground.UI
                     if (!string.IsNullOrEmpty(sk) && vMap != null && vMap.Count > 0)
                         _importedSculptDeltas[sk] = new Dictionary<int, Vector3>(vMap);
             }
+            _importedMeshExpansionOps.Clear();
+            if (options.ImportedMeshExpansionOps != null)
+            {
+                foreach (var op in options.ImportedMeshExpansionOps)
+                {
+                    if (op != null && !string.IsNullOrWhiteSpace(op.TargetSurfaceKey))
+                        _importedMeshExpansionOps.Add(op.Clone());
+                }
+            }
+            _vanillaMeshExpansionOps.Clear();
+            if (options.OriginalMeshExpansionOps != null)
+            {
+                foreach (var op in options.OriginalMeshExpansionOps)
+                {
+                    if (op != null && !string.IsNullOrWhiteSpace(op.TargetSurfaceKey))
+                        _vanillaMeshExpansionOps.Add(op.Clone());
+                }
+            }
             SyncShapeScaleControlsFromTarget();
             UpdateImportedSculptStatusLabel();
+        }
+
+        // =====================================================================
+        // Phase 3: Essential Mesh Expansion Helpers & 3D Open-Loop Overlay
+        // =====================================================================
+
+        private void DestroyBoundaryLoopOverlay3D()
+        {
+            if (_boundaryLoopOverlayMesh != null && GodotObject.IsInstanceValid(_boundaryLoopOverlayMesh))
+            {
+                _boundaryLoopOverlayMesh.QueueFree();
+            }
+            _boundaryLoopOverlayMesh = null;
+        }
+
+        private void CycleSelectedBoundaryLoop(int delta)
+        {
+            if (_detectedBoundaryLoops == null || _detectedBoundaryLoops.Count == 0)
+            {
+                RefreshDetectedBoundaryLoopsAndOverlay();
+                return;
+            }
+            _selectedBoundaryLoopIdx = (_selectedBoundaryLoopIdx + delta + _detectedBoundaryLoops.Count) % _detectedBoundaryLoops.Count;
+            UpdateBoundaryLoopOverlayVisual();
+        }
+
+        private void RefreshDetectedBoundaryLoopsAndOverlay()
+        {
+            _detectedBoundaryLoops.Clear();
+            var rawLoops = new List<MeshBoundaryLoop>();
+            foreach (var c in _impSculptCaches)
+            {
+                if (c?.DisplayMi?.Mesh == null) continue;
+                int surfIdx = c.DisplayMi == c.SourceMi ? c.SurfaceIndex : 0;
+                if (surfIdx < 0 || surfIdx >= c.DisplayMi.Mesh.GetSurfaceCount()) continue;
+                var arr = c.DisplayMi.Mesh.SurfaceGetArrays(surfIdx);
+                if (arr == null || arr.Count <= (int)Mesh.ArrayType.Vertex) continue;
+                var verts = CustomModelAutoRigger.GetVector3Array(arr[(int)Mesh.ArrayType.Vertex]);
+                var idx = arr.Count > (int)Mesh.ArrayType.Index ? CustomModelAutoRigger.GetInt32Array(arr[(int)Mesh.ArrayType.Index]) : null;
+                if (verts == null || verts.Length < 3) continue;
+                rawLoops.AddRange(MeshExpansionCore.FindOpenBoundaryLoops(verts, idx, c.SurfaceKey));
+            }
+            _detectedBoundaryLoops = MeshExpansionCore.FilterSignificantBoundaryLoops(rawLoops);
+
+            if (_selectedBoundaryLoopIdx >= _detectedBoundaryLoops.Count)
+                _selectedBoundaryLoopIdx = -1;
+            if (_hoveredBoundaryLoopIdx >= _detectedBoundaryLoops.Count)
+                _hoveredBoundaryLoopIdx = -1;
+
+            UpdateBoundaryLoopOverlayVisual();
+        }
+
+        private void UpdateBoundaryLoopOverlayVisual()
+        {
+            bool showOverlay = IsFaceEditActive() &&
+                               (_faceEditSelectTool == FaceEditSelectTool.RimLoop || _selectedBoundaryLoopIdx >= 0) &&
+                               _detectedBoundaryLoops.Count > 0 &&
+                               _previewWorldRoot != null && GodotObject.IsInstanceValid(_previewWorldRoot);
+
+            if (!showOverlay)
+            {
+                if (_boundaryLoopOverlayMesh != null && GodotObject.IsInstanceValid(_boundaryLoopOverlayMesh))
+                    _boundaryLoopOverlayMesh.Visible = false;
+                return;
+            }
+
+            if (_boundaryLoopOverlayMesh == null || !GodotObject.IsInstanceValid(_boundaryLoopOverlayMesh))
+            {
+                _boundaryLoopOverlayMesh = new MeshInstance3D
+                {
+                    Name = "BoundaryLoopOverlay3D",
+                    CastShadow = GeometryInstance3D.ShadowCastingSetting.Off,
+                    // Strictly clear Visual Layer 21 (bit 20) per AGENTS.md painting isolation rule
+                    Layers = 1u
+                };
+                var mat = new StandardMaterial3D
+                {
+                    ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                    VertexColorUseAsAlbedo = true,
+                    NoDepthTest = true,
+                    Transparency = BaseMaterial3D.TransparencyEnum.Alpha
+                };
+                _boundaryLoopOverlayMesh.MaterialOverride = mat;
+                _previewWorldRoot.AddChild(_boundaryLoopOverlayMesh);
+            }
+
+            var im = new ImmediateMesh();
+            im.SurfaceBegin(Mesh.PrimitiveType.Lines);
+            Transform3D worldInv = _previewWorldRoot.GlobalTransform.AffineInverse();
+            int maxDraw = _faceEditSelectTool == FaceEditSelectTool.RimLoop ? Math.Min(_detectedBoundaryLoops.Count, 12) : _detectedBoundaryLoops.Count;
+
+            for (int li = 0; li < _detectedBoundaryLoops.Count; li++)
+            {
+                bool selected = li == _selectedBoundaryLoopIdx;
+                bool hovered = li == _hoveredBoundaryLoopIdx && _faceEditSelectTool == FaceEditSelectTool.RimLoop;
+                if (!selected && !hovered && (_faceEditSelectTool != FaceEditSelectTool.RimLoop || li >= maxDraw))
+                    continue;
+
+                var lp = _detectedBoundaryLoops[li];
+                if (lp.OrderedPositions == null || lp.OrderedPositions.Length < 2) continue;
+                var c = FindSculptCacheBySurfaceKey(lp.SurfaceKey);
+                if (c == null) continue;
+
+                Color col = selected
+                    ? new Color(1.0f, 0.85f, 0.15f, 1.0f)
+                    : (hovered ? new Color(0.20f, 0.95f, 1.0f, 0.95f) : new Color(0.35f, 0.78f, 1.0f, 0.30f));
+
+                int n = lp.OrderedPositions.Length;
+                int segEnd = lp.IsClosed ? n : n - 1;
+                for (int k = 0; k < segEnd; k++)
+                {
+                    Vector3 a = worldInv * (c.LocalToWorld * lp.OrderedPositions[k]);
+                    Vector3 b = worldInv * (c.LocalToWorld * lp.OrderedPositions[(k + 1) % n]);
+                    im.SurfaceSetColor(col);
+                    im.SurfaceAddVertex(a);
+                    im.SurfaceSetColor(col);
+                    im.SurfaceAddVertex(b);
+                }
+            }
+
+            im.SurfaceEnd();
+            _boundaryLoopOverlayMesh.Mesh = im;
+            _boundaryLoopOverlayMesh.Visible = true;
+        }
+
+        private void ExecuteMeshExpansionOp(MeshExpansionOpKind kind)
+        {
+            if (_previewModelInstance == null || !GodotObject.IsInstanceValid(_previewModelInstance)) return;
+
+            string targetSurfaceKey = "";
+            int loopIdx = 0;
+            Vector3 seedLocal = Vector3.Zero;
+            bool hasSeed = false;
+
+            if (kind == MeshExpansionOpKind.FlipNormals)
+            {
+                if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+                {
+                    targetSurfaceKey = CustomModelAutoRigger.MakeSurfaceKeepKey(_activeImpSculptTargetMesh, 0);
+                }
+                else
+                {
+                    var firstMi = CustomModelAutoRigger.CollectMeshes(_previewModelInstance).FirstOrDefault(m => m?.Mesh != null);
+                    if (firstMi == null) return;
+                    targetSurfaceKey = CustomModelAutoRigger.MakeSurfaceKeepKey(firstMi.Name.ToString(), 0);
+                }
+            }
+            else
+            {
+                if (_detectedBoundaryLoops.Count == 0)
+                    RefreshDetectedBoundaryLoopsAndOverlay();
+
+                if (_detectedBoundaryLoops.Count == 0)
+                {
+                    SetBottomStatus("No open boundary loops detected on the target mesh (mesh is already watertight).", StatusTone.Warning);
+                    return;
+                }
+
+                var loop = _detectedBoundaryLoops[Math.Clamp(_selectedBoundaryLoopIdx, 0, _detectedBoundaryLoops.Count - 1)];
+                targetSurfaceKey = loop.SurfaceKey;
+                loopIdx = loop.Index;
+                seedLocal = loop.Centroid;
+                hasSeed = true;
+            }
+
+            var op = new MeshExpansionOp
+            {
+                Kind = kind,
+                TargetSurfaceKey = targetSurfaceKey,
+                LoopIndex = loopIdx,
+                SeedCentroidLocal = seedLocal,
+                HasSeedCentroid = hasSeed,
+                LengthMeters = Math.Clamp((float)(_spinExpandLengthCm?.Value ?? 8.0) / 100.0f, 0.005f, 1.5f),
+                Segments = Math.Clamp((int)(_spinExpandSegments?.Value ?? 2), 1, 6),
+                TaperScale = Math.Clamp((float)(_spinExpandTaper?.Value ?? 1.0), 0.25f, 2.5f),
+                GraftTuckMeters = 0.006f,
+                CopyTargetBoneWeights = true
+            };
+
+            var beforeSnap = CaptureMeshEditHistorySnapshot($"Apply {kind}");
+            GetActiveExpansionOpsList().Add(op);
+            _meshEditHistory.PushBeforeMutation(beforeSnap, kind switch
+            {
+                MeshExpansionOpKind.ExtrudeBoundaryLoop => "Extrude Rim",
+                MeshExpansionOpKind.GraftLoopToHeroBody => "Graft to Body",
+                MeshExpansionOpKind.FillBoundaryHole => "Fill Hole",
+                MeshExpansionOpKind.FlipNormals => "Flip Normals",
+                _ => "Mesh Expansion"
+            });
+            UpdateImportedSculptStatusLabel();
+            RefreshImportedSculptPreviewFromCurrentSettings();
+            SetBottomStatus($"Applied {kind} on '{targetSurfaceKey}' (Ctrl+Z to undo, Ctrl+Y to redo).", StatusTone.Success);
+        }
+
+        private void OnUndoMeshExpansionOpPressed()
+        {
+            var ops = GetActiveExpansionOpsList();
+            if (ops.Count == 0) return;
+            var beforeSnap = CaptureMeshEditHistorySnapshot("Remove Expansion Op");
+            ops.RemoveAt(ops.Count - 1);
+            _meshEditHistory.PushBeforeMutation(beforeSnap, "Remove Expansion Op");
+            UpdateImportedSculptStatusLabel();
+            RefreshImportedSculptPreviewFromCurrentSettings();
+            SetBottomStatus($"Removed last expansion op ({ops.Count} remaining).", StatusTone.Info);
+        }
+
+        private void OnClearMeshExpansionOpsPressed()
+        {
+            var ops = GetActiveExpansionOpsList();
+            if (ops.Count == 0) return;
+            var beforeSnap = CaptureMeshEditHistorySnapshot("Clear Expansion Ops");
+            ops.Clear();
+            _meshEditHistory.PushBeforeMutation(beforeSnap, "Clear Expansion Ops");
+            UpdateImportedSculptStatusLabel();
+            RefreshImportedSculptPreviewFromCurrentSettings();
+            SetBottomStatus("Cleared mesh expansion operations (Ctrl+Z to undo).", StatusTone.Info);
         }
 
         private void RebuildImportedSculptCaches()
         {
             _impSculptCaches.Clear();
+
+            if (_isEditingVanillaTarget)
+            {
+                RebuildVanillaSculptCaches();
+                return;
+            }
+
             if (_previewModelInstance == null || !GodotObject.IsInstanceValid(_previewModelInstance)) return;
 
             var alignedXf = BuildCurrentAlignedTransform();
@@ -1008,6 +1916,131 @@ namespace DeadlockPlayground.UI
             }
         }
 
+        private void RebuildVanillaSculptCaches()
+        {
+            if (_previewHeroClone == null || !GodotObject.IsInstanceValid(_previewHeroClone)) return;
+
+            var heroMeshes = _previewGhostMeshes.Count > 0
+                ? _previewGhostMeshes.Where(m => m != null && GodotObject.IsInstanceValid(m)).ToList()
+                : CustomModelAutoRigger.CollectMeshes(_previewHeroClone);
+
+            foreach (var srcMi in heroMeshes)
+            {
+                if (srcMi?.Mesh == null || !srcMi.Visible) continue;
+                string mName = srcMi.Name.ToString();
+                Transform3D localToWorld = srcMi.GlobalTransform;
+                Transform3D worldToLocal = MathF.Abs(localToWorld.Basis.Determinant()) > 1e-8f
+                    ? localToWorld.AffineInverse()
+                    : Transform3D.Identity;
+                Basis normToWorld = MathF.Abs(localToWorld.Basis.Determinant()) > 1e-8f
+                    ? localToWorld.Basis.Inverse().Transposed()
+                    : localToWorld.Basis;
+
+                for (int s = 0; s < srcMi.Mesh.GetSurfaceCount(); s++)
+                {
+                    string surfKey = CustomModelAutoRigger.MakeOriginalSurfaceDeformKey(srcMi, s);
+                    if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+                    {
+                        bool match = string.Equals(surfKey, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(mName, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase);
+                        if (!match) continue;
+                    }
+
+                    var arrays = srcMi.Mesh.SurfaceGetArrays(s);
+                    if (arrays == null || arrays.Count <= (int)Mesh.ArrayType.Vertex) continue;
+                    var verts = CustomModelAutoRigger.GetVector3Array(arrays[(int)Mesh.ArrayType.Vertex]);
+                    if (verts == null || verts.Length == 0) continue;
+                    var norms = arrays.Count > (int)Mesh.ArrayType.Normal ? CustomModelAutoRigger.GetVector3Array(arrays[(int)Mesh.ArrayType.Normal]) : null;
+                    var idx = arrays.Count > (int)Mesh.ArrayType.Index ? CustomModelAutoRigger.GetInt32Array(arrays[(int)Mesh.ArrayType.Index]) : null;
+                    if (idx == null || idx.Length < 3)
+                    {
+                        idx = new int[verts.Length - (verts.Length % 3)];
+                        for (int i = 0; i < idx.Length; i++) idx[i] = i;
+                    }
+
+                    _deformSculptDeltas.TryGetValue(surfKey, out var existingMap);
+                    Transform3D miToHero = CustomModelAutoRigger.ComputeTransformRelativeToRoot(srcMi, _previewHeroClone);
+                    Transform3D heroToMi = MathF.Abs(miToHero.Basis.Determinant()) > 1e-8f ? miToHero.AffineInverse() : Transform3D.Identity;
+
+                    var baseLocalVerts = new Vector3[verts.Length];
+                    var wVerts = new Vector3[verts.Length];
+                    var wNorms = new Vector3[verts.Length];
+                    for (int v = 0; v < verts.Length; v++)
+                    {
+                        Vector3 dHero = (existingMap != null && existingMap.TryGetValue(v, out var exD)) ? exD : Vector3.Zero;
+                        Vector3 dLocal = heroToMi.Basis * dHero;
+                        baseLocalVerts[v] = verts[v] - dLocal;
+                        wVerts[v] = localToWorld * verts[v];
+                        Vector3 n = (norms != null && v < norms.Length) ? (normToWorld * norms[v]) : Vector3.Up;
+                        wNorms[v] = n.LengthSquared() > 1e-8f ? n.Normalized() : Vector3.Up;
+                    }
+
+                    var adjSets = new HashSet<int>[verts.Length];
+                    for (int t = 0; t + 2 < idx.Length; t += 3)
+                    {
+                        int a = idx[t], b = idx[t + 1], c = idx[t + 2];
+                        if ((uint)a >= (uint)verts.Length || (uint)b >= (uint)verts.Length || (uint)c >= (uint)verts.Length) continue;
+                        (adjSets[a] ??= new HashSet<int>()).Add(b); adjSets[a].Add(c);
+                        (adjSets[b] ??= new HashSet<int>()).Add(a); adjSets[b].Add(c);
+                        (adjSets[c] ??= new HashSet<int>()).Add(a); adjSets[c].Add(b);
+                    }
+                    var neighbors = new int[verts.Length][];
+                    for (int v = 0; v < verts.Length; v++)
+                        neighbors[v] = adjSets[v] != null ? adjSets[v].ToArray() : Array.Empty<int>();
+
+                    var weldBuckets = new Dictionary<(int, int, int), List<int>>(verts.Length);
+                    for (int v = 0; v < wVerts.Length; v++)
+                    {
+                        var p = wVerts[v];
+                        var key = (Mathf.RoundToInt(p.X * 2000f), Mathf.RoundToInt(p.Y * 2000f), Mathf.RoundToInt(p.Z * 2000f));
+                        if (!weldBuckets.TryGetValue(key, out var list)) { list = new List<int>(2); weldBuckets[key] = list; }
+                        list.Add(v);
+                    }
+                    var weldedNorms = new Vector3[wVerts.Length];
+                    var weldSiblings = new int[wVerts.Length][];
+                    foreach (var group in weldBuckets.Values)
+                    {
+                        if (group.Count == 1)
+                        {
+                            int vi = group[0];
+                            weldedNorms[vi] = wNorms[vi];
+                            weldSiblings[vi] = Array.Empty<int>();
+                        }
+                        else
+                        {
+                            Vector3 avgN = Vector3.Zero;
+                            for (int i = 0; i < group.Count; i++) avgN += wNorms[group[i]];
+                            avgN = avgN.LengthSquared() > 1e-8f ? avgN.Normalized() : wNorms[group[0]];
+                            int[] grpArr = group.ToArray();
+                            for (int i = 0; i < group.Count; i++)
+                            {
+                                int vi = group[i];
+                                weldedNorms[vi] = avgN;
+                                weldSiblings[vi] = grpArr;
+                            }
+                        }
+                    }
+
+                    _impSculptCaches.Add(new ImpSculptSurfaceCache
+                    {
+                        SourceMi = srcMi,
+                        DisplayMi = srcMi,
+                        SurfaceIndex = s,
+                        SurfaceKey = surfKey,
+                        LocalToWorld = localToWorld,
+                        WorldToLocal = worldToLocal,
+                        BaseLocalVerts = baseLocalVerts,
+                        CurrentWorldVerts = wVerts,
+                        CurrentWorldNorms = wNorms,
+                        WeldedWorldNorms = weldedNorms,
+                        WeldSiblings = weldSiblings,
+                        Indices = idx,
+                        Neighbors = neighbors
+                    });
+                }
+            }
+        }
+
         private bool RaycastImportedSculpt(Vector2 mousePos, out ImpSculptSurfaceCache hitCache, out Vector3 hitWorld, out Vector3 hitNorm)
         {
             return RaycastImportedSculptTriangle(mousePos, out hitCache, out _, out hitWorld, out hitNorm);
@@ -1028,7 +2061,8 @@ namespace DeadlockPlayground.UI
                         _isOrbiting = false;
                         _isPanning = false;
                         _isImpSculptBrushing = true;
-                        _pendingImpSculptUndoSnapshot = CloneImportedSculptDeltas(_importedSculptDeltas) ?? new();
+                        _impSculptStrokeMutated = false;
+                        _pendingMeshEditSnapshot = CaptureMeshEditHistorySnapshot($"{_activeImpSculptMode} Stroke");
 
                         if (_activeImpSculptMode == ImportedSculptBrushMode.Grab)
                             BeginImportedGrabStroke(hitPt);
@@ -1045,12 +2079,12 @@ namespace DeadlockPlayground.UI
                     _isImpSculptBrushing = false;
                     _impGrabVerts.Clear();
                     _impGrabInitialDeltas.Clear();
-                    if (_pendingImpSculptUndoSnapshot != null)
+                    if (_impSculptStrokeMutated && _pendingMeshEditSnapshot != null)
                     {
-                        _importedSculptUndoStack.Add(_pendingImpSculptUndoSnapshot);
-                        if (_importedSculptUndoStack.Count > 30) _importedSculptUndoStack.RemoveAt(0);
-                        _pendingImpSculptUndoSnapshot = null;
+                        _meshEditHistory.PushBeforeMutation(_pendingMeshEditSnapshot, $"{_activeImpSculptMode} Stroke");
                     }
+                    _pendingMeshEditSnapshot = null;
+                    _impSculptStrokeMutated = false;
                     UpdateImportedSculptStatusLabel();
                     GetViewport().SetInputAsHandled();
                     return true;
@@ -1104,9 +2138,10 @@ namespace DeadlockPlayground.UI
             Vector3 hitHero = heroInv * hitWorld;
             Vector3 mirWorld = heroGlobal * new Vector3(-hitHero.X, hitHero.Y, hitHero.Z);
 
+            var activeDeltas = GetActiveSculptDeltaDict();
             foreach (var c in _impSculptCaches)
             {
-                _importedSculptDeltas.TryGetValue(c.SurfaceKey, out var existingMap);
+                activeDeltas.TryGetValue(c.SurfaceKey, out var existingMap);
                 for (int v = 0; v < c.CurrentWorldVerts.Length; v++)
                 {
                     Vector3 wp = c.CurrentWorldVerts[v];
@@ -1146,15 +2181,17 @@ namespace DeadlockPlayground.UI
             Vector3 mirDeltaWorld = heroGlobal.Basis * new Vector3(-deltaHero.X, deltaHero.Y, deltaHero.Z);
 
             var dirtyCaches = new HashSet<ImpSculptSurfaceCache>();
+            var activeDeltas = GetActiveSculptDeltaDict();
             foreach (var (c, v, w, isMir) in _impGrabVerts)
             {
-                if (!_importedSculptDeltas.TryGetValue(c.SurfaceKey, out var map))
+                if (!activeDeltas.TryGetValue(c.SurfaceKey, out var map))
                 {
                     map = new Dictionary<int, Vector3>();
-                    _importedSculptDeltas[c.SurfaceKey] = map;
+                    activeDeltas[c.SurfaceKey] = map;
                 }
                 Vector3 wShift = (isMir ? mirDeltaWorld : deltaWorld) * w;
                 Vector3 localShift = c.WorldToLocal.Basis * wShift;
+                if (localShift.LengthSquared() > 1e-10f) _impSculptStrokeMutated = true;
                 Vector3 initD = _impGrabInitialDeltas[(c, v)];
                 map[v] = initD + localShift;
                 dirtyCaches.Add(c);
@@ -1183,6 +2220,7 @@ namespace DeadlockPlayground.UI
             Vector3 mirWorld = heroGlobal * new Vector3(-hitHero.X, hitHero.Y, hitHero.Z);
 
             var dirtyCaches = new HashSet<ImpSculptSurfaceCache>();
+            var activeDeltas = GetActiveSculptDeltaDict();
             foreach (var c in _impSculptCaches)
             {
                 Dictionary<int, Vector3> map = null;
@@ -1198,10 +2236,10 @@ namespace DeadlockPlayground.UI
                     float t = 1f - MathF.Sqrt(bestSq) / radius;
                     float falloff = t * t * (3f - 2f * t);
 
-                    if (map == null && !_importedSculptDeltas.TryGetValue(c.SurfaceKey, out map))
+                    if (map == null && !activeDeltas.TryGetValue(c.SurfaceKey, out map))
                     {
                         map = new Dictionary<int, Vector3>();
-                        _importedSculptDeltas[c.SurfaceKey] = map;
+                        activeDeltas[c.SurfaceKey] = map;
                     }
                     Vector3 curDelta = map.TryGetValue(v, out var ex) ? ex : Vector3.Zero;
 
@@ -1235,7 +2273,11 @@ namespace DeadlockPlayground.UI
                         touched = true;
                     }
                 }
-                if (touched) dirtyCaches.Add(c);
+                if (touched)
+                {
+                    _impSculptStrokeMutated = true;
+                    dirtyCaches.Add(c);
+                }
             }
 
             if (dirtyCaches.Count > 0)
@@ -1250,10 +2292,11 @@ namespace DeadlockPlayground.UI
                 ? _previewHeroClone.GlobalTransform.AffineInverse()
                 : Transform3D.Identity;
 
+            var activeDeltas = GetActiveSculptDeltaDict();
             foreach (var c in dirtyCaches)
             {
                 if (c.DisplayMi == null || !GodotObject.IsInstanceValid(c.DisplayMi) || c.DisplayMi.Mesh == null) continue;
-                _importedSculptDeltas.TryGetValue(c.SurfaceKey, out var map);
+                activeDeltas.TryGetValue(c.SurfaceKey, out var map);
 
                 for (int v = 0; v < c.BaseLocalVerts.Length; v++)
                 {
@@ -1276,19 +2319,29 @@ namespace DeadlockPlayground.UI
                             nextVerts[v] = dispInv * c.CurrentWorldVerts[v];
                         arrays[(int)Mesh.ArrayType.Vertex] = nextVerts;
 
-                        Mesh.ArrayFormat fmt = default;
-                        if (arrays.Count > (int)Mesh.ArrayType.Bones && arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil)
+                        // CRITICAL (Vanilla Hero Undo): Preserve the pristine pre-deform Mesh before overwriting DisplayMi.Mesh
+                        // so RecomputeHeroDeformations() can ALWAYS restore back to 0 deltas on Undo!
+                        if (_isEditingVanillaTarget && !c.DisplayMi.HasMeta("OriginalPreDeformMesh"))
                         {
-                            var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
-                            if (bArr != null && bArr.Length == nextVerts.Length * 8)
-                                fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
+                            c.DisplayMi.SetMeta("OriginalPreDeformMesh", c.DisplayMi.Mesh);
                         }
+
                         var liveMesh = new ArrayMesh();
                         for (int s = 0; s < c.DisplayMi.Mesh.GetSurfaceCount(); s++)
                         {
                             var sArr = s == targetSurf ? arrays : c.DisplayMi.Mesh.SurfaceGetArrays(s);
                             var sMat = c.DisplayMi.Mesh.SurfaceGetMaterial(s);
-                            liveMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, sArr, null, null, s == targetSurf ? fmt : default);
+                            Mesh.ArrayFormat sFmt = default;
+                            if (sArr != null && sArr.Count > (int)Mesh.ArrayType.Bones &&
+                                sArr[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil &&
+                                sArr[(int)Mesh.ArrayType.Vertex].VariantType != Variant.Type.Nil)
+                            {
+                                var sbArr = sArr[(int)Mesh.ArrayType.Bones].AsInt32Array();
+                                var svArr = sArr[(int)Mesh.ArrayType.Vertex].AsVector3Array();
+                                if (sbArr != null && svArr != null && svArr.Length > 0 && sbArr.Length == svArr.Length * 8)
+                                    sFmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
+                            }
+                            liveMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, sArr, null, null, sFmt);
                             if (sMat != null && liveMesh.GetSurfaceCount() > 0)
                                 liveMesh.SurfaceSetMaterial(liveMesh.GetSurfaceCount() - 1, sMat);
                         }

@@ -2022,6 +2022,25 @@ namespace DeadlockPlayground.Importer
                             return result;
                         }
 
+                        // Restore vanilla embedded animation blocks (ANIM, ASEQ, AGRP) into the compiled .vmdl_c.
+                        // CustomModelExporter compiles with a lightweight 1-frame 'bind_idle_ref' AnimationList to keep
+                        // ModelBoneFlags.Animation and CTRL.embedded_animation slots intact without slow/lossy DMX re-encoding.
+                        // Splicing the raw vanilla ANIM/ASEQ/AGRP payloads preserves 100% of embedded sequences (such as
+                        // respawn_countdown_idle, ui_main_menu, zipline loops, weapon idles, activities, and events) across all heroes.
+                        byte[] animSourceVmdlC = ResolveVanillaEmbeddedAnimSourceBytes(bundle, vmdlRel + "_c");
+                        if (animSourceVmdlC != null && animSourceVmdlC.Length > 32)
+                        {
+                            if (SpliceVanillaEmbeddedAnimationsIntoCompiledVmdlC(expectedVmdlC, animSourceVmdlC, out int splicedCount, out string spliceMsg))
+                            {
+                                GD.Print($"[CustomModelExporter] {spliceMsg}");
+                                progress?.Report(new ExportProgressReport(0.855f, $"[INFO] Restored {splicedCount} vanilla embedded animation sequence(s) into '{Path.GetFileName(expectedVmdlC)}'."));
+                            }
+                            else if (!string.IsNullOrEmpty(spliceMsg))
+                            {
+                                GD.Print($"[CustomModelExporter] Embedded animation splice skipped: {spliceMsg}");
+                            }
+                        }
+
                         // Post-compile AnimGraph 2 / NmSkeleton verification: warn loudly if compiled .vmdl_c lost its animation graph refs
                         VerifyCompiledVmdlAnimGraph2Refs(expectedVmdlC, bundle.OriginalHeroVmdlCBytes, progress);
 
@@ -3085,7 +3104,14 @@ namespace DeadlockPlayground.Importer
                     outSb.AppendLine(mgSb.ToString() + ",");
                 }
 
-                if (!wroteAnimationList)
+                bool vanillaHasSkeletonOrAnims =
+                    blocks.Any(b => b.ClassName == "Skeleton" ||
+                                    b.ClassName == "AnimationList" ||
+                                    b.ClassName == "NmSkeletonList" ||
+                                    b.ClassName == "AnimGraph2List") ||
+                    (bundle.BoneNames != null && bundle.BoneNames.Count > 0);
+
+                if (!wroteAnimationList && vanillaHasSkeletonOrAnims)
                 {
                     outSb.AppendLine(animListBlock + ",");
                 }
@@ -3093,7 +3119,7 @@ namespace DeadlockPlayground.Importer
                 var (nmSkelRefs, defaultAnimGraphRef, uiAnimGraphRef, extraAnimGraphRefs) =
                     ExtractVanillaAnimGraph2AndSkeletonRefs(bundle.OriginalHeroVmdlCBytes, modelFolderRel, hero);
 
-                if (includeAnimGraph2Nodes && !hasNmSkeletonList)
+                if (includeAnimGraph2Nodes && !hasNmSkeletonList && nmSkelRefs.Count > 0)
                 {
                     var nmSb = new StringBuilder();
                     nmSb.AppendLine("\t\t\t{");
@@ -3112,7 +3138,7 @@ namespace DeadlockPlayground.Importer
                     outSb.AppendLine(nmSb.ToString());
                 }
 
-                if (includeAnimGraph2Nodes && !hasAnimGraph2List)
+                if (includeAnimGraph2Nodes && !hasAnimGraph2List && !string.IsNullOrEmpty(defaultAnimGraphRef))
                 {
                     var agSb = new StringBuilder();
                     agSb.AppendLine("\t\t\t{");
@@ -7495,12 +7521,415 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            if (nmSkels.Count == 0)
-                nmSkels.Add($"{modelFolderRel}/{hero}.vnmskel");
-            defaultGraph ??= $"animgraphs/animgraph2/hero/hero.vnmgraph+{hero}.vnmgraph";
-            uiGraph ??= $"animgraphs/animgraph2/hero/hero_ui.vnmgraph+{hero}.vnmgraph";
+            bool hadVanillaBytes = originalHeroVmdlCBytes != null && originalHeroVmdlCBytes.Length > 32;
+            if (!hadVanillaBytes)
+            {
+                if (nmSkels.Count == 0)
+                    nmSkels.Add($"{modelFolderRel}/{hero}.vnmskel");
+                defaultGraph ??= $"animgraphs/animgraph2/hero/hero.vnmgraph+{hero}.vnmgraph";
+                uiGraph ??= $"animgraphs/animgraph2/hero/hero_ui.vnmgraph+{hero}.vnmgraph";
+            }
 
             return (nmSkels, defaultGraph, uiGraph, extraGraphs);
+        }
+
+        private readonly struct VrfRawBlockEntry
+        {
+            public readonly byte[] FourCc;
+            public readonly string TypeName;
+            public readonly int Offset;
+            public readonly int Size;
+
+            public VrfRawBlockEntry(byte[] fourCc, string typeName, int offset, int size)
+            {
+                FourCc = fourCc;
+                TypeName = typeName;
+                Offset = offset;
+                Size = size;
+            }
+        }
+
+        private readonly struct VrfRawResourceHeader
+        {
+            public readonly ushort HeaderVersion;
+            public readonly ushort ResourceVersion;
+            public readonly List<VrfRawBlockEntry> Blocks;
+
+            public VrfRawResourceHeader(ushort headerVersion, ushort resourceVersion, List<VrfRawBlockEntry> blocks)
+            {
+                HeaderVersion = headerVersion;
+                ResourceVersion = resourceVersion;
+                Blocks = blocks;
+            }
+        }
+
+        private static bool TryParseVrfRawBlocks(byte[] data, out VrfRawResourceHeader parsed, out string error)
+        {
+            parsed = default;
+            error = null;
+            if (data == null || data.Length < 16)
+            {
+                error = "Buffer too small to contain a valid Source 2 resource header.";
+                return false;
+            }
+
+            using var ms = new MemoryStream(data, writable: false);
+            using var br = new BinaryReader(ms, Encoding.ASCII);
+
+            uint fileSize = br.ReadUInt32();
+            ushort headerVersion = br.ReadUInt16();
+            ushort resourceVersion = br.ReadUInt16();
+            uint blockOffsetRel = br.ReadUInt32();
+            uint blockCount = br.ReadUInt32();
+
+            if (headerVersion != 12)
+            {
+                error = $"Unsupported VRF header version {headerVersion} (expected 12).";
+                return false;
+            }
+
+            if (blockCount == 0 || blockCount > 65536)
+            {
+                error = $"Invalid VRF block count {blockCount}.";
+                return false;
+            }
+
+            long dirStart = 8L + blockOffsetRel;
+            long dirEnd = dirStart + (long)blockCount * 12L;
+            if (dirStart < 16 || dirEnd > data.Length)
+            {
+                error = $"VRF block directory [{dirStart}..{dirEnd}] exceeds file length {data.Length} (header FileSize={fileSize}).";
+                return false;
+            }
+
+            var blocks = new List<VrfRawBlockEntry>((int)blockCount);
+            ms.Position = dirStart;
+            for (int i = 0; i < blockCount; i++)
+            {
+                long entryPos = ms.Position;
+                byte[] fourCc = br.ReadBytes(4);
+                string typeName = Encoding.ASCII.GetString(fourCc);
+                uint relOffset = br.ReadUInt32();
+                uint size = br.ReadUInt32();
+
+                int absOffset = 0;
+                if (size > 0)
+                {
+                    long absLong = entryPos + 4L + relOffset;
+                    if (absLong < 0 || absLong + size > data.Length)
+                    {
+                        error = $"Block [{i}] '{typeName}' range [{absLong}..{absLong + size}] exceeds file length {data.Length}.";
+                        return false;
+                    }
+                    absOffset = (int)absLong;
+                }
+
+                blocks.Add(new VrfRawBlockEntry(fourCc, typeName, absOffset, (int)size));
+            }
+
+            parsed = new VrfRawResourceHeader(headerVersion, resourceVersion, blocks);
+            return true;
+        }
+
+        private static bool HasRealEmbeddedAnimations(byte[] vmdlCBytes, out int embeddedAnimCount)
+        {
+            embeddedAnimCount = 0;
+            if (vmdlCBytes == null || vmdlCBytes.Length <= 32) return false;
+            try
+            {
+                using var res = new ValveResourceFormat.Resource();
+                using var ms = new MemoryStream(vmdlCBytes, writable: false);
+                res.Read(ms);
+                if (res.DataBlock is not Model model) return false;
+
+                var embedded = model.GetEmbeddedAnimations().ToList();
+                if (embedded.Count == 0) return false;
+                if (embedded.Count == 1 && embedded[0].Name.Equals("bind_idle_ref", StringComparison.OrdinalIgnoreCase))
+                    return false;
+
+                embeddedAnimCount = embedded.Count;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static byte[] ResolveVanillaEmbeddedAnimSourceBytes(CustomModelExportBundle bundle, string vmdlCPath)
+        {
+            if (bundle?.OriginalHeroVmdlCBytes != null && HasRealEmbeddedAnimations(bundle.OriginalHeroVmdlCBytes, out _))
+                return bundle.OriginalHeroVmdlCBytes;
+
+            // Fallback: if OriginalHeroVmdlCBytes was absent or originated from an older mod VPK
+            // that only carried the stub 'bind_idle_ref' sequence, read the authentic vanilla .vmdl_c from pak01_dir.vpk.
+            if (string.IsNullOrEmpty(vmdlCPath)) return bundle?.OriginalHeroVmdlCBytes;
+            try
+            {
+                string vpkPath = null;
+                if (!string.IsNullOrEmpty(bundle?.DeadlockGamePath))
+                {
+                    string candidate = Path.Combine(bundle.DeadlockGamePath, "game", "citadel", "pak01_dir.vpk");
+                    if (File.Exists(candidate)) vpkPath = candidate;
+                }
+                if (string.IsNullOrEmpty(vpkPath))
+                {
+                    var pm = new GamePathManager();
+                    string gp = !string.IsNullOrEmpty(pm.CurrentGamePath) ? pm.CurrentGamePath : pm.AutoDetectDeadlockPath();
+                    if (!string.IsNullOrEmpty(gp))
+                    {
+                        string candidate = Path.Combine(gp, "game", "citadel", "pak01_dir.vpk");
+                        if (File.Exists(candidate)) vpkPath = candidate;
+                    }
+                }
+
+                if (!string.IsNullOrEmpty(vpkPath) && File.Exists(vpkPath))
+                {
+                    using var pkg = new Package();
+                    pkg.Read(vpkPath);
+                    var entry = pkg.FindEntry(vmdlCPath.Replace('\\', '/').TrimStart('/'));
+                    if (entry != null)
+                    {
+                        pkg.ReadEntry(entry, out byte[] vanillaBytes);
+                        if (HasRealEmbeddedAnimations(vanillaBytes, out _))
+                            return vanillaBytes;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"[CustomModelExporter] Warning resolving vanilla embedded animation source for '{vmdlCPath}': {ex.Message}");
+            }
+
+            return bundle?.OriginalHeroVmdlCBytes;
+        }
+
+        /// <summary>
+        /// Splices the vanilla hero's compiled embedded animation blocks (ANIM, ASEQ, AGRP) into a newly compiled
+        /// custom .vmdl_c while preserving every block index referenced by CTRL, geometry (MVTX/MIDX/MDAT),
+        /// physics (PHYS), AnimGraph2 references (RERL/DATA), and 16-byte block alignment.
+        /// Validates the rebuilt resource in-memory via ValveResourceFormat before overwriting disk.
+        /// </summary>
+        public static bool SpliceVanillaEmbeddedAnimationsIntoCompiledVmdlC(
+            string compiledVmdlCPath,
+            byte[] vanillaVmdlCBytes,
+            out int splicedAnimationCount,
+            out string diagnosticMessage)
+        {
+            splicedAnimationCount = 0;
+            diagnosticMessage = null;
+
+            if (string.IsNullOrEmpty(compiledVmdlCPath) || !File.Exists(compiledVmdlCPath))
+            {
+                diagnosticMessage = "Compiled .vmdl_c file does not exist.";
+                return false;
+            }
+
+            if (!HasRealEmbeddedAnimations(vanillaVmdlCBytes, out int vanillaAnimCount))
+            {
+                diagnosticMessage = "Vanilla .vmdl_c has no embedded animations to restore.";
+                return false;
+            }
+
+            try
+            {
+                byte[] compiledBytes = File.ReadAllBytes(compiledVmdlCPath);
+
+                if (!TryParseVrfRawBlocks(vanillaVmdlCBytes, out var vanillaParsed, out string vanErr))
+                {
+                    diagnosticMessage = $"Failed to parse vanilla VRF header: {vanErr}";
+                    return false;
+                }
+
+                if (!TryParseVrfRawBlocks(compiledBytes, out var compiledParsed, out string compErr))
+                {
+                    diagnosticMessage = $"Failed to parse compiled VRF header: {compErr}";
+                    return false;
+                }
+
+                int vanAnimIdx = vanillaParsed.Blocks.FindIndex(b => b.TypeName == "ANIM");
+                int vanAseqIdx = vanillaParsed.Blocks.FindIndex(b => b.TypeName == "ASEQ");
+                int vanAgrpIdx = vanillaParsed.Blocks.FindIndex(b => b.TypeName == "AGRP");
+                if (vanAnimIdx < 0 || vanAseqIdx < 0 || vanAgrpIdx < 0)
+                {
+                    diagnosticMessage = $"Vanilla .vmdl_c missing embedded animation block(s) (ANIM={vanAnimIdx >= 0}, ASEQ={vanAseqIdx >= 0}, AGRP={vanAgrpIdx >= 0}).";
+                    return false;
+                }
+
+                int compAnimIdx = compiledParsed.Blocks.FindIndex(b => b.TypeName == "ANIM");
+                int compAseqIdx = compiledParsed.Blocks.FindIndex(b => b.TypeName == "ASEQ");
+                int compAgrpIdx = compiledParsed.Blocks.FindIndex(b => b.TypeName == "AGRP");
+                if (compAnimIdx < 0 || compAseqIdx < 0 || compAgrpIdx < 0)
+                {
+                    diagnosticMessage = $"Compiled .vmdl_c missing embedded animation slot(s) (ANIM={compAnimIdx >= 0}, ASEQ={compAseqIdx >= 0}, AGRP={compAgrpIdx >= 0}).";
+                    return false;
+                }
+
+                int compRed2Idx = compiledParsed.Blocks.FindIndex(b => b.TypeName == "RED2");
+                byte[] patchedRed2Bytes = compRed2Idx >= 0
+                    ? TryBuildPatchedRed2WithVanillaAnimSubassets(compiledBytes, vanillaVmdlCBytes)
+                    : null;
+
+                int blockCount = compiledParsed.Blocks.Count;
+                var payloads = new (byte[] Source, int Offset, int Size)[blockCount];
+                for (int i = 0; i < blockCount; i++)
+                {
+                    if (i == compAnimIdx)
+                    {
+                        var vb = vanillaParsed.Blocks[vanAnimIdx];
+                        payloads[i] = (vanillaVmdlCBytes, vb.Offset, vb.Size);
+                    }
+                    else if (i == compAseqIdx)
+                    {
+                        var vb = vanillaParsed.Blocks[vanAseqIdx];
+                        payloads[i] = (vanillaVmdlCBytes, vb.Offset, vb.Size);
+                    }
+                    else if (i == compAgrpIdx)
+                    {
+                        var vb = vanillaParsed.Blocks[vanAgrpIdx];
+                        payloads[i] = (vanillaVmdlCBytes, vb.Offset, vb.Size);
+                    }
+                    else if (i == compRed2Idx && patchedRed2Bytes != null && patchedRed2Bytes.Length > 0)
+                    {
+                        payloads[i] = (patchedRed2Bytes, 0, patchedRed2Bytes.Length);
+                    }
+                    else
+                    {
+                        var cb = compiledParsed.Blocks[i];
+                        payloads[i] = (compiledBytes, cb.Offset, cb.Size);
+                    }
+                }
+
+                static int Align16(int value) => (value + 15) & ~15;
+
+                const int headerSize = 16;
+                int dirStart = headerSize;
+                int cursor = Align16(dirStart + blockCount * 12);
+                var newOffsets = new int[blockCount];
+                for (int i = 0; i < blockCount; i++)
+                {
+                    newOffsets[i] = cursor;
+                    cursor += payloads[i].Size;
+                    if (i < blockCount - 1)
+                        cursor = Align16(cursor);
+                }
+
+                int totalFileSize = cursor;
+                byte[] rebuilt = new byte[totalFileSize];
+                using (var outMs = new MemoryStream(rebuilt, writable: true))
+                using (var bw = new BinaryWriter(outMs, Encoding.ASCII))
+                {
+                    bw.Write((uint)totalFileSize);
+                    bw.Write(compiledParsed.HeaderVersion);
+                    bw.Write(compiledParsed.ResourceVersion);
+                    bw.Write((uint)8); // BlockOffset relative to offset 8 -> directory starts at 16
+                    bw.Write((uint)blockCount);
+
+                    for (int i = 0; i < blockCount; i++)
+                    {
+                        long entryPos = outMs.Position;
+                        bw.Write(compiledParsed.Blocks[i].FourCc, 0, 4);
+                        uint relOffset = payloads[i].Size > 0
+                            ? (uint)(newOffsets[i] - (entryPos + 4L))
+                            : 0u;
+                        bw.Write(relOffset);
+                        bw.Write((uint)payloads[i].Size);
+                    }
+
+                    for (int i = 0; i < blockCount; i++)
+                    {
+                        if (payloads[i].Size <= 0) continue;
+                        Buffer.BlockCopy(payloads[i].Source, payloads[i].Offset, rebuilt, newOffsets[i], payloads[i].Size);
+                    }
+                }
+
+                // Atomic round-trip validation via ValveResourceFormat before writing to disk
+                int verifiedAnimCount;
+                using (var verifyRes = new ValveResourceFormat.Resource())
+                using (var verifyMs = new MemoryStream(rebuilt, writable: false))
+                {
+                    verifyRes.Read(verifyMs);
+                    if (verifyRes.DataBlock is not Model verifiedModel)
+                    {
+                        diagnosticMessage = "Post-splice VRF verification failed: DataBlock is not a Model.";
+                        return false;
+                    }
+                    if (verifiedModel.Skeleton?.Bones == null || verifiedModel.Skeleton.Bones.Length == 0)
+                    {
+                        diagnosticMessage = "Post-splice VRF verification failed: Skeleton bones missing.";
+                        return false;
+                    }
+                    verifiedAnimCount = verifiedModel.GetEmbeddedAnimations().Count();
+                    if (verifiedAnimCount < vanillaAnimCount)
+                    {
+                        diagnosticMessage = $"Post-splice VRF verification mismatch: expected >= {vanillaAnimCount} embedded animations, got {verifiedAnimCount}.";
+                        return false;
+                    }
+                    if (patchedRed2Bytes != null)
+                    {
+                        var verifiedRed2 = verifyRes.GetBlockByType(ValveResourceFormat.BlockType.RED2) as ValveResourceFormat.Blocks.ResourceEditInfo2;
+                        _ = verifiedRed2?.Data; // Force KV3 decode validation
+                    }
+                }
+
+                File.WriteAllBytes(compiledVmdlCPath, rebuilt);
+                splicedAnimationCount = verifiedAnimCount;
+                diagnosticMessage = $"Spliced vanilla ANIM/ASEQ/AGRP{(patchedRed2Bytes != null ? "+RED2" : "")} blocks into '{Path.GetFileName(compiledVmdlCPath)}' ({verifiedAnimCount} embedded animations preserved, {totalFileSize:N0} bytes).";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                diagnosticMessage = $"Exception while splicing embedded animations: {ex.Message}";
+                return false;
+            }
+        }
+
+        private static byte[] TryBuildPatchedRed2WithVanillaAnimSubassets(byte[] compiledBytes, byte[] vanillaBytes)
+        {
+            try
+            {
+                using var vanMs = new MemoryStream(vanillaBytes, writable: false);
+                using var vanRes = new ValveResourceFormat.Resource();
+                vanRes.Read(vanMs);
+
+                using var compMs = new MemoryStream(compiledBytes, writable: false);
+                using var compRes = new ValveResourceFormat.Resource();
+                compRes.Read(compMs);
+
+                if (vanRes.GetBlockByType(ValveResourceFormat.BlockType.RED2) is not ValveResourceFormat.Blocks.ResourceEditInfo2 vanRed2 ||
+                    compRes.GetBlockByType(ValveResourceFormat.BlockType.RED2) is not ValveResourceFormat.Blocks.ResourceEditInfo2 compRed2)
+                {
+                    return null;
+                }
+
+                var vanSubDefs = vanRed2.Data?["m_SubassetDefinitions"];
+                var vanAnimSub = vanSubDefs?["anim"];
+                if (vanAnimSub == null)
+                    return null;
+
+                var compSubDefs = compRed2.Data?["m_SubassetDefinitions"];
+                if (compSubDefs != null)
+                {
+                    compSubDefs["anim"] = vanAnimSub;
+                }
+                else if (compRed2.Data?.Root != null)
+                {
+                    compRed2.Data.Root["m_SubassetDefinitions"] = vanSubDefs;
+                }
+                else
+                {
+                    return null;
+                }
+
+                using var outMs = new MemoryStream();
+                compRed2.Serialize(outMs);
+                return outMs.ToArray();
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"[CustomModelExporter] Optional RED2 m_SubassetDefinitions.anim patch skipped: {ex.Message}");
+                return null;
+            }
         }
 
         private static void VerifyCompiledVmdlAnimGraph2Refs(

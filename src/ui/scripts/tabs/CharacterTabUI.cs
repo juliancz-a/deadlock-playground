@@ -31,6 +31,7 @@ public partial class CharacterTabUI : VBoxContainer
     [Export] private Button _btnEditCustomModel;
     [Export] private Button _btnResetCustomModel;
     [Export] private Button _btnImportAccessory;
+    private Button _btnEditVanillaMesh;
     [Export] private Control _accessorySlotsSection;
     [Export] private VBoxContainer _accessorySlotsContainer;
     [Export] private Control _secondaryActionButtons;
@@ -214,6 +215,7 @@ public partial class CharacterTabUI : VBoxContainer
         if (_btnBrowseParticles != null) _btnBrowseParticles.Disabled = !hasHeroOrModel;
         if (_btnExtraModels != null) _btnExtraModels.Disabled = !hasHeroOrModel;
         if (_btnImportCustomModel != null) _btnImportCustomModel.Disabled = !hasHeroOrModel;
+        if (_btnEditVanillaMesh != null) _btnEditVanillaMesh.Disabled = !hasHeroOrModel;
         UpdateImportAccessoryButtonState(hasHeroOrModel);
         if (_submeshContainer != null)
         {
@@ -283,6 +285,34 @@ public partial class CharacterTabUI : VBoxContainer
         if (_btnImportAccessory != null)
         {
             _btnImportAccessory.Pressed += OnImportAccessoryPressed;
+
+            // Create standalone "Edit Vanilla Mesh..." button right below Add Accessory so users can
+            // Sculpt, Edit Faces, Extrude, Fill, Flip, or Cut any vanilla hero mesh without importing an external file!
+            var parentBox = _btnImportAccessory.GetParent();
+            if (parentBox != null && _btnEditVanillaMesh == null)
+            {
+                _btnEditVanillaMesh = new Button
+                {
+                    Name = "BtnEditVanillaMesh",
+                    Text = "Edit Vanilla Mesh...",
+                    ThemeTypeVariation = "ToolbarButton",
+                    CustomMinimumSize = new Vector2(0, 32),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Open the unified 3D Mesh Editor directly on the current hero's vanilla meshes (Sculpt, Edit Faces, Extrude, Fill Hole, Flip Normals, Cut) without importing a custom model."
+                };
+                var editIcon = GD.Load<Texture2D>("res://assets/at-icons/brush.svg");
+                if (editIcon != null)
+                {
+                    _btnEditVanillaMesh.Icon = editIcon;
+                    _btnEditVanillaMesh.ExpandIcon = true;
+                    _btnEditVanillaMesh.AddThemeConstantOverride("icon_max_width", 18);
+                    _btnEditVanillaMesh.AddThemeConstantOverride("h_separation", 8);
+                }
+                _btnEditVanillaMesh.Pressed += OnEditVanillaMeshPressed;
+                parentBox.AddChild(_btnEditVanillaMesh);
+                int accIdx = _btnImportAccessory.GetIndex();
+                parentBox.MoveChild(_btnEditVanillaMesh, Math.Min(accIdx + 1, parentBox.GetChildCount() - 1));
+            }
         }
 
         if (_btnEditCustomModel != null)
@@ -497,8 +527,8 @@ public partial class CharacterTabUI : VBoxContainer
 
         _btnImportAccessory.Disabled = !hasHero || atLimit;
         _btnImportAccessory.TooltipText = atLimit
-            ? $"Accessory limit reached ({CustomModelAutoRigger.MaxAccessorySlots}/{CustomModelAutoRigger.MaxAccessorySlots}). Remove an active slot to add another."
-            : $"Add a new accessory (hat, glasses, cape, weapon) or replace specific hero outfit parts (.glb / .fbx) [{accCount}/{CustomModelAutoRigger.MaxAccessorySlots}]";
+            ? $"Accessory / extra slot limit reached ({CustomModelAutoRigger.MaxAccessorySlots}/{CustomModelAutoRigger.MaxAccessorySlots}). Remove an active slot to add another."
+            : $"Add a 2nd character slot (e.g. Krill on Mo & Krill, Ava on Calico), accessory (hat, cape, weapon), or part swap (.glb / .fbx) [{accCount}/{CustomModelAutoRigger.MaxAccessorySlots}]";
     }
 
     private FileDialog _customModelFileDialog;
@@ -566,6 +596,67 @@ public partial class CharacterTabUI : VBoxContainer
         EnsureCustomModelFileDialog();
         _customModelFileDialog.Title = "Select Accessory or Outfit Part (.glb / .gltf / .fbx)";
         _customModelFileDialog.PopupCentered(new Vector2I(850, 550));
+    }
+
+    public void OnEditVanillaMeshPressed()
+    {
+        var hero = _currentHeroNode ?? _vpkLoader?.CurrentHeroNode;
+        if (hero == null || !GodotObject.IsInstanceValid(hero))
+        {
+            GD.PrintErr("[CharacterTabUI] Cannot edit vanilla mesh: no hero is loaded.");
+            return;
+        }
+
+        const string vanillaSlotId = "vanilla_mesh_edits";
+        var existingContainer = hero.FindChild(CustomModelAutoRigger.GetContainerNameForSlot(vanillaSlotId), true, false) as Node3D;
+        var initialOpts = existingContainer != null && existingContainer.HasMeta("SavedRiggingOptions")
+            ? null
+            : new CustomModelAutoRigger.RiggingOptions
+            {
+                Mode = CustomModelAutoRigger.ReplaceMode.PartialAccessory,
+                Intent = CustomModelAutoRigger.AccessoryIntent.AddAccessory,
+                SlotId = vanillaSlotId
+            };
+
+        var dummyRoot = new Node3D { Name = "VanillaMeshEditDummy" };
+
+        var oldModal = GetTree()?.Root?.FindChild("CustomModelImporterModal", true, false) as CustomModelImporterModalUI;
+        oldModal?.QueueFree();
+
+        var modal = new CustomModelImporterModalUI { Name = "CustomModelImporterModal" };
+        GetTree()?.Root?.AddChild(modal);
+
+        modal.RiggingConfirmed += () =>
+        {
+            var opts = modal.LastRiggingOptions;
+            var activeHero = _currentHeroNode ?? _vpkLoader?.CurrentHeroNode;
+            if (activeHero != null && opts != null)
+            {
+                opts.SlotId = vanillaSlotId;
+                opts.Mode = CustomModelAutoRigger.ReplaceMode.PartialAccessory;
+                opts.Intent = CustomModelAutoRigger.AccessoryIntent.AddAccessory;
+                CustomModelAutoRigger.RecomputeHeroDeformations(activeHero, opts);
+                RefreshAfterModelOrAccessoryChange(activeHero, clearPaintCache: false, skipSkeletonReset: true);
+            }
+            if (GodotObject.IsInstanceValid(dummyRoot) && dummyRoot.GetParent() == null)
+                dummyRoot.QueueFree();
+            modal.QueueFree();
+        };
+
+        modal.ModalCancelled += () =>
+        {
+            if (GodotObject.IsInstanceValid(dummyRoot) && dummyRoot.GetParent() == null)
+                dummyRoot.QueueFree();
+            modal.QueueFree();
+        };
+
+        modal.Open(
+            hero,
+            dummyRoot,
+            "",
+            initialOpts,
+            CustomModelImporterModalUI.ImportWorkflowIntent.VanillaMeshEdit,
+            vanillaSlotId);
     }
 
     private void RefreshAfterModelOrAccessoryChange(Node3D activeHero, bool clearPaintCache = false, bool skipSkeletonReset = false)

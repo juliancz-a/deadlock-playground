@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Godot;
 using DeadlockPlayground.Importer;
+using DeadlockPlayground.Animation;
 using DeadlockPlayground.Theming;
 
 namespace DeadlockPlayground.UI
@@ -93,6 +94,21 @@ namespace DeadlockPlayground.UI
         private readonly Button[] _fingerSegButtons = new Button[3];
         private readonly Button[] _fingerPoseButtons = new Button[4];
         private Button _btnUseKnnMethod;
+
+        // Phase 1: Vertex-Baked Manual Pre-Bind Pose Controls (Move + Rotate)
+        private readonly Dictionary<string, CustomModelAutoRigger.ManualBonePoseOffset> _manualBonePoseOffsets = new(StringComparer.OrdinalIgnoreCase);
+        private OptionButton _optManualPoseBone;
+        private Button _btnManualPoseGizmo;
+        private SpinBox _spinManualPosX;
+        private SpinBox _spinManualPosY;
+        private SpinBox _spinManualPosZ;
+        private SpinBox _spinManualRotPitch;
+        private SpinBox _spinManualRotYaw;
+        private SpinBox _spinManualRotRoll;
+        private CheckBox _chkManualPosePropagate;
+        private CheckBox _chkManualPoseMirror;
+        private Label _lblManualPoseSummary;
+        private bool _isSyncingManualPoseUi;
 
         private CheckBox AddDescribedCheckBox(string title, string description, string tooltip, bool defaultChecked, VBoxContainer targetContainer)
         {
@@ -713,6 +729,142 @@ namespace DeadlockPlayground.UI
             bodyRow.AddChild(_chkFitSpine);
             snapBody.AddChild(bodyRow);
 
+            // Phase 1: Manual Pre-Bind Bone Posing Card (Move + Rotate, vertex-baked)
+            var (manualPoseCard, manualPoseBody) = CreateInspectorCard(
+                "Manual Pre-Bind Pose (Move / Rotate Bones)",
+                "Nudge or rotate individual bones (e.g. lift Chest spine_2/spine_3) before animation playback. Bakes safely into mesh vertices.",
+                collapsible: true,
+                startExpanded: false);
+            poseFitBox.AddChild(manualPoseCard);
+
+            var mpBoneRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            mpBoneRow.AddThemeConstantOverride("separation", 6);
+            _optManualPoseBone = new OptionButton
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(140, 34),
+                TooltipText = "Select which hero bone to adjust in bind pose (e.g. spine_2 / Chest)."
+            };
+            ConfigureOptionButton(_optManualPoseBone);
+            _optManualPoseBone.ItemSelected += (_) =>
+            {
+                SyncManualPoseSpinboxesFromSelected();
+                int gTgt = _optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0;
+                if (gTgt == 6) UpdateGizmoTargetTransform();
+            };
+            mpBoneRow.AddChild(_optManualPoseBone);
+
+            _btnManualPoseGizmo = new Button
+            {
+                Text = "3D Gizmo",
+                ThemeTypeVariation = "ImporterPrimaryButton",
+                CustomMinimumSize = new Vector2(92, 34),
+                TooltipText = "Activate Move & Rotate 3D Gizmo on the selected bone."
+            };
+            ImporterStyle.ApplyFontSize(_btnManualPoseGizmo, ImporterStyle.FontHint);
+            _btnManualPoseGizmo.Pressed += () =>
+            {
+                if (!_showBones && _btnToggleBones != null)
+                {
+                    _btnToggleBones.ButtonPressed = true;
+                }
+                SelectGizmoTargetById(6);
+            };
+            mpBoneRow.AddChild(_btnManualPoseGizmo);
+            manualPoseBody.AddChild(mpBoneRow);
+
+            SpinBox MakeManualPoseSpin(double min, double max, double step, string prefix, double arrowStep)
+            {
+                var sb = CreateCoordSpinBox(min, max, step, prefix);
+                sb.Value = 0.0;
+                sb.CustomArrowStep = arrowStep;
+                sb.ValueChanged += (_) => OnManualPoseSpinboxChanged();
+                return sb;
+            }
+
+            var mpPosGrid = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            mpPosGrid.AddThemeConstantOverride("h_separation", 4);
+            _spinManualPosX = MakeManualPoseSpin(-0.50, 0.50, 0.002, "X", 0.005);
+            _spinManualPosY = MakeManualPoseSpin(-0.50, 0.50, 0.002, "Y", 0.005);
+            _spinManualPosZ = MakeManualPoseSpin(-0.50, 0.50, 0.002, "Z", 0.005);
+            mpPosGrid.AddChild(_spinManualPosX); mpPosGrid.AddChild(_spinManualPosY); mpPosGrid.AddChild(_spinManualPosZ);
+            manualPoseBody.AddChild(mpPosGrid);
+
+            var mpRotGrid = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            mpRotGrid.AddThemeConstantOverride("h_separation", 4);
+            _spinManualRotPitch = MakeManualPoseSpin(-90.0, 90.0, 0.5, "Pitch", 1.0);
+            _spinManualRotYaw = MakeManualPoseSpin(-90.0, 90.0, 0.5, "Yaw", 1.0);
+            _spinManualRotRoll = MakeManualPoseSpin(-90.0, 90.0, 0.5, "Roll", 1.0);
+            mpRotGrid.AddChild(_spinManualRotPitch); mpRotGrid.AddChild(_spinManualRotYaw); mpRotGrid.AddChild(_spinManualRotRoll);
+            manualPoseBody.AddChild(mpRotGrid);
+
+            var mpOptRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            mpOptRow.AddThemeConstantOverride("separation", 8);
+            _chkManualPosePropagate = new CheckBox
+            {
+                Text = "Move Children (FK)",
+                ButtonPressed = true,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                TooltipText = "When checked, moving/rotating this bone carries its child bones (e.g. lifting spine_2 lifts shoulders & head together)."
+            };
+            ImporterStyle.ApplyFontSize(_chkManualPosePropagate, ImporterStyle.FontHint);
+            _chkManualPosePropagate.Toggled += (_) => OnManualPoseSpinboxChanged();
+            _chkManualPoseMirror = new CheckBox
+            {
+                Text = "Mirror L ↔ R",
+                ButtonPressed = true,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                TooltipText = "Automatically mirror edits between _L and _R limb/clavicle bones."
+            };
+            ImporterStyle.ApplyFontSize(_chkManualPoseMirror, ImporterStyle.FontHint);
+            mpOptRow.AddChild(_chkManualPosePropagate);
+            mpOptRow.AddChild(_chkManualPoseMirror);
+            manualPoseBody.AddChild(mpOptRow);
+
+            var mpBtnRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            mpBtnRow.AddThemeConstantOverride("separation", 6);
+            var btnResetBone = new Button { Text = "Reset Bone", ThemeTypeVariation = "ToolbarButton", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, CustomMinimumSize = new Vector2(0, 30) };
+            ImporterStyle.ApplyFontSize(btnResetBone, ImporterStyle.FontHint);
+            btnResetBone.Pressed += () =>
+            {
+                string bn = GetSelectedManualPoseBoneName();
+                if (!string.IsNullOrEmpty(bn))
+                {
+                    _manualBonePoseOffsets.Remove(bn);
+                    if (_chkManualPoseMirror?.ButtonPressed ?? false)
+                    {
+                        string mir = CustomWeightPaintEditor.MirrorBoneName(bn);
+                        if (!string.IsNullOrEmpty(mir) && !mir.Equals(bn, StringComparison.OrdinalIgnoreCase))
+                            _manualBonePoseOffsets.Remove(mir);
+                    }
+                    SyncManualPoseSpinboxesFromSelected();
+                    UpdateManualPoseSummaryLabel();
+                    if ((_optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0) == 6)
+                        UpdateGizmoTargetTransform();
+                    ScheduleDebouncedLiveRigUpdate();
+                }
+            };
+            var btnResetAllBones = new Button { Text = "Reset All", ThemeTypeVariation = "ImporterSecondaryButton", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, CustomMinimumSize = new Vector2(0, 30) };
+            ImporterStyle.ApplyFontSize(btnResetAllBones, ImporterStyle.FontHint);
+            btnResetAllBones.Pressed += () =>
+            {
+                if (_manualBonePoseOffsets.Count == 0) return;
+                _manualBonePoseOffsets.Clear();
+                SyncManualPoseSpinboxesFromSelected();
+                UpdateManualPoseSummaryLabel();
+                if ((_optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0) == 6)
+                    UpdateGizmoTargetTransform();
+                ScheduleDebouncedLiveRigUpdate();
+            };
+            mpBtnRow.AddChild(btnResetBone);
+            mpBtnRow.AddChild(btnResetAllBones);
+            manualPoseBody.AddChild(mpBtnRow);
+
+            _lblManualPoseSummary = new Label { Text = "No manual bone pose offsets yet." };
+            ImporterStyle.ApplyHintStyle(_lblManualPoseSummary);
+            _secondaryLabels.Add(_lblManualPoseSummary);
+            manualPoseBody.AddChild(_lblManualPoseSummary);
+
             var (customCard, customBody) = CreateInspectorCard(
                 "Fine-Tune… (Limb Fit, Hand Grip & Guards)",
                 "Fine-grained limb snapping, twist bones, manual wrist grip offsets, and deformation guards.",
@@ -724,6 +876,9 @@ namespace DeadlockPlayground.UI
             _chkAutoAlignArms = AddDescribedCheckBox("Auto-Snap Arms & Wrists", "Aligns shoulders, elbows, and wrists to the hero's weapon stance.", "Aligns arm segments.", true, customBody);
             _chkAutoAlignLegs = AddDescribedCheckBox("Auto-Snap Legs & Feet", "Aligns thighs, knees, and ankles while keeping soles on Y >= 0.", "Aligns leg segments.", true, customBody);
             _chkAutoAlignHead = AddDescribedCheckBox("Auto-Snap Torso, Neck & Head", "Aligns neck and head to the hero's cervical pivot.", "Aligns neck/head.", true, customBody);
+            _chkAutoAlignTail = AddDescribedCheckBox("Auto-Snap Tail", "Aligns the quadruped tail chain to the hero companion's rest tail pose.", "Aligns quadruped tail chain.", true, customBody);
+            _chkAutoAlignTail.Visible = false;
+            if (_chkAutoAlignTail.GetParent() is Control tailRow) tailRow.Visible = false;
             _chkAutoAlignHandOrientation = AddDescribedCheckBox("Auto-Align Palm & Grip Roll", "Automatically aligns palm roll around forearm axis.", "Aligns palm roll.", true, customBody);
             _chkLooseMeshesRigid = AddDescribedCheckBox("Keep Loose Meshes Rigid", "Prevents disconnected rigid accessories from tearing across joints.", "Keeps disconnected mesh islands weighted uniformly.", false, customBody);
             _chkExtraTwistBones = AddDescribedCheckBox("Extra Twist Bones", "Preserves/generates forearm & thigh twist helpers.", "Extra twist bones.", false, customBody);
@@ -1953,12 +2108,14 @@ namespace DeadlockPlayground.UI
             }
             else if (isPreRigged || isKnn)
             {
-                if (_tab2SubView > 2) _tab2SubView = 0;
-                string[] labels = { "Mode & Profile", "Pose Fit", "Hands", "" };
+                bool isQuad = HumanoidBoneMapper.IsQuadrupedTargetRig(_previewHeroSkeleton, _targetRigPrefix);
+                int maxTab = (isPreRigged && !isQuad) ? 2 : 1;
+                if (_tab2SubView > maxTab) _tab2SubView = 0;
+                string[] labels = { "Mode & Profile", isQuad ? "Quadruped Fit" : "Pose Fit", "Hands", "" };
                 for (int i = 0; i < 4; i++)
                 {
                     if (_tab2SubButtons[i] == null) continue;
-                    bool vis = isPreRigged ? (i < 3) : (i < 2);
+                    bool vis = i <= maxTab;
                     _tab2SubButtons[i].Visible = vis;
                     _tab2SubButtons[i].Text = labels[i];
                     bool act = _tab2SubView == i;
@@ -1969,7 +2126,7 @@ namespace DeadlockPlayground.UI
                 if (_boxRefRigWorkspace != null) _boxRefRigWorkspace.Visible = false;
                 if (_boxTab2PageRefCloth != null) _boxTab2PageRefCloth.Visible = false;
                 if (_boxTab2PagePoseFit != null) _boxTab2PagePoseFit.Visible = _tab2SubView == 1;
-                if (_boxTab2PageHandsPreRigged != null) _boxTab2PageHandsPreRigged.Visible = isPreRigged && _tab2SubView == 2;
+                if (_boxTab2PageHandsPreRigged != null) _boxTab2PageHandsPreRigged.Visible = isPreRigged && !isQuad && _tab2SubView == 2;
                 if (_boxTab2PageFooterLinks != null) _boxTab2PageFooterLinks.Visible = _tab2SubView == 0;
             }
             else // RigidSingleBone
@@ -1988,6 +2145,37 @@ namespace DeadlockPlayground.UI
                 _rigMethodCards.Select((int)method);
             SyncEditBindButtonVisuals();
             SyncPartialBodyUiState();
+            SyncQuadrupedRigUi();
+        }
+
+        private void SyncQuadrupedRigUi()
+        {
+            bool isQuad = HumanoidBoneMapper.IsQuadrupedTargetRig(_previewHeroSkeleton, _targetRigPrefix);
+
+            void SetCheckRowVisible(CheckBox chk, bool visible)
+            {
+                if (chk == null) return;
+                chk.Visible = visible;
+                if (chk.GetParent() is Control parentRow) parentRow.Visible = visible;
+            }
+
+            if (_chkConformToSkeleton != null)
+                _chkConformToSkeleton.Text = isQuad ? "Conform Limbs to Quadruped Skeleton" : "Conform Limbs to Hero Skeleton";
+            if (_chkAutoAlignArms != null)
+                _chkAutoAlignArms.Text = isQuad ? "Auto-Snap Front Legs" : "Auto-Snap Arms & Wrists";
+            if (_chkAutoAlignLegs != null)
+                _chkAutoAlignLegs.Text = isQuad ? "Auto-Snap Back Legs" : "Auto-Snap Legs & Feet";
+            if (_chkAutoAlignHead != null)
+                _chkAutoAlignHead.Text = isQuad ? "Auto-Snap Spine, Neck & Head" : "Auto-Snap Torso, Neck & Head";
+
+            SetCheckRowVisible(_chkAutoAlignTail, isQuad);
+            SetCheckRowVisible(_chkAutoAlignHandOrientation, !isQuad);
+            SetCheckRowVisible(_chkExtraTwistBones, !isQuad);
+            SetCheckRowVisible(_chkStabilizeNeckFloatingHead, !isQuad);
+            SetCheckRowVisible(_chkFitSpine, !isQuad);
+
+            if (_boxHandSnapTuning != null)
+                _boxHandSnapTuning.Visible = !isQuad && (_chkAutoAlignArms?.ButtonPressed ?? true);
         }
 
         private void OnPoseFitPresetSelected(long idx)
@@ -2089,7 +2277,7 @@ namespace DeadlockPlayground.UI
             var accMode = (_optAccBoneMode != null && _optAccBoneMode.Selected >= 0)
                 ? (AccessoryBoneMode)_optAccBoneMode.GetItemId(_optAccBoneMode.Selected)
                 : AccessoryBoneMode.RigidToOneBone;
-            bool needFullRigWizard = !isAccessory || accMode == AccessoryBoneMode.SkinToHero;
+            bool needFullRigWizard = !isAccessory || _isAdditionalCharacterSlot || accMode == AccessoryBoneMode.SkinToHero;
 
             if (_boxTab2SubNav != null) _boxTab2SubNav.Visible = needFullRigWizard;
             if (_boxTab2WizardScroll != null) _boxTab2WizardScroll.Visible = needFullRigWizard;
@@ -2150,6 +2338,281 @@ namespace DeadlockPlayground.UI
                     ? $"Detected {_fingerLandmarks.Count} finger joint landmarks (L & R)."
                     : "Could not locate hand geometry for automatic finger detection.";
             }
+        }
+
+        private string GetSelectedManualPoseBoneName()
+        {
+            if (_optManualPoseBone == null || _optManualPoseBone.Selected < 0) return "";
+            string meta = _optManualPoseBone.GetItemMetadata(_optManualPoseBone.Selected).AsString();
+            return !string.IsNullOrEmpty(meta) ? meta : _optManualPoseBone.GetItemText(_optManualPoseBone.Selected);
+        }
+
+        private void RefreshManualPoseBoneOptions(string rigPrefix = "")
+        {
+            if (_optManualPoseBone == null || _previewHeroSkeleton == null) return;
+            string prevBone = GetSelectedManualPoseBoneName();
+            string P(string c) => string.IsNullOrEmpty(rigPrefix) ? c : rigPrefix + c;
+
+            bool isQuadruped = DeadlockPlayground.Animation.HumanoidBoneMapper.IsQuadrupedTargetRig(_previewHeroSkeleton, rigPrefix);
+            (string bone, string label)[] candidates = isQuadruped
+                ? new[]
+                {
+                    (P("pelvis"), $"Pelvis ({P("pelvis")})"),
+                    (P("spine_0"), $"Spine 0 ({P("spine_0")})"),
+                    (P("spine_1"), $"Spine 1 ({P("spine_1")})"),
+                    (P("spine_2"), $"Spine 2 ({P("spine_2")})"),
+                    (P("spine_3"), $"Spine 3 ({P("spine_3")})"),
+                    (P("neck_0"), $"Neck 0 ({P("neck_0")})"),
+                    (P("neck_1"), $"Neck 1 ({P("neck_1")})"),
+                    (P("head"), $"Head ({P("head")})"),
+                    (P("scap_0_L"), $"Front Scapula L ({P("scap_0_L")})"),
+                    (P("front_leg_upper_L"), $"Front Upper Leg L ({P("front_leg_upper_L")})"),
+                    (P("front_leg_lower_L"), $"Front Lower Leg L ({P("front_leg_lower_L")})"),
+                    (P("front_ankle_L"), $"Front Ankle L ({P("front_ankle_L")})"),
+                    (P("scap_0_R"), $"Front Scapula R ({P("scap_0_R")})"),
+                    (P("front_leg_upper_R"), $"Front Upper Leg R ({P("front_leg_upper_R")})"),
+                    (P("front_leg_lower_R"), $"Front Lower Leg R ({P("front_leg_lower_R")})"),
+                    (P("front_ankle_R"), $"Front Ankle R ({P("front_ankle_R")})"),
+                    (P("back_leg_upper_L"), $"Back Thigh L ({P("back_leg_upper_L")})"),
+                    (P("back_leg_lower_L"), $"Back Shin L ({P("back_leg_lower_L")})"),
+                    (P("back_ankle_L"), $"Back Ankle L ({P("back_ankle_L")})"),
+                    (P("back_leg_upper_R"), $"Back Thigh R ({P("back_leg_upper_R")})"),
+                    (P("back_leg_lower_R"), $"Back Shin R ({P("back_leg_lower_R")})"),
+                    (P("back_ankle_R"), $"Back Ankle R ({P("back_ankle_R")})"),
+                    (P("tail_0"), $"Tail Base ({P("tail_0")})"),
+                    (P("tail_2"), $"Tail Mid ({P("tail_2")})"),
+                    (P("tail_4"), $"Tail Tip ({P("tail_4")})")
+                }
+                : new[]
+                {
+                    (P("spine_2"), "Chest (spine_2)"),
+                    (P("spine_3"), "Upper Chest (spine_3)"),
+                    (P("spine_1"), "Mid Spine (spine_1)"),
+                    (P("spine_0"), "Lower Spine (spine_0)"),
+                    (P("pelvis"), "Pelvis / Hips"),
+                    (P("neck_0"), "Neck (neck_0)"),
+                    (P("head"), "Head"),
+                    (P("clavicle_L"), "Clavicle L"),
+                    (P("clavicle_R"), "Clavicle R"),
+                    (P("arm_upper_L"), "Upper Arm L"),
+                    (P("arm_upper_R"), "Upper Arm R"),
+                    (P("arm_lower_L"), "Forearm L"),
+                    (P("arm_lower_R"), "Forearm R"),
+                    (P("hand_L"), "Hand L"),
+                    (P("hand_R"), "Hand R"),
+                    (P("leg_upper_L"), "Thigh L"),
+                    (P("leg_upper_R"), "Thigh R"),
+                    (P("leg_lower_L"), "Calf L"),
+                    (P("leg_lower_R"), "Calf R"),
+                    (P("ankle_L"), "Ankle L"),
+                    (P("ankle_R"), "Ankle R")
+                };
+
+            _isSyncingManualPoseUi = true;
+            try
+            {
+                _optManualPoseBone.Clear();
+                int idx = 0;
+                int restoreIdx = 0;
+                var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var (bName, label) in candidates)
+                {
+                    int bIdx = _previewHeroSkeleton.FindBone(bName);
+                    if (bIdx < 0) continue;
+                    string actualName = _previewHeroSkeleton.GetBoneName(bIdx);
+                    if (!added.Add(actualName)) continue;
+                    _optManualPoseBone.AddItem(label, idx);
+                    _optManualPoseBone.SetItemMetadata(idx, actualName);
+                    if (!string.IsNullOrEmpty(prevBone) && actualName.Equals(prevBone, StringComparison.OrdinalIgnoreCase))
+                        restoreIdx = idx;
+                    idx++;
+                }
+
+                // Fallback for non-humanoid sub-rigs (e.g. Calico's cat_* quadruped bones)
+                if (idx == 0 && !string.IsNullOrEmpty(rigPrefix))
+                {
+                    for (int b = 0; b < _previewHeroSkeleton.GetBoneCount(); b++)
+                    {
+                        string bn = _previewHeroSkeleton.GetBoneName(b);
+                        if (!bn.StartsWith(rigPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (!added.Add(bn)) continue;
+                        _optManualPoseBone.AddItem(bn, idx);
+                        _optManualPoseBone.SetItemMetadata(idx, bn);
+                        if (!string.IsNullOrEmpty(prevBone) && bn.Equals(prevBone, StringComparison.OrdinalIgnoreCase))
+                            restoreIdx = idx;
+                        idx++;
+                    }
+                }
+
+                if (_optManualPoseBone.ItemCount > 0)
+                    _optManualPoseBone.Select(restoreIdx);
+            }
+            finally
+            {
+                _isSyncingManualPoseUi = false;
+            }
+            SyncManualPoseSpinboxesFromSelected();
+            UpdateManualPoseSummaryLabel();
+        }
+
+        private bool TrySelectManualPoseBone(string boneName)
+        {
+            if (_optManualPoseBone == null || string.IsNullOrEmpty(boneName) || _previewHeroSkeleton == null) return false;
+            for (int i = 0; i < _optManualPoseBone.ItemCount; i++)
+            {
+                string meta = _optManualPoseBone.GetItemMetadata(i).AsString();
+                if (meta.Equals(boneName, StringComparison.OrdinalIgnoreCase))
+                {
+                    _optManualPoseBone.Select(i);
+                    SyncManualPoseSpinboxesFromSelected();
+                    UpdateGizmoTargetTransform();
+                    return true;
+                }
+            }
+            // Allow picking any valid hero bone directly in 3D even if not in the quick list
+            int bIdx = _previewHeroSkeleton.FindBone(boneName);
+            if (bIdx >= 0)
+            {
+                string actual = _previewHeroSkeleton.GetBoneName(bIdx);
+                int newIdx = _optManualPoseBone.ItemCount;
+                _optManualPoseBone.AddItem(actual, newIdx);
+                _optManualPoseBone.SetItemMetadata(newIdx, actual);
+                _optManualPoseBone.Select(newIdx);
+                SyncManualPoseSpinboxesFromSelected();
+                UpdateGizmoTargetTransform();
+                return true;
+            }
+            return false;
+        }
+
+        private Vector3 ComputeManualPoseBoneBasePivotWorld(int boneIdx)
+        {
+            if (_previewHeroSkeleton == null || boneIdx < 0 || boneIdx >= _previewHeroSkeleton.GetBoneCount())
+                return Vector3.Zero;
+            Transform3D heroToWorld = (_previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+                ? _previewHeroClone.GlobalTransform
+                : Transform3D.Identity;
+            Vector3 restOriginHero = _previewHeroSkeleton.GetBoneGlobalRest(boneIdx).Origin;
+            int parentIdx = _previewHeroSkeleton.GetBoneParent(boneIdx);
+            if (parentIdx >= 0 && _manualBonePoseOffsets.Count > 0 &&
+                CustomModelAutoRigger.TryComputeManualBonePoseMatrices(_previewHeroSkeleton, _manualBonePoseOffsets, out _, out var propDeltas))
+            {
+                restOriginHero = propDeltas[parentIdx] * restOriginHero;
+            }
+            return heroToWorld * restOriginHero;
+        }
+
+        private void SyncManualPoseSpinboxesFromSelected()
+        {
+            string bn = GetSelectedManualPoseBoneName();
+            var off = (!string.IsNullOrEmpty(bn) && _manualBonePoseOffsets.TryGetValue(bn, out var found) && found != null)
+                ? found
+                : new CustomModelAutoRigger.ManualBonePoseOffset();
+
+            _isSyncingManualPoseUi = true;
+            try
+            {
+                _spinManualPosX?.SetValueNoSignal(Math.Round(off.PositionOffset.X, 4));
+                _spinManualPosY?.SetValueNoSignal(Math.Round(off.PositionOffset.Y, 4));
+                _spinManualPosZ?.SetValueNoSignal(Math.Round(off.PositionOffset.Z, 4));
+                _spinManualRotPitch?.SetValueNoSignal(Math.Round(off.RotationDeg.X, 2));
+                _spinManualRotYaw?.SetValueNoSignal(Math.Round(off.RotationDeg.Y, 2));
+                _spinManualRotRoll?.SetValueNoSignal(Math.Round(off.RotationDeg.Z, 2));
+                _chkManualPosePropagate?.SetPressedNoSignal(off.PropagateToChildren);
+            }
+            finally
+            {
+                _isSyncingManualPoseUi = false;
+            }
+        }
+
+        private void OnManualPoseSpinboxChanged()
+        {
+            if (_isSyncingManualPoseUi) return;
+            string bn = GetSelectedManualPoseBoneName();
+            if (string.IsNullOrEmpty(bn)) return;
+
+            var posOff = new Vector3(
+                (float)(_spinManualPosX?.Value ?? 0.0),
+                (float)(_spinManualPosY?.Value ?? 0.0),
+                (float)(_spinManualPosZ?.Value ?? 0.0));
+            var rotDeg = new Vector3(
+                (float)(_spinManualRotPitch?.Value ?? 0.0),
+                (float)(_spinManualRotYaw?.Value ?? 0.0),
+                (float)(_spinManualRotRoll?.Value ?? 0.0));
+            bool prop = _chkManualPosePropagate?.ButtonPressed ?? true;
+
+            ApplyManualPoseOffsetForBone(bn, posOff, rotDeg, prop, syncSpinboxes: false);
+            int gTgt = _optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0;
+            if (gTgt == 6) UpdateGizmoTargetTransform();
+            if (_showBones) RedrawBoneWireframe();
+            RedrawManualPoseIndicator();
+            SyncManualPoseViewportHud();
+            ScheduleDebouncedLiveRigUpdate();
+        }
+
+        private void ApplyManualPoseOffsetForBone(string boneName, Vector3 posOff, Vector3 rotDeg, bool propagate, bool syncSpinboxes)
+        {
+            var entry = new CustomModelAutoRigger.ManualBonePoseOffset
+            {
+                PositionOffset = posOff,
+                RotationDeg = rotDeg,
+                PropagateToChildren = propagate
+            };
+            if (entry.IsIdentity) _manualBonePoseOffsets.Remove(boneName);
+            else _manualBonePoseOffsets[boneName] = entry;
+
+            if (_chkManualPoseMirror?.ButtonPressed ?? false)
+            {
+                string mirroredBone = CustomWeightPaintEditor.MirrorBoneName(boneName);
+                if (!string.IsNullOrEmpty(mirroredBone) && !mirroredBone.Equals(boneName, StringComparison.OrdinalIgnoreCase) &&
+                    _previewHeroSkeleton != null && _previewHeroSkeleton.FindBone(mirroredBone) >= 0)
+                {
+                    var mirEntry = new CustomModelAutoRigger.ManualBonePoseOffset
+                    {
+                        PositionOffset = new Vector3(-posOff.X, posOff.Y, posOff.Z),
+                        RotationDeg = new Vector3(rotDeg.X, -rotDeg.Y, -rotDeg.Z),
+                        PropagateToChildren = propagate
+                    };
+                    if (mirEntry.IsIdentity) _manualBonePoseOffsets.Remove(mirroredBone);
+                    else _manualBonePoseOffsets[mirroredBone] = mirEntry;
+                }
+            }
+
+            if (syncSpinboxes)
+            {
+                _isSyncingManualPoseUi = true;
+                try
+                {
+                    _spinManualPosX?.SetValueNoSignal(Math.Round(posOff.X, 4));
+                    _spinManualPosY?.SetValueNoSignal(Math.Round(posOff.Y, 4));
+                    _spinManualPosZ?.SetValueNoSignal(Math.Round(posOff.Z, 4));
+                    _spinManualRotPitch?.SetValueNoSignal(Math.Round(rotDeg.X, 2));
+                    _spinManualRotYaw?.SetValueNoSignal(Math.Round(rotDeg.Y, 2));
+                    _spinManualRotRoll?.SetValueNoSignal(Math.Round(rotDeg.Z, 2));
+                }
+                finally
+                {
+                    _isSyncingManualPoseUi = false;
+                }
+            }
+            UpdateManualPoseSummaryLabel();
+        }
+
+        private void UpdateManualPoseSummaryLabel()
+        {
+            if (_lblManualPoseSummary == null) return;
+            int cnt = _manualBonePoseOffsets.Count(kv => kv.Value != null && !kv.Value.IsIdentity);
+            if (cnt == 0)
+            {
+                _lblManualPoseSummary.Text = "No manual bone pose offsets yet.";
+                return;
+            }
+            string names = string.Join(", ", _manualBonePoseOffsets.Where(kv => kv.Value != null && !kv.Value.IsIdentity).Select(kv => kv.Key).Take(4));
+            _lblManualPoseSummary.Text = cnt > 4
+                ? $"Active offsets ({cnt} bones): {names}..."
+                : $"Active offsets ({cnt}): {names}";
         }
     }
 }

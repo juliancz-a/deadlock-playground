@@ -1435,8 +1435,13 @@ namespace DeadlockPlayground.Importer
         {
             if (sourceSkeleton == null || targetSkeleton == null || sourceToTargetMap == null) return null;
 
-            int tgtNeck = FindBoneAny(targetSkeleton, neckName, "neck_0", "neck");
-            int tgtHead = FindBoneAny(targetSkeleton, headName, "head");
+            bool isPrefixed = !string.Equals(headName, "head", StringComparison.OrdinalIgnoreCase);
+            int tgtNeck = isPrefixed
+                ? FindBoneAny(targetSkeleton, neckName, neckName.ToLowerInvariant())
+                : FindBoneAny(targetSkeleton, neckName, "neck_0", "neck");
+            int tgtHead = isPrefixed
+                ? FindBoneAny(targetSkeleton, headName, headName.ToLowerInvariant())
+                : FindBoneAny(targetSkeleton, headName, "head");
 
             if (tgtNeck == -1 || tgtHead == -1) return null;
 
@@ -1479,6 +1484,258 @@ namespace DeadlockPlayground.Importer
                 Ht = Ht,
                 RotationNeck = Rneck
             };
+        }
+
+        /// <summary>
+        /// Builds smooth, squash-free proportional offsets along pelvis -> spine_0..3 -> clavicle_L/R
+        /// so chest bones (spine_2 / spine_3) interpolate cleanly between pelvisOffset and neck/shoulder offsets
+        /// instead of getting compressed at 0-offset between an elevated pelvis and lowered head/shoulders.
+        /// </summary>
+        internal static SpineSegmentRegistration BuildSpineSegmentRegistration(
+            Skeleton3D sourceSkeleton,
+            Skeleton3D targetSkeleton,
+            Dictionary<int, int> sourceToTargetMap,
+            Transform3D skelToHero,
+            Vector3 pelvisOffset,
+            HeadSegmentRegistration headSeg,
+            ArmSegmentRegistration leftArm,
+            ArmSegmentRegistration rightArm,
+            bool fitSpine,
+            string rigPrefix = "")
+        {
+            if (targetSkeleton == null) return null;
+
+            string P(string canonical) => string.IsNullOrEmpty(rigPrefix) ? canonical : rigPrefix + canonical;
+
+            int pelvisBone = FindBoneAny(targetSkeleton, P("pelvis"), P("hip"), P("hips"));
+            int[] spineBones =
+            {
+                FindBoneAny(targetSkeleton, P("spine_0"), P("spine_01"), P("spine")),
+                FindBoneAny(targetSkeleton, P("spine_1"), P("spine_02")),
+                FindBoneAny(targetSkeleton, P("spine_2"), P("spine_03"), P("chest")),
+                FindBoneAny(targetSkeleton, P("spine_3"), P("spine_04"), P("upper_chest"))
+            };
+            int clavL = FindBoneAny(targetSkeleton, P("clavicle_L"), P("clavicle_l"));
+            int clavR = FindBoneAny(targetSkeleton, P("clavicle_R"), P("clavicle_r"));
+
+            var reg = new SpineSegmentRegistration();
+
+            // Determine upper torso anchor delta (neck or shoulder midpoint)
+            Vector3 topDelta = Vector3.Zero;
+            int topCount = 0;
+            if (headSeg != null)
+            {
+                topDelta += (headSeg.Nt - headSeg.Ns);
+                topCount++;
+            }
+            if (leftArm != null && rightArm != null)
+            {
+                Vector3 shDelta = ((leftArm.At - leftArm.As) + (rightArm.At - rightArm.As)) * 0.5f;
+                topDelta += shDelta;
+                topCount++;
+            }
+            if (topCount > 0) topDelta /= topCount;
+            if (topDelta.Length() > 0.35f) topDelta = topDelta.Normalized() * 0.35f;
+
+            if (!fitSpine)
+            {
+                // When Spine Proportions fitting is OFF, avoid squashing spine_2/spine_3:
+                // smoothly carry pelvisOffset up through the torso uniformly or gently attenuated without inverting sign.
+                if (pelvisBone >= 0) reg.BoneOffsets[pelvisBone] = pelvisOffset;
+                float[] passiveWeights = { 0.85f, 0.70f, 0.55f, 0.40f };
+                for (int i = 0; i < spineBones.Length; i++)
+                {
+                    if (spineBones[i] >= 0)
+                        reg.BoneOffsets[spineBones[i]] = pelvisOffset * passiveWeights[i];
+                }
+                if (clavL >= 0) reg.BoneOffsets[clavL] = pelvisOffset * 0.30f;
+                if (clavR >= 0) reg.BoneOffsets[clavR] = pelvisOffset * 0.30f;
+                return reg;
+            }
+
+            // Compute smooth spine height fractions from source (if mapped) or target hero rest positions
+            float yMin = pelvisBone >= 0 ? targetSkeleton.GetBoneGlobalRest(pelvisBone).Origin.Y : 0f;
+            float yMax = yMin + 0.5f;
+            int neckBone = FindBoneAny(targetSkeleton, P("neck_0"), P("neck"));
+            if (neckBone >= 0)
+                yMax = targetSkeleton.GetBoneGlobalRest(neckBone).Origin.Y;
+            else if (spineBones[3] >= 0)
+                yMax = targetSkeleton.GetBoneGlobalRest(spineBones[3]).Origin.Y + 0.10f;
+            float span = MathF.Max(0.10f, yMax - yMin);
+
+            // Prevent excessive vertical chest compression: cap the inward squeeze between pelvisOffset.Y and topDelta.Y
+            // so spine_2/spine_3 never collapse below 85% of the character's natural torso height.
+            Vector3 safeTopDelta = topDelta;
+            float netVerticalChange = safeTopDelta.Y - pelvisOffset.Y;
+            float maxCompress = -0.15f * span;
+            float maxStretch = 0.20f * span;
+            if (netVerticalChange < maxCompress)
+                safeTopDelta.Y = pelvisOffset.Y + maxCompress;
+            else if (netVerticalChange > maxStretch)
+                safeTopDelta.Y = pelvisOffset.Y + maxStretch;
+
+            if (pelvisBone >= 0) reg.BoneOffsets[pelvisBone] = pelvisOffset;
+
+            for (int i = 0; i < spineBones.Length; i++)
+            {
+                int tb = spineBones[i];
+                if (tb < 0) continue;
+                float y = targetSkeleton.GetBoneGlobalRest(tb).Origin.Y;
+                float t = Mathf.Clamp((y - yMin) / span, 0f, 1f);
+                float smoothT = t * t * (3f - 2f * t);
+                Vector3 delta = pelvisOffset.Lerp(safeTopDelta, smoothT);
+
+                // If source spine bone is explicitly mapped, blend gently (35%) toward vertical Y target alignment
+                // while keeping X/Z smoothly interpolated between pelvisOffset and safeTopDelta so the chest never shears backward.
+                if (sourceSkeleton != null && sourceToTargetMap != null)
+                {
+                    int sb = FindSourceBoneForTarget(sourceToTargetMap, tb);
+                    if (sb >= 0)
+                    {
+                        Vector3 srcPos = skelToHero * sourceSkeleton.GetBoneGlobalRest(sb).Origin;
+                        Vector3 tgtPos = targetSkeleton.GetBoneGlobalRest(tb).Origin;
+                        float exactDy = Mathf.Clamp(tgtPos.Y - srcPos.Y, -0.25f, 0.25f);
+                        exactDy = Mathf.Clamp(exactDy, MathF.Min(pelvisOffset.Y, safeTopDelta.Y) - 0.04f, MathF.Max(pelvisOffset.Y, safeTopDelta.Y) + 0.04f);
+                        delta.Y = Mathf.Lerp(delta.Y, exactDy, 0.35f);
+                    }
+                }
+                reg.BoneOffsets[tb] = delta;
+            }
+
+            Vector3 upperChestOff = spineBones[3] >= 0 && reg.BoneOffsets.TryGetValue(spineBones[3], out var uco)
+                ? uco
+                : safeTopDelta;
+            if (clavL >= 0)
+            {
+                Vector3 armDeltaL = leftArm != null ? (leftArm.At - leftArm.As) : upperChestOff;
+                if (armDeltaL.Length() > 0.30f) armDeltaL = armDeltaL.Normalized() * 0.30f;
+                reg.BoneOffsets[clavL] = upperChestOff.Lerp(armDeltaL, 0.50f);
+            }
+            if (clavR >= 0)
+            {
+                Vector3 armDeltaR = rightArm != null ? (rightArm.At - rightArm.As) : upperChestOff;
+                if (armDeltaR.Length() > 0.30f) armDeltaR = armDeltaR.Normalized() * 0.30f;
+                reg.BoneOffsets[clavR] = upperChestOff.Lerp(armDeltaR, 0.50f);
+            }
+
+            return reg;
+        }
+
+        /// <summary>
+        /// Computes topological per-bone rigid transforms in Hero Rest Space from user-authored
+        /// <see cref="ManualBonePoseOffset"/> edits (supporting Move + Rotate and per-bone FK propagation).
+        /// </summary>
+        public static bool TryComputeManualBonePoseMatrices(
+            Skeleton3D targetSkeleton,
+            Dictionary<string, ManualBonePoseOffset> offsets,
+            out Transform3D[] finalDeltas,
+            out Transform3D[] propagatedDeltas)
+        {
+            finalDeltas = null;
+            propagatedDeltas = null;
+            if (targetSkeleton == null || offsets == null || offsets.Count == 0)
+                return false;
+
+            int boneCount = targetSkeleton.GetBoneCount();
+            if (boneCount <= 0) return false;
+
+            var byBoneIdx = new Dictionary<int, ManualBonePoseOffset>();
+            foreach (var (boneName, off) in offsets)
+            {
+                if (string.IsNullOrWhiteSpace(boneName) || off == null || off.IsIdentity) continue;
+                int bIdx = FindBoneIndexCaseInsensitive(targetSkeleton, boneName);
+                if (bIdx >= 0 && bIdx < boneCount)
+                    byBoneIdx[bIdx] = off;
+            }
+            if (byBoneIdx.Count == 0) return false;
+
+            var localFinal = new Transform3D[boneCount];
+            var localProp = new Transform3D[boneCount];
+            bool[] computed = new bool[boneCount];
+
+            void EvaluateBone(int b, int depthGuard)
+            {
+                if (computed[b] || depthGuard > 64) return;
+                int p = targetSkeleton.GetBoneParent(b);
+                Transform3D inherited = Transform3D.Identity;
+                if (p >= 0 && p < boneCount && p != b)
+                {
+                    if (!computed[p]) EvaluateBone(p, depthGuard + 1);
+                    inherited = localProp[p];
+                }
+
+                if (byBoneIdx.TryGetValue(b, out var off))
+                {
+                    Vector3 pivot = inherited * targetSkeleton.GetBoneGlobalRest(b).Origin;
+                    Basis rotB = Basis.FromEuler(new Vector3(
+                        Mathf.DegToRad(off.RotationDeg.X),
+                        Mathf.DegToRad(off.RotationDeg.Y),
+                        Mathf.DegToRad(off.RotationDeg.Z)), EulerOrder.Yxz);
+                    Transform3D localEdit = new Transform3D(rotB, pivot + off.PositionOffset - (rotB * pivot));
+                    localFinal[b] = localEdit * inherited;
+                    localProp[b] = off.PropagateToChildren ? localFinal[b] : inherited;
+                }
+                else
+                {
+                    localFinal[b] = inherited;
+                    localProp[b] = inherited;
+                }
+                computed[b] = true;
+            }
+
+            for (int b = 0; b < boneCount; b++)
+            {
+                if (!computed[b]) EvaluateBone(b, 0);
+            }
+
+            finalDeltas = localFinal;
+            propagatedDeltas = localProp;
+            return true;
+        }
+
+        /// <summary>
+        /// Applies vertex-baked Manual Pre-Bind Pose edits in Hero Rest Space via Linear Blend Skinning,
+        /// leaving Deadlock's native skeleton bone rests 100% untouched for Source 2 AnimGraph2 compatibility.
+        /// </summary>
+        public static void ApplyManualBonePoseBakeToSurface(
+            Vector3[] verts,
+            Vector3[] norms,
+            int[] skelBoneIndices,
+            float[] weights,
+            Transform3D[] finalDeltas)
+        {
+            if (verts == null || skelBoneIndices == null || weights == null || finalDeltas == null) return;
+            int vCount = verts.Length;
+            int boneCount = finalDeltas.Length;
+            if (vCount == 0 || skelBoneIndices.Length < vCount * 4 || weights.Length < vCount * 4) return;
+
+            System.Threading.Tasks.Parallel.For(0, vCount, v =>
+            {
+                Vector3 pIn = verts[v];
+                Vector3 nIn = (norms != null && v < norms.Length) ? norms[v] : Vector3.Up;
+                Vector3 pOut = Vector3.Zero;
+                Vector3 nOut = Vector3.Zero;
+                float wSum = 0f;
+                int baseOff = v * 4;
+
+                for (int k = 0; k < 4; k++)
+                {
+                    float w = weights[baseOff + k];
+                    if (w <= 0.0001f) continue;
+                    int b = skelBoneIndices[baseOff + k];
+                    Transform3D m = (b >= 0 && b < boneCount) ? finalDeltas[b] : Transform3D.Identity;
+                    pOut += w * (m * pIn);
+                    nOut += w * (m.Basis * nIn);
+                    wSum += w;
+                }
+
+                if (wSum > 0.0001f)
+                {
+                    verts[v] = pOut / wSum;
+                    if (norms != null && v < norms.Length)
+                        norms[v] = nOut.LengthSquared() > 1e-8f ? nOut.Normalized() : nIn;
+                }
+            });
         }
 
         private static bool IsAlwaysExcludedNonBodyBone(string lowerBoneName)
@@ -1543,6 +1800,160 @@ namespace DeadlockPlayground.Importer
             PoseArmUpperBoneCoronal(skeleton, armUpperR, armLowerR, isLeft: false, angleRad);
 
             skeleton.ForceUpdateAllBoneTransforms();
+        }
+
+        private readonly struct QuadrupedBoneReg
+        {
+            public readonly Vector3 SrcOrigin;
+            public readonly Vector3 DstOrigin;
+            public readonly Quaternion Rot;
+
+            public QuadrupedBoneReg(Vector3 srcOrigin, Vector3 dstOrigin, Quaternion rot)
+            {
+                SrcOrigin = srcOrigin;
+                DstOrigin = dstOrigin;
+                Rot = rot;
+            }
+        }
+
+        private static Quaternion ShortestArcBetweenDirs(Vector3 fromDir, Vector3 toDir)
+        {
+            if (fromDir.LengthSquared() < 1e-8f || toDir.LengthSquared() < 1e-8f)
+                return Quaternion.Identity;
+            Vector3 a = fromDir.Normalized();
+            Vector3 b = toDir.Normalized();
+            float dot = Mathf.Clamp(a.Dot(b), -1f, 1f);
+            if (dot > 0.9999f) return Quaternion.Identity;
+            if (dot < -0.9999f)
+            {
+                Vector3 ortho = MathF.Abs(a.X) < 0.9f ? Vector3.Right : Vector3.Up;
+                return new Quaternion(a.Cross(ortho).Normalized(), Mathf.Pi);
+            }
+            Vector3 axis = a.Cross(b).Normalized();
+            float angle = MathF.Acos(dot);
+            return new Quaternion(axis, angle);
+        }
+
+        /// <summary>
+        /// Builds Hero-Space per-bone rest-pose alignment registrations for quadruped companion sub-rigs
+        /// (e.g. Calico's Ava <c>cat_*</c>). Aligns leaping/splayed front legs, back legs, spine/neck/head,
+        /// ears, and tail cleanly onto the target hero's standing quadruped bind pose using pure rigid rotations
+        /// per bone segment so limb volume is preserved and animations deform naturally.
+        /// </summary>
+        private static Dictionary<int, QuadrupedBoneReg> BuildQuadrupedBoneRegistrations(
+            Skeleton3D sourceSkeleton,
+            Skeleton3D targetSkeleton,
+            Dictionary<int, int> sourceToTargetBoneMap,
+            Transform3D skelToHero,
+            string rigPrefix,
+            bool snapFrontLegs,
+            bool snapBackLegs,
+            bool snapSpineAndHead,
+            bool snapTail)
+        {
+            var regs = new Dictionary<int, QuadrupedBoneReg>();
+            if (sourceSkeleton == null || targetSkeleton == null || sourceToTargetBoneMap == null || sourceToTargetBoneMap.Count == 0)
+                return regs;
+
+            string P(string canonical) => string.IsNullOrEmpty(rigPrefix) ? canonical : rigPrefix + canonical;
+
+            void RegisterChain(string[] canonicalChain)
+            {
+                var mapped = new List<(int TgtIdx, Vector3 SrcPos, Vector3 TgtPos)>();
+                foreach (string c in canonicalChain)
+                {
+                    int tIdx = targetSkeleton.FindBone(P(c));
+                    if (tIdx < 0) continue;
+                    int sIdx = FindSourceBoneForTarget(sourceToTargetBoneMap, tIdx);
+                    if (sIdx < 0) continue;
+                    Vector3 sPos = skelToHero * sourceSkeleton.GetBoneGlobalRest(sIdx).Origin;
+                    Vector3 tPos = targetSkeleton.GetBoneGlobalRest(tIdx).Origin;
+                    mapped.Add((tIdx, sPos, tPos));
+                }
+                if (mapped.Count == 0) return;
+
+                Quaternion lastRot = Quaternion.Identity;
+                for (int i = 0; i < mapped.Count; i++)
+                {
+                    Quaternion rot = lastRot;
+                    if (i < mapped.Count - 1)
+                    {
+                        Vector3 srcVec = mapped[i + 1].SrcPos - mapped[i].SrcPos;
+                        Vector3 tgtVec = mapped[i + 1].TgtPos - mapped[i].TgtPos;
+                        if (srcVec.LengthSquared() > 1e-6f && tgtVec.LengthSquared() > 1e-6f)
+                        {
+                            rot = ShortestArcBetweenDirs(srcVec, tgtVec);
+                        }
+                    }
+                    lastRot = rot;
+                    regs[mapped[i].TgtIdx] = new QuadrupedBoneReg(mapped[i].SrcPos, mapped[i].TgtPos, rot);
+                }
+            }
+
+            if (snapSpineAndHead)
+            {
+                RegisterChain(new[] { "pelvis", "spine_0", "spine_1", "spine_2", "spine_3", "neck_0", "neck_1", "head" });
+
+                // Propagate head registration to ears & jaw so they ride cleanly with the aligned head
+                int headIdx = targetSkeleton.FindBone(P("head"));
+                if (headIdx >= 0 && regs.TryGetValue(headIdx, out var headReg))
+                {
+                    foreach (string headChild in new[] { "ear_0_L", "ear_1_L", "ear_0_R", "ear_1_R", "jaw_0" })
+                    {
+                        int cIdx = targetSkeleton.FindBone(P(headChild));
+                        if (cIdx >= 0 && !regs.ContainsKey(cIdx))
+                            regs[cIdx] = headReg;
+                    }
+                }
+            }
+
+            if (snapFrontLegs)
+            {
+                RegisterChain(new[] { "front_leg_upper_L", "front_leg_lower_L", "front_ankle_L", "front_ball_L", "front_hoof_L" });
+                RegisterChain(new[] { "front_leg_upper_R", "front_leg_lower_R", "front_ankle_R", "front_ball_R", "front_hoof_R" });
+
+                foreach (string side in new[] { "L", "R" })
+                {
+                    int upIdx = targetSkeleton.FindBone(P($"front_leg_upper_{side}"));
+                    int scapIdx = targetSkeleton.FindBone(P($"scap_0_{side}"));
+                    if (upIdx >= 0 && scapIdx >= 0 && regs.TryGetValue(upIdx, out var upReg) && !regs.ContainsKey(scapIdx))
+                        regs[scapIdx] = upReg;
+                }
+            }
+
+            if (snapBackLegs)
+            {
+                RegisterChain(new[] { "back_leg_upper_L", "back_leg_lower_L", "back_ankle_L", "back_ball_L", "back_hoof_L" });
+                RegisterChain(new[] { "back_leg_upper_R", "back_leg_lower_R", "back_ankle_R", "back_ball_R", "back_hoof_R" });
+            }
+
+            if (snapTail)
+            {
+                RegisterChain(new[] { "tail_0", "tail_1", "tail_2", "tail_3", "tail_4", "tail_5", "tail_6", "tail_7" });
+            }
+
+            // Inherit nearest registered ancestor for any remaining prefixed child bone (e.g. unmapped ear tips / tail end)
+            int tgtCount = targetSkeleton.GetBoneCount();
+            for (int tb = 0; tb < tgtCount; tb++)
+            {
+                if (regs.ContainsKey(tb)) continue;
+                string bn = targetSkeleton.GetBoneName(tb);
+                if (!string.IsNullOrEmpty(rigPrefix) && !bn.StartsWith(rigPrefix, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                int p = targetSkeleton.GetBoneParent(tb);
+                int guard = 0;
+                while (p >= 0 && guard++ < 16)
+                {
+                    if (regs.TryGetValue(p, out var parentReg))
+                    {
+                        regs[tb] = parentReg;
+                        break;
+                    }
+                    p = targetSkeleton.GetBoneParent(p);
+                }
+            }
+
+            return regs;
         }
 
         #endregion

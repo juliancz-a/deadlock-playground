@@ -103,6 +103,51 @@ namespace DeadlockPlayground.Workspace
         public float Scale { get; set; } = 1.0f;
     }
 
+    public class WorkspaceManualBonePoseEntry
+    {
+        [JsonPropertyName("pos")]
+        public float[] Pos { get; set; } = new[] { 0f, 0f, 0f };
+
+        [JsonPropertyName("rot")]
+        public float[] Rot { get; set; } = new[] { 0f, 0f, 0f };
+
+        [JsonPropertyName("propagate")]
+        public bool Propagate { get; set; } = true;
+    }
+
+    public class WorkspaceMeshExpansionOpEntry
+    {
+        [JsonPropertyName("kind")]
+        public int Kind { get; set; } = 0;
+
+        [JsonPropertyName("surface_key")]
+        public string SurfaceKey { get; set; } = "";
+
+        [JsonPropertyName("loop_index")]
+        public int LoopIndex { get; set; } = 0;
+
+        [JsonPropertyName("seed")]
+        public float[] Seed { get; set; }
+
+        [JsonPropertyName("dir")]
+        public float[] Dir { get; set; }
+
+        [JsonPropertyName("length")]
+        public float Length { get; set; } = 0.08f;
+
+        [JsonPropertyName("segments")]
+        public int Segments { get; set; } = 2;
+
+        [JsonPropertyName("taper")]
+        public float Taper { get; set; } = 1.0f;
+
+        [JsonPropertyName("graft_tuck")]
+        public float GraftTuck { get; set; } = 0.006f;
+
+        [JsonPropertyName("copy_weights")]
+        public bool CopyWeights { get; set; } = true;
+    }
+
     public class WorkspaceCustomModelEntry
     {
         [JsonPropertyName("relative_model_path")]
@@ -402,6 +447,18 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("extra_texture_search_dirs")]
         public List<string> ExtraTextureSearchDirs { get; set; } = new();
 
+        [JsonPropertyName("manual_bone_pose_offsets")]
+        public Dictionary<string, WorkspaceManualBonePoseEntry> ManualBonePoseOffsets { get; set; } = new();
+
+        [JsonPropertyName("target_rig_prefix")]
+        public string TargetRigPrefix { get; set; } = "";
+
+        [JsonPropertyName("is_additional_character_slot")]
+        public bool IsAdditionalCharacterSlot { get; set; } = false;
+
+        [JsonPropertyName("imported_mesh_expansion_ops")]
+        public List<WorkspaceMeshExpansionOpEntry> ImportedMeshExpansionOps { get; set; } = new();
+
         public static WorkspaceCustomModelEntry FromRiggingOptions(
             string relativeModelPath,
             string originalFileName,
@@ -504,7 +561,40 @@ namespace DeadlockPlayground.Workspace
                 PerMeshTopFlare = o.PerMeshTopFlare != null ? new Dictionary<string, float>(o.PerMeshTopFlare) : new(),
                 PerMeshInflateMeters = o.PerMeshInflateMeters != null ? new Dictionary<string, float>(o.PerMeshInflateMeters) : new(),
                 CustomMaterialAlbedoOverrides = o.CustomMaterialAlbedoOverrides != null ? new Dictionary<string, string>(o.CustomMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase) : new(),
-                ExtraTextureSearchDirs = o.ExtraTextureSearchDirs != null ? new List<string>(o.ExtraTextureSearchDirs) : new()
+                ExtraTextureSearchDirs = o.ExtraTextureSearchDirs != null ? new List<string>(o.ExtraTextureSearchDirs) : new(),
+                TargetRigPrefix = o.TargetRigPrefix ?? "",
+                IsAdditionalCharacterSlot = o.IsAdditionalCharacterSlot,
+                ImportedMeshExpansionOps = o.ImportedMeshExpansionOps != null
+                    ? o.ImportedMeshExpansionOps
+                        .Where(op => op != null && !string.IsNullOrWhiteSpace(op.TargetSurfaceKey))
+                        .Select(op => new WorkspaceMeshExpansionOpEntry
+                        {
+                            Kind = (int)op.Kind,
+                            SurfaceKey = op.TargetSurfaceKey,
+                            LoopIndex = op.LoopIndex,
+                            Seed = op.HasSeedCentroid ? new[] { op.SeedCentroidLocal.X, op.SeedCentroidLocal.Y, op.SeedCentroidLocal.Z } : null,
+                            Dir = op.Direction.LengthSquared() > 1e-8f ? new[] { op.Direction.X, op.Direction.Y, op.Direction.Z } : null,
+                            Length = op.LengthMeters,
+                            Segments = op.Segments,
+                            Taper = op.TaperScale,
+                            GraftTuck = op.GraftTuckMeters,
+                            CopyWeights = op.CopyTargetBoneWeights
+                        })
+                        .ToList()
+                    : new(),
+                ManualBonePoseOffsets = o.ManualBonePoseOffsets != null
+                    ? o.ManualBonePoseOffsets
+                        .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null && !kv.Value.IsIdentity)
+                        .ToDictionary(
+                            kv => kv.Key,
+                            kv => new WorkspaceManualBonePoseEntry
+                            {
+                                Pos = new[] { kv.Value.PositionOffset.X, kv.Value.PositionOffset.Y, kv.Value.PositionOffset.Z },
+                                Rot = new[] { kv.Value.RotationDeg.X, kv.Value.RotationDeg.Y, kv.Value.RotationDeg.Z },
+                                Propagate = kv.Value.PropagateToChildren
+                            },
+                            StringComparer.OrdinalIgnoreCase)
+                    : new()
             };
 
             if (o.ImportedMeshSculptDeltas != null && o.ImportedMeshSculptDeltas.Count > 0)
@@ -1102,6 +1192,49 @@ namespace DeadlockPlayground.Workspace
             if (ExtraTextureSearchDirs != null && ExtraTextureSearchDirs.Count > 0)
             {
                 o.ExtraTextureSearchDirs = new List<string>(ExtraTextureSearchDirs);
+            }
+            o.TargetRigPrefix = TargetRigPrefix ?? "";
+            o.IsAdditionalCharacterSlot = IsAdditionalCharacterSlot;
+            if (ImportedMeshExpansionOps != null && ImportedMeshExpansionOps.Count > 0)
+            {
+                o.ImportedMeshExpansionOps = new List<DeadlockPlayground.Importer.MeshExpansionOp>();
+                foreach (var entryOp in ImportedMeshExpansionOps)
+                {
+                    if (entryOp == null || string.IsNullOrWhiteSpace(entryOp.SurfaceKey)) continue;
+                    o.ImportedMeshExpansionOps.Add(new DeadlockPlayground.Importer.MeshExpansionOp
+                    {
+                        Kind = (DeadlockPlayground.Importer.MeshExpansionOpKind)entryOp.Kind,
+                        TargetSurfaceKey = entryOp.SurfaceKey,
+                        LoopIndex = entryOp.LoopIndex,
+                        HasSeedCentroid = entryOp.Seed is { Length: >= 3 },
+                        SeedCentroidLocal = entryOp.Seed is { Length: >= 3 }
+                            ? new Vector3(entryOp.Seed[0], entryOp.Seed[1], entryOp.Seed[2])
+                            : Vector3.Zero,
+                        Direction = entryOp.Dir is { Length: >= 3 }
+                            ? new Vector3(entryOp.Dir[0], entryOp.Dir[1], entryOp.Dir[2])
+                            : Vector3.Zero,
+                        LengthMeters = entryOp.Length > 0.001f ? entryOp.Length : 0.08f,
+                        Segments = Math.Clamp(entryOp.Segments, 1, 6),
+                        TaperScale = entryOp.Taper > 0.05f ? entryOp.Taper : 1.0f,
+                        GraftTuckMeters = entryOp.GraftTuck,
+                        CopyTargetBoneWeights = entryOp.CopyWeights
+                    });
+                }
+            }
+            if (ManualBonePoseOffsets != null && ManualBonePoseOffsets.Count > 0)
+            {
+                o.ManualBonePoseOffsets = new Dictionary<string, DeadlockPlayground.Importer.CustomModelAutoRigger.ManualBonePoseOffset>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (bk, bv) in ManualBonePoseOffsets)
+                {
+                    if (string.IsNullOrWhiteSpace(bk) || bv == null) continue;
+                    var off = new DeadlockPlayground.Importer.CustomModelAutoRigger.ManualBonePoseOffset
+                    {
+                        PositionOffset = bv.Pos is { Length: >= 3 } ? new Vector3(bv.Pos[0], bv.Pos[1], bv.Pos[2]) : Vector3.Zero,
+                        RotationDeg = bv.Rot is { Length: >= 3 } ? new Vector3(bv.Rot[0], bv.Rot[1], bv.Rot[2]) : Vector3.Zero,
+                        PropagateToChildren = bv.Propagate
+                    };
+                    if (!off.IsIdentity) o.ManualBonePoseOffsets[bk] = off;
+                }
             }
             if (BodyCollisionCapsules != null)
             {
@@ -2657,8 +2790,10 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                         try { File.Delete(fullPath); } catch { }
                     }
                 }
-                if (asset.Animations != null)
+                List<string> discardedAnims = null;
+                if (asset.Animations != null && asset.Animations.Count > 0)
                 {
+                    discardedAnims = new List<string>(asset.Animations.Count);
                     foreach (var anim in asset.Animations)
                     {
                         if (!string.IsNullOrEmpty(anim.RelativeJsonPath))
@@ -2671,11 +2806,30 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                             string full = Path.Combine(SessionDir, anim.RelativeVnmclipPath);
                             if (File.Exists(full)) { try { File.Delete(full); } catch { } }
                         }
-                        OnAnimationDiscarded?.Invoke(heroId, anim.CleanName);
+                        if (!string.IsNullOrEmpty(anim.CleanName))
+                            discardedAnims.Add(anim.CleanName);
                     }
                     asset.Animations.Clear();
                 }
                 hero.Assets.Remove(asset);
+
+                if (hero.Assets.Count == 0 && hero.CustomModel == null && (hero.Accessories == null || hero.Accessories.Count == 0))
+                {
+                    Manifest.Heroes.Remove(heroId);
+                }
+
+                SaveManifest();
+                HasUnsavedChanges = true;
+                try { OnWorkspaceChanged?.Invoke(); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnWorkspaceChanged error: {ex.Message}"); }
+                if (discardedAnims != null)
+                {
+                    foreach (var animClean in discardedAnims)
+                    {
+                        try { OnAnimationDiscarded?.Invoke(heroId, animClean); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnAnimationDiscarded error: {ex.Message}"); }
+                    }
+                }
+                try { OnAssetDiscarded?.Invoke(heroId, vpkPath); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnAssetDiscarded error: {ex.Message}"); }
+                return;
             }
 
             if (hero.Assets.Count == 0 && hero.CustomModel == null && (hero.Accessories == null || hero.Accessories.Count == 0))
@@ -2685,8 +2839,8 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
 
             SaveManifest();
             HasUnsavedChanges = true;
-            OnWorkspaceChanged?.Invoke();
-            OnAssetDiscarded?.Invoke(heroId, vpkPath);
+            try { OnWorkspaceChanged?.Invoke(); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnWorkspaceChanged error: {ex.Message}"); }
+            try { OnAssetDiscarded?.Invoke(heroId, vpkPath); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnAssetDiscarded error: {ex.Message}"); }
         }
 
         /// <summary>

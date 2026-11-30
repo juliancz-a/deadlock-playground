@@ -254,6 +254,13 @@ namespace DeadlockPlayground.Importer
                         result.Report.Stats.RigidPartCount++;
                     }
 
+                    // Phase 1 Manual Pre-Bind Posing (Vertex-Baked LBS in Hero Rest Space)
+                    if (!isSocketProp && options.ManualBonePoseOffsets != null && options.ManualBonePoseOffsets.Count > 0 &&
+                        TryComputeManualBonePoseMatrices(heroSkeleton, options.ManualBonePoseOffsets, out var knnManualFinal, out _))
+                    {
+                        ApplyManualBonePoseBakeToSurface(restVerts, restNorms, boneIndices, boneWeights, knnManualFinal);
+                    }
+
                     // Remap bone indices from Skeleton3D indices to Skin bind indices
                     int[] skinBoneIndices = new int[vCount * 4];
                     for (int i = 0; i < vCount * 4; i++)
@@ -382,27 +389,40 @@ namespace DeadlockPlayground.Importer
 
             bool[] keepMask = RigBoneClassifier.ComputeExportKeepMask(analysis, weightedSrcBones, options.KeepUnweightedBones, disabledIdxSet);
 
+            string rigPrefix = options.TargetRigPrefix ?? "";
+            string P(string canonical) => string.IsNullOrEmpty(rigPrefix) ? canonical : rigPrefix + canonical;
+
             // 1. Map source skeleton bones to Deadlock hero skeleton bones using HumanoidBoneMapper, RigBoneClassifier, and authoritative user overrides
             Dictionary<int, int> sourceToTargetBoneMap = BuildHumanoidBoneMap(
-                sourceSkeleton, targetSkeleton, options.CustomBoneRemap, analysis, options.DisabledSourceBones);
+                sourceSkeleton, targetSkeleton, options.CustomBoneRemap, analysis, options.DisabledSourceBones, rigPrefix);
 
             LogEffectiveBoneRemap(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, options.CustomBoneRemap, result.Report);
-            GD.Print($"[CustomModelAutoRigger] Mapped {sourceToTargetBoneMap.Count} of {srcBoneCount} bones (Family={analysis.Family}, Confidence={analysis.Confidence:P0}) to hero skeleton.");
+            GD.Print($"[CustomModelAutoRigger] Mapped {sourceToTargetBoneMap.Count} of {srcBoneCount} bones (Family={analysis.Family}, Confidence={analysis.Confidence:P0}, RigPrefix='{rigPrefix}') to hero skeleton.");
 
             var containerNode = new Node3D { Name = GetContainerNameForSlot(options?.SlotId) };
             heroNode.AddChild(containerNode);
             result.ContainerNode = containerNode;
 
-            // 2. Build Hero-Space Bone-Segment Registrations (Arms, Legs/Feet, Neck/Head)
+            // 2. Build Hero-Space Bone-Segment Registrations (Arms, Legs/Feet, Neck/Head — or Quadruped Chains)
             bool keepFingersRigid = options.KeepFingersRigidOnHand || options.FingerMode == FingerRigMode.RigidHand;
-            bool doSnapArms = options.AutoSnapArmsToHero && options.ConformToSkeleton;
-            bool doSnapLegs = options.AutoSnapLegsToHero && options.ConformToSkeleton;
-            bool doSnapHead = options.AutoSnapHeadToHero && options.ConformToSkeleton;
+            bool isQuadrupedTarget = HumanoidBoneMapper.IsQuadrupedTargetRig(targetSkeleton, rigPrefix);
+            bool doSnapArms = options.AutoSnapArmsToHero && options.ConformToSkeleton && !isQuadrupedTarget;
+            bool doSnapLegs = options.AutoSnapLegsToHero && options.ConformToSkeleton && !isQuadrupedTarget;
+            bool doSnapHead = options.AutoSnapHeadToHero && options.ConformToSkeleton && !isQuadrupedTarget;
+
+            var quadrupedBoneReg = isQuadrupedTarget && options.ConformToSkeleton
+                ? BuildQuadrupedBoneRegistrations(
+                    sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, skelToHero, rigPrefix,
+                    snapFrontLegs: options.AutoSnapArmsToHero,
+                    snapBackLegs: options.AutoSnapLegsToHero,
+                    snapSpineAndHead: options.AutoSnapHeadToHero,
+                    snapTail: options.AutoSnapTailToHero)
+                : null;
 
             ArmSegmentRegistration leftArm = doSnapArms
                 ? BuildArmSegmentRegistration(
                     sourceSkeleton, targetSkeleton, sourceToTargetBoneMap,
-                    "arm_upper_L", "arm_lower_L", "hand_L",
+                    P("arm_upper_L"), P("arm_lower_L"), P("hand_L"),
                     skelToHero, keepFingersRigid,
                     options.AutoAlignHandOrientation,
                     options.LeftHandSnapOffsetDeg, options.LeftHandSnapScale,
@@ -411,7 +431,7 @@ namespace DeadlockPlayground.Importer
             ArmSegmentRegistration rightArm = doSnapArms
                 ? BuildArmSegmentRegistration(
                     sourceSkeleton, targetSkeleton, sourceToTargetBoneMap,
-                    "arm_upper_R", "arm_lower_R", "hand_R",
+                    P("arm_upper_R"), P("arm_lower_R"), P("hand_R"),
                     skelToHero, keepFingersRigid,
                     options.AutoAlignHandOrientation,
                     options.RightHandSnapOffsetDeg, options.RightHandSnapScale,
@@ -419,17 +439,17 @@ namespace DeadlockPlayground.Importer
                 : null;
 
             LegSegmentRegistration leftLeg = doSnapLegs
-                ? BuildLegSegmentRegistration(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, "leg_upper_L", "leg_lower_L", "ankle_L", skelToHero)
+                ? BuildLegSegmentRegistration(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, P("leg_upper_L"), P("leg_lower_L"), P("ankle_L"), skelToHero)
                 : null;
             LegSegmentRegistration rightLeg = doSnapLegs
-                ? BuildLegSegmentRegistration(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, "leg_upper_R", "leg_lower_R", "ankle_R", skelToHero)
+                ? BuildLegSegmentRegistration(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, P("leg_upper_R"), P("leg_lower_R"), P("ankle_R"), skelToHero)
                 : null;
 
             HeadSegmentRegistration headSeg = doSnapHead
-                ? BuildHeadSegmentRegistration(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, "neck_0", "head", skelToHero)
+                ? BuildHeadSegmentRegistration(sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, P("neck_0"), P("head"), skelToHero)
                 : null;
 
-            int pelvisBone = targetSkeleton.FindBone("pelvis");
+            int pelvisBone = targetSkeleton.FindBone(P("pelvis"));
             int srcPelvis = FindSourceBoneForTarget(sourceToTargetBoneMap, pelvisBone);
             Vector3 pelvisOffset = Vector3.Zero;
             if (doSnapLegs && pelvisBone != -1 && srcPelvis != -1)
@@ -612,20 +632,41 @@ namespace DeadlockPlayground.Importer
             int origCoreBoneCount = targetSkeleton.HasMeta("OriginalHeroBoneCount")
                 ? targetSkeleton.GetMeta("OriginalHeroBoneCount").AsInt32()
                 : tgtBoneCount;
+
+            // Build anti-squash SpineSegmentRegistration (honoring options.FitSpine!) ONLY when lower or upper
+            // torso/head snapping is active (doSnapLegs || doSnapHead). When both are OFF (e.g. arms-only snap),
+            // pelvis/spine/clavicles/head stay 100% locked together with zero shear or backwards drift.
+            SpineSegmentRegistration spineSeg = (options.ConformToSkeleton && (doSnapLegs || doSnapHead))
+                ? BuildSpineSegmentRegistration(
+                    sourceSkeleton, targetSkeleton, sourceToTargetBoneMap, skelToHero,
+                    pelvisOffset, headSeg, leftArm, rightArm, options.FitSpine, rigPrefix)
+                : null;
+            Vector3[] spineOffsetsByBone = new Vector3[tgtBoneCount];
+            if (spineSeg != null)
+            {
+                foreach (var (sbIdx, sbOff) in spineSeg.BoneOffsets)
+                {
+                    if (sbIdx >= 0 && sbIdx < tgtBoneCount)
+                        spineOffsetsByBone[sbIdx] = sbOff;
+                }
+            }
+
             // 0 = none, 1 = leftArm, 2 = rightArm, 3 = leftLeg, 4 = rightLeg, 5 = headSeg,
-            // 6 = pelvis, 7 = lowerSpine (0.60x), 8 = midSpine (0.25x),
+            // 6 = pelvis, 7 = lowerSpine, 8 = midSpine,
             // 9 = pelvis-anchored skirt/cloth (pelvisOffset + below-hip leg-splay),
-            // 10 = spine_0..3-anchored skirt/coat (0/spineOffset above hip + below-hip leg-splay)
-            int spine0Bone = targetSkeleton.FindBone("spine_0");
-            int spine1Bone = targetSkeleton.FindBone("spine_1");
-            int spine2Bone = targetSkeleton.FindBone("spine_2");
-            int spine3Bone = targetSkeleton.FindBone("spine_3");
+            // 10 = spine_0..3-anchored skirt/coat (spineOffset above hip + below-hip leg-splay),
+            // 11 = spine/chest/clavicle proportional registration (spineOffsetsByBone[tb])
+            int spine0Bone = targetSkeleton.FindBone(P("spine_0"));
+            int spine1Bone = targetSkeleton.FindBone(P("spine_1"));
+            int spine2Bone = targetSkeleton.FindBone(P("spine_2"));
+            int spine3Bone = targetSkeleton.FindBone(P("spine_3"));
             bool hasMappedSpine0 = spine0Bone >= 0 && FindSourceBoneForTarget(sourceToTargetBoneMap, spine0Bone) >= 0;
             bool enableSkirtLegSplay = doSnapLegs && leftLeg != null && rightLeg != null;
             byte[] tgtSegmentKind = new byte[tgtBoneCount];
             for (int tb = 0; tb < tgtBoneCount; tb++)
             {
-                if (leftArm != null && leftArm.AppliesTo(tb, targetSkeleton)) tgtSegmentKind[tb] = 1;
+                if (quadrupedBoneReg != null && quadrupedBoneReg.ContainsKey(tb)) tgtSegmentKind[tb] = 12;
+                else if (leftArm != null && leftArm.AppliesTo(tb, targetSkeleton)) tgtSegmentKind[tb] = 1;
                 else if (rightArm != null && rightArm.AppliesTo(tb, targetSkeleton)) tgtSegmentKind[tb] = 2;
                 else if (leftLeg != null && leftLeg.AppliesTo(tb, targetSkeleton)) tgtSegmentKind[tb] = 3;
                 else if (rightLeg != null && rightLeg.AppliesTo(tb, targetSkeleton)) tgtSegmentKind[tb] = 4;
@@ -645,12 +686,18 @@ namespace DeadlockPlayground.Importer
                     }
                     if (anchor == pelvisBone)
                         tgtSegmentKind[tb] = (isAppendedBone && enableSkirtLegSplay) ? (byte)9 : (byte)6;
-                    else if (anchor == spine0Bone)
-                        tgtSegmentKind[tb] = (isAppendedBone && enableSkirtLegSplay) ? (byte)10 : (byte)7;
-                    else if (anchor == spine1Bone)
-                        tgtSegmentKind[tb] = (isAppendedBone && enableSkirtLegSplay) ? (byte)10 : (hasMappedSpine0 ? (byte)8 : (byte)7);
-                    else if (isAppendedBone && enableSkirtLegSplay && (anchor == spine2Bone || anchor == spine3Bone))
+                    else if (isAppendedBone && enableSkirtLegSplay &&
+                             (anchor == spine0Bone || anchor == spine1Bone || anchor == spine2Bone || anchor == spine3Bone))
                         tgtSegmentKind[tb] = 10;
+                    else if (spineSeg != null && spineSeg.TryGetOffset(anchor, out Vector3 anchorOff))
+                    {
+                        spineOffsetsByBone[tb] = anchorOff;
+                        tgtSegmentKind[tb] = 11;
+                    }
+                    else if (anchor == spine0Bone)
+                        tgtSegmentKind[tb] = 7;
+                    else if (anchor == spine1Bone)
+                        tgtSegmentKind[tb] = hasMappedSpine0 ? (byte)8 : (byte)7;
                 }
             }
 
@@ -991,16 +1038,31 @@ namespace DeadlockPlayground.Importer
                                 outWeights[v * 4 + k] = topWeights[k];
                             }
 
-                            // Pure Hero-Space Linear Blend Alignment (T_arm_upper, T_arm_lower, T_hand, T_body)
-                            // Uses source-rig alignBones/alignWeights so painted weight overrides remain 100% WYSIWYG.
+                            // Pure Hero-Space Linear Blend Alignment (T_arm_upper, T_arm_lower, T_hand, T_body).
+                            // For appended cloth/skirt vertices (alignBones >= origCoreBoneCount), keep source-rig alignBones
+                            // so painting skirt-to-leg weights in Weight Paint never retroactively distorts rest-pose skirt geometry.
+                            // For all non-cloth body/limb vertices with CustomSkinWeightOverrides (e.g. Auto-Rig Pro c_arm_stretch /
+                            // c_forearm_stretch painted onto arm_upper/arm_lower), honor the user's authoritative topBones/topWeights!
+                            bool useSourceClothAlign = false;
+                            if (hasSurfaceOverride)
+                            {
+                                float clothAlignW = 0f;
+                                for (int k = 0; k < 4; k++)
+                                {
+                                    if (alignWeights[k] > 0.0001f && alignBones[k] >= origCoreBoneCount)
+                                        clothAlignW += alignWeights[k];
+                                }
+                                useSourceClothAlign = clothAlignW >= 0.25f;
+                            }
+
                             Vector3 blendedPos = Vector3.Zero;
                             Vector3 blendedNorm = Vector3.Zero;
 
                             for (int k = 0; k < 4; k++)
                             {
-                                float w = alignWeights[k];
+                                float w = useSourceClothAlign ? alignWeights[k] : topWeights[k];
                                 if (w <= 0.0001f) continue;
-                                int tgtBone = alignBones[k];
+                                int tgtBone = useSourceClothAlign ? alignBones[k] : topBones[k];
                                 byte segKind = (tgtBone >= 0 && tgtBone < tgtSegmentKind.Length) ? tgtSegmentKind[tgtBone] : (byte)0;
 
                                 Vector3 tPos;
@@ -1061,6 +1123,22 @@ namespace DeadlockPlayground.Importer
                                     case 10:
                                         (tPos, tRot) = EvaluateSkirtLegSplayForBindPose(vHero, leftLeg, rightLeg, Vector3.Zero);
                                         break;
+                                    case 11:
+                                        tPos = vHero + spineOffsetsByBone[tgtBone];
+                                        tRot = Quaternion.Identity;
+                                        break;
+                                    case 12:
+                                        if (quadrupedBoneReg != null && quadrupedBoneReg.TryGetValue(tgtBone, out var qReg))
+                                        {
+                                            tPos = qReg.DstOrigin + qReg.Rot * (vHero - qReg.SrcOrigin);
+                                            tRot = qReg.Rot;
+                                        }
+                                        else
+                                        {
+                                            tPos = vHero;
+                                            tRot = Quaternion.Identity;
+                                        }
+                                        break;
                                     default:
                                         tPos = vHero;
                                         tRot = Quaternion.Identity;
@@ -1101,6 +1179,19 @@ namespace DeadlockPlayground.Importer
                 if (twistSurfaces.Count > 0)
                 {
                     AdjustLimbTwistAndHipWeightsMultiSurface(targetSkeleton, twistSurfaces, limbTwistProfile);
+                }
+            }
+
+            // Phase 1: Vertex-baked Manual Pre-Bind Pose edits (Move + Rotate with optional FK hierarchy propagation)
+            if (options.ManualBonePoseOffsets != null && options.ManualBonePoseOffsets.Count > 0 &&
+                TryComputeManualBonePoseMatrices(targetSkeleton, options.ManualBonePoseOffsets, out var manualFinalDeltas, out _))
+            {
+                foreach (var ps in pendingSurfaces)
+                {
+                    if (!ps.IsSocketProp)
+                    {
+                        ApplyManualBonePoseBakeToSurface(ps.AlignedVerts, ps.AlignedNorms, ps.SkelBoneIndices, ps.OutWeights, manualFinalDeltas);
+                    }
                 }
             }
 

@@ -34,7 +34,7 @@ namespace DeadlockPlayground.UI
             if (index == 0) // Bind Pose (Rest)
             {
                 _previewAnimPlayer?.Stop();
-                _previewHeroSkeleton.ResetBonePoses();
+                _previewHeroSkeleton?.ResetBonePoses();
                 ApplyCalibrationPoseToGhostSkeleton();
                 if (_sliderAnimTimeline != null) _sliderAnimTimeline.SetValueNoSignal(0.0);
                 if (_lblAnimTime != null) _lblAnimTime.Text = "0.00 / 0.00s";
@@ -230,6 +230,8 @@ namespace DeadlockPlayground.UI
             {
                 SlotId = _accessorySlotId ?? "",
                 AccessoryName = resolvedAccName,
+                TargetRigPrefix = _targetRigPrefix ?? "",
+                IsAdditionalCharacterSlot = _isAdditionalCharacterSlot,
                 Intent = effectiveIntent,
                 ExplicitReplacedTargets = effectiveReplacedTargets,
                 ExplicitRestoredTargets = _userRestoredHeroTargets.Count > 0 ? new List<string>(_userRestoredHeroTargets) : new List<string>(),
@@ -283,6 +285,7 @@ namespace DeadlockPlayground.UI
                 AutoSnapArmsToHero = _chkAutoAlignArms?.ButtonPressed ?? true,
                 AutoSnapLegsToHero = _chkAutoAlignLegs?.ButtonPressed ?? true,
                 AutoSnapHeadToHero = _chkAutoAlignHead?.ButtonPressed ?? true,
+                AutoSnapTailToHero = _chkAutoAlignTail?.ButtonPressed ?? true,
                 AutoAlignHandOrientation = _chkAutoAlignHandOrientation?.ButtonPressed ?? true,
                 LeftHandSnapOffsetDeg = new Vector3(
                     (float)(_spinLeftHandPitch?.Value ?? 0.0),
@@ -314,9 +317,12 @@ namespace DeadlockPlayground.UI
                 OriginalMeshDeformStrength = (float)(_sliderDeformStrength?.Value ?? 0.55),
                 OriginalMeshDeformRadius = (float)(_sliderDeformRadius?.Value ?? 0.24),
                 OriginalMeshDeformHeightOffset = (float)(_sliderDeformHeight?.Value ?? 0.06),
-                OriginalMeshDeformSculpts = ((_chkDeformEnabled?.ButtonPressed ?? false) && _deformSculptDeltas.Count > 0)
+                OriginalMeshDeformSculpts = _deformSculptDeltas.Count > 0
                     ? CloneDeformSculpts(_deformSculptDeltas)
                     : null,
+                OriginalMeshExpansionOps = _vanillaMeshExpansionOps.Count > 0
+                    ? _vanillaMeshExpansionOps.Select(o => o.Clone()).ToList()
+                    : new List<MeshExpansionOp>(),
                 PartialRegion = GetSelectedPartialBodyRegion(),
                 PartialEngine = _partialBodyEngine,
                 PartialIncludeSpine = _chkPartialSpine?.ButtonPressed ?? true,
@@ -335,7 +341,15 @@ namespace DeadlockPlayground.UI
                 PerMeshInflateMeters = _perMeshInflateMeters.Count > 0 ? new Dictionary<string, float>(_perMeshInflateMeters, StringComparer.OrdinalIgnoreCase) : null,
                 CustomMaterialAlbedoOverrides = _customMaterialAlbedoOverrides.Count > 0 ? new Dictionary<string, string>(_customMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase) : null,
                 ExtraTextureSearchDirs = _extraTextureSearchDirs.Count > 0 ? new List<string>(_extraTextureSearchDirs) : null,
+                ManualBonePoseOffsets = _manualBonePoseOffsets.Count > 0
+                    ? _manualBonePoseOffsets
+                        .Where(kv => kv.Value != null && !kv.Value.IsIdentity)
+                        .ToDictionary(kv => kv.Key, kv => kv.Value.Clone(), StringComparer.OrdinalIgnoreCase)
+                    : null,
                 ImportedMeshSculptDeltas = CloneImportedSculptDeltas(_importedSculptDeltas),
+                ImportedMeshExpansionOps = _importedMeshExpansionOps.Count > 0
+                    ? _importedMeshExpansionOps.Select(op => op.Clone()).ToList()
+                    : new List<MeshExpansionOp>(),
                 LandmarkPins = ((method == CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig ||
                                 (method == CustomModelAutoRigger.RiggingMethod.PartialBodyAutoRig && _partialBodyEngine == CustomModelAutoRigger.PartialBodyEngine.SemiBodyPins)) &&
                                 _landmarkPins.Count >= CustomLandmarkWeightSolver.PinNames.Length)
@@ -436,7 +450,7 @@ namespace DeadlockPlayground.UI
             _rigUpdatePending = false;
             _pinsDirtyNeedsRigRebuild = false;
             SetRigChipStatus("Live Rig: Up to date", StatusTone.Success);
-            if (_previewHeroClone == null || _previewHeroSkeleton == null || _liveImportedScene == null) return;
+            if (_previewHeroClone == null || _liveImportedScene == null) return;
 
             // CRITICAL: Only flush active painted weights when a live brush stroke is actually dirty!
             // Completed strokes, Smooth All, Mirror, Undo/Redo, and Reset Bone already call
@@ -473,7 +487,7 @@ namespace DeadlockPlayground.UI
                 _previewRiggedContainer.QueueFree();
                 _previewRiggedContainer = null;
             }
-            _previewHeroSkeleton.ResetBonePoses();
+            _previewHeroSkeleton?.ResetBonePoses();
 
             // 3. Re-create pristine preview model instance
             _previewFlipRestore = null;
@@ -504,14 +518,20 @@ namespace DeadlockPlayground.UI
                 SnapshotBakedDonorLocalTransforms();
                 _previewModelRoot.Visible = false;
 
-                CustomModelAutoRigger.UpdateCustomModelRuntimePosing(_previewHeroSkeleton, options.ClampLimbStretching);
-                _previewConstraintDriver?.EvaluateNow(0f);
+                if (_previewHeroSkeleton != null)
+                {
+                    CustomModelAutoRigger.UpdateCustomModelRuntimePosing(_previewHeroSkeleton, options.ClampLimbStretching);
+                    _previewConstraintDriver?.EvaluateNow(0f);
+                }
 
                 CustomModelAutoRigger.RecomputeHeroDeformations(_previewHeroClone, options);
                 ApplyGhostMaterialToClone(_previewHeroClone);
                 if (_previewHeroClone != null) _previewHeroClone.Visible = true;
 
-                SetBottomStatus($"Rigged in real time ({result.TotalVertices:N0} vertices bound).", StatusTone.Success);
+                string boundMsg = _previewHeroSkeleton == null
+                    ? $"Static model bound ({result.TotalVertices:N0} vertices — non-rigged target)."
+                    : $"Rigged in real time ({result.TotalVertices:N0} vertices bound).";
+                SetBottomStatus(boundMsg, StatusTone.Success);
 
                 // Resume animation smoothly at exact position ONLY when not in 3D synthetic joint Bind Pose edit mode
                 if (!_isGizmoEditingSyntheticChain && !string.IsNullOrEmpty(currentAnimName) && _previewAnimPlayer != null && _previewAnimPlayer.HasAnimation(currentAnimName))
@@ -1123,6 +1143,8 @@ namespace DeadlockPlayground.UI
                 {
                     _previewGizmo.Deselect(_gizmoDummyTarget);
                 }
+                SyncManualPoseViewportHud();
+                RedrawManualPoseIndicator();
                 return;
             }
 
@@ -1298,21 +1320,54 @@ namespace DeadlockPlayground.UI
                     _gizmoDummyTarget.RotationDegrees = st.RotationDeg;
                 }
             }
+            else if (target == 6)
+            {
+                string boneName = GetSelectedManualPoseBoneName();
+                int bIdx = (_previewHeroSkeleton != null && !string.IsNullOrEmpty(boneName))
+                    ? _previewHeroSkeleton.FindBone(boneName)
+                    : -1;
+                if (bIdx < 0 || _previewHeroSkeleton == null)
+                {
+                    _previewGizmo.Visible = false;
+                    _previewGizmo.ClearSelection();
+                    _isGizmoUpdatingFromUI = false;
+                    return;
+                }
+
+                _previewGizmo.Mode = Gizmo3D.ToolMode.Move | Gizmo3D.ToolMode.Rotate;
+                if (_gizmoDummyTarget == null || !GodotObject.IsInstanceValid(_gizmoDummyTarget))
+                    _gizmoDummyTarget = new Node3D { Name = "GizmoDummyTarget" };
+                if (_gizmoDummyTarget.GetParent() != _previewWorldRoot)
+                {
+                    _gizmoDummyTarget.GetParent()?.RemoveChild(_gizmoDummyTarget);
+                    _previewWorldRoot.AddChild(_gizmoDummyTarget);
+                }
+
+                Vector3 basePivotWorld = ComputeManualPoseBoneBasePivotWorld(bIdx);
+                var curOff = _manualBonePoseOffsets.TryGetValue(boneName, out var existingOff)
+                    ? existingOff
+                    : new CustomModelAutoRigger.ManualBonePoseOffset();
+                _gizmoDummyTarget.SetMeta("ManualPoseBasePivot", basePivotWorld);
+                _gizmoDummyTarget.Position = basePivotWorld + curOff.PositionOffset;
+                _gizmoDummyTarget.RotationDegrees = curOff.RotationDeg;
+            }
             if (_gizmoDummyTarget != null && !_previewGizmo.IsSelected(_gizmoDummyTarget))
             {
                 _previewGizmo.Select(_gizmoDummyTarget);
             }
             _previewGizmo.Visible = true;
             _isGizmoUpdatingFromUI = false;
+            SyncManualPoseViewportHud();
+            RedrawManualPoseIndicator();
         }
 
         private void UpdateToolbarForWorkflowIntent()
         {
-            bool isFullCharacter = _workflowIntent == ImportWorkflowIntent.FullCharacter;
+            bool isFullCharacter = _workflowIntent == ImportWorkflowIntent.FullCharacter || _isAdditionalCharacterSlot;
             if (_btnSnapGripPalm != null) _btnSnapGripPalm.Visible = isFullCharacter;
             if (_btnStraightenWeapon != null) _btnStraightenWeapon.Visible = isFullCharacter;
             if (_btnAutoFit != null) _btnAutoFit.Visible = isFullCharacter;
-            if (_boxReplaceModeSection != null) _boxReplaceModeSection.Visible = isFullCharacter;
+            if (_boxReplaceModeSection != null) _boxReplaceModeSection.Visible = _workflowIntent == ImportWorkflowIntent.FullCharacter;
             if (_btnSubTabColliders != null)
             {
                 // Keep Body Colliders accessible in Accessory mode too so physics capes/skirts/hair can adapt hero colliders
@@ -1332,6 +1387,7 @@ namespace DeadlockPlayground.UI
                 _optGizmoTarget.AddItem("Model Root", 3);
                 _optGizmoTarget.AddItem("Kept Part (Hero)", 4);
                 _optGizmoTarget.AddItem("Vanilla Donor Mesh", 5);
+                _optGizmoTarget.AddItem("Manual Pose Bone", 6);
 
                 int targetToSelect = (!isFullCharacter && (prevId == 1 || prevId == 2)) ? 3 : prevId;
                 SelectGizmoTargetById(targetToSelect);
@@ -1358,7 +1414,7 @@ namespace DeadlockPlayground.UI
                 return;
             }
             int target = _optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0;
-            if (target == 3)
+            if (target == 3 || target == 6)
             {
                 ScheduleDebouncedLiveRigUpdate();
             }
@@ -1443,6 +1499,25 @@ namespace DeadlockPlayground.UI
                 return;
             }
             int target = _optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0;
+            if (target == 6)
+            {
+                string boneName = GetSelectedManualPoseBoneName();
+                if (string.IsNullOrEmpty(boneName) || _gizmoDummyTarget == null) return;
+
+                _isGizmoDragging = true;
+                Vector3 basePivot = _gizmoDummyTarget.HasMeta("ManualPoseBasePivot")
+                    ? _gizmoDummyTarget.GetMeta("ManualPoseBasePivot").AsVector3()
+                    : Vector3.Zero;
+                Vector3 posOff = _gizmoDummyTarget.Position - basePivot;
+                Vector3 rotDeg = _gizmoDummyTarget.RotationDegrees;
+                bool prop = _chkManualPosePropagate?.ButtonPressed ?? true;
+                ApplyManualPoseOffsetForBone(boneName, posOff, rotDeg, prop, syncSpinboxes: true);
+                if (_showBones) RedrawBoneWireframe();
+                RedrawManualPoseIndicator();
+                SyncManualPoseViewportHud();
+                ScheduleDebouncedLiveRigUpdate();
+                return;
+            }
             if (target == 5)
             {
                 string meshName = GetSelectedDonorEditMeshName();
@@ -1725,6 +1800,9 @@ namespace DeadlockPlayground.UI
             missingCritical = critList;
             missingRecommended = new List<string>();
             rigHint = "";
+
+            if (_previewHeroSkeleton == null || _previewHeroSkeleton.GetBoneCount() == 0)
+                return true;
 
             if (_workflowIntent != ImportWorkflowIntent.FullCharacter)
                 return true;

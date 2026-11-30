@@ -61,6 +61,8 @@ namespace DeadlockPlayground.Importer
             float subGridSize = 0.045f; // 4.5 cm subsampling for dense limb coverage without spatial holes
             var seenCells = new HashSet<Vector3I>(3500);
             bool excludeClothHair = options?.ExcludeClothHairBones ?? true;
+            string targetRigPrefix = options?.TargetRigPrefix ?? "";
+            var detectedSubRigs = DetectHeroSubRigs(skeleton);
             Span<int> topBones = stackalloc int[4];
             Span<float> topWeights = stackalloc float[4];
 
@@ -125,7 +127,12 @@ namespace DeadlockPlayground.Importer
 
                             if (sk < 0 || sk >= skeleton.GetBoneCount()) continue;
 
-                            string bName = skeleton.GetBoneName(sk).ToLowerInvariant();
+                            string rawBoneName = skeleton.GetBoneName(sk);
+                            if (!IsBoneOwnedBySubRig(rawBoneName, targetRigPrefix, detectedSubRigs))
+                            {
+                                continue;
+                            }
+                            string bName = rawBoneName.ToLowerInvariant();
                             if (excludeClothHair ? IsExcludedClothOrAccessoryBone(bName) : IsAlwaysExcludedNonBodyBone(bName))
                             {
                                 continue;
@@ -596,10 +603,15 @@ namespace DeadlockPlayground.Importer
             var segments = new List<BoneCapsuleSegment>();
             int boneCount = skeleton.GetBoneCount();
             bool filterPartial = options?.Method == RiggingMethod.PartialBodyAutoRig;
+            string targetRigPrefix = options?.TargetRigPrefix ?? "";
+            var detectedSubRigs = DetectHeroSubRigs(skeleton);
 
             for (int b = 0; b < boneCount; b++)
             {
-                string bName = skeleton.GetBoneName(b).ToLowerInvariant();
+                string rawName = skeleton.GetBoneName(b);
+                if (!IsBoneOwnedBySubRig(rawName, targetRigPrefix, detectedSubRigs))
+                    continue;
+                string bName = rawName.ToLowerInvariant();
                 if (IsExcludedClothOrAccessoryBone(bName) || bName.Contains("twist"))
                 {
                     continue;
@@ -607,10 +619,10 @@ namespace DeadlockPlayground.Importer
 
                 // Filter to core anatomical bones only (reduces from 270 bones to ~16, eliminating millions of distance checks)
                 bool isCoreAnatomical = bName.Contains("pelvis") || bName.Contains("spine") || bName.Contains("chest") ||
-                                       bName.Contains("neck") || bName.Contains("head") || bName.Contains("clavicle") ||
-                                       bName.Contains("arm_upper") || bName.Contains("arm_lower") || bName == "hand_l" || bName == "hand_r" ||
+                                       bName.Contains("neck") || bName.Contains("head") || bName.Contains("clavicle") || bName.Contains("scap") ||
+                                       bName.Contains("arm_upper") || bName.Contains("arm_lower") || bName.EndsWith("hand_l") || bName.EndsWith("hand_r") ||
                                        bName.Contains("leg_upper") || bName.Contains("leg_lower") || bName.Contains("ankle") ||
-                                       bName.Contains("thigh") || bName.Contains("calf") || bName == "foot_l" || bName == "foot_r";
+                                       bName.Contains("thigh") || bName.Contains("calf") || bName.EndsWith("foot_l") || bName.EndsWith("foot_r");
 
                 if (!isCoreAnatomical) continue;
                 if (filterPartial && !IsBoneInPartialRegion(bName, options)) continue;
@@ -2031,10 +2043,12 @@ namespace DeadlockPlayground.Importer
             Skeleton3D targetSkeleton,
             Dictionary<string, string> userCustomRemap = null,
             RigAnalysis classifierAnalysis = null,
-            HashSet<string> disabledSourceBones = null)
+            HashSet<string> disabledSourceBones = null,
+            string targetRigPrefix = "")
         {
             var map = new Dictionary<int, int>();
             var usedTargets = new HashSet<int>();
+            string rp = targetRigPrefix ?? "";
 
             bool IsDisabled(int sIdx)
             {
@@ -2043,20 +2057,36 @@ namespace DeadlockPlayground.Importer
                 return disabledSourceBones.Contains(name);
             }
 
-            // 1. Apply user custom overrides if supplied (authoritative: wins even over classifier/control tags)
+            // 1. Apply user custom overrides if supplied (authoritative: wins even over classifier/control tags).
+            //    CRITICAL: When targeting an embedded sub-rig (rp = "cat_" / "rider_"), NEVER resolve unprefixed
+            //    canonical keys ("pelvis", "arm_upper_L", "head") onto the main hero skeleton — strictly resolve
+            //    within the rp-prefixed sub-rig!
+            bool isQuadrupedTarget = HumanoidBoneMapper.IsQuadrupedTargetRig(targetSkeleton, rp);
+            var activeDefs = HumanoidBoneMapper.GetDefinitionsForTargetRig(targetSkeleton, rp);
             if (userCustomRemap != null && userCustomRemap.Count > 0)
             {
                 foreach (var (tName, sName) in userCustomRemap)
                 {
                     if (string.IsNullOrWhiteSpace(sName) || string.IsNullOrWhiteSpace(tName)) continue;
-                    int tIdx = targetSkeleton.FindBone(tName);
+                    int tIdx = -1;
+                    if (string.IsNullOrEmpty(rp))
+                    {
+                        tIdx = targetSkeleton.FindBone(tName);
+                    }
+                    else
+                    {
+                        if (tName.StartsWith(rp, StringComparison.OrdinalIgnoreCase))
+                            tIdx = targetSkeleton.FindBone(tName);
+                        if (tIdx == -1 && !tName.StartsWith(rp, StringComparison.OrdinalIgnoreCase))
+                            tIdx = targetSkeleton.FindBone(rp + tName);
+                    }
                     if (tIdx == -1)
                     {
-                        var def = HumanoidBoneMapper.Definitions.FirstOrDefault(d =>
-                            d.CanonicalName.Equals(tName, StringComparison.OrdinalIgnoreCase));
+                        var def = activeDefs.FirstOrDefault(d => d.CanonicalName.Equals(tName, StringComparison.OrdinalIgnoreCase))
+                               ?? HumanoidBoneMapper.Definitions.FirstOrDefault(d => d.CanonicalName.Equals(tName, StringComparison.OrdinalIgnoreCase));
                         if (def != null)
                         {
-                            string resolvedTarget = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def);
+                            string resolvedTarget = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def, rp);
                             if (!string.IsNullOrEmpty(resolvedTarget))
                             {
                                 tIdx = targetSkeleton.FindBone(resolvedTarget);
@@ -2101,12 +2131,22 @@ namespace DeadlockPlayground.Importer
                     if (IsDisabled(sIdx) || map.ContainsKey(sIdx)) continue;
                     string sName = sourceSkeleton.GetBoneName(sIdx);
                     if (authoredClothBones != null && authoredClothBones.Contains(sName)) continue;
-                    int tIdx = FindBoneAny(targetSkeleton, sName, sName.ToLowerInvariant());
+                    string prefSName = string.IsNullOrEmpty(rp) ? sName : rp + sName;
+                    int tIdx = FindBoneAny(targetSkeleton, prefSName, prefSName.ToLowerInvariant());
+                    if (tIdx == -1 && !string.IsNullOrEmpty(rp))
+                    {
+                        var def = HumanoidBoneMapper.Definitions.FirstOrDefault(d => d.CanonicalName.Equals(sName, StringComparison.OrdinalIgnoreCase));
+                        if (def != null)
+                        {
+                            string resPref = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def, rp);
+                            if (!string.IsNullOrEmpty(resPref)) tIdx = targetSkeleton.FindBone(resPref);
+                        }
+                    }
                     if (tIdx == -1 && sName.Equals("neck_0", StringComparison.OrdinalIgnoreCase))
-                        tIdx = FindBoneAny(targetSkeleton, "neck", "neck_01");
+                        tIdx = FindBoneAny(targetSkeleton, rp + "neck", rp + "neck_01");
                     if (tIdx == -1 && sName.StartsWith("toe_", StringComparison.OrdinalIgnoreCase))
                     {
-                        string ballName = "ball_" + sName[4..];
+                        string ballName = rp + "ball_" + sName[4..];
                         tIdx = FindBoneAny(targetSkeleton, ballName, ballName.ToLowerInvariant());
                     }
                     if (tIdx != -1 && !usedTargets.Contains(tIdx))
@@ -2122,7 +2162,7 @@ namespace DeadlockPlayground.Importer
             //    or for unmapped source bones matching unused secondary/twist slots cleanly.
             if (userCustomRemap == null || userCustomRemap.Count == 0)
             {
-                var autoMapped = HumanoidBoneMapper.AutoMap(sourceSkeleton, targetSkeleton);
+                var autoMapped = HumanoidBoneMapper.AutoMap(sourceSkeleton, targetSkeleton, rp);
                 foreach (var (tName, sName) in autoMapped)
                 {
                     if (string.IsNullOrWhiteSpace(sName)) continue;
@@ -2144,13 +2184,16 @@ namespace DeadlockPlayground.Importer
                     if (sIdx < 0 || sIdx >= sourceSkeleton.GetBoneCount()) continue;
                     if (IsDisabled(sIdx) || map.ContainsKey(sIdx)) continue;
                     if (userCustomRemap != null && userCustomRemap.ContainsKey(canonical)) continue;
-                    int tIdx = targetSkeleton.FindBone(canonical);
+                    if (canonical.StartsWith("finger_", StringComparison.OrdinalIgnoreCase) &&
+                        HumanoidBoneMapper.IsNonHandAnatomyForFingerSlot(sourceSkeleton.GetBoneName(sIdx).ToLowerInvariant()))
+                        continue;
+                    int tIdx = targetSkeleton.FindBone(rp + canonical);
                     if (tIdx == -1)
                     {
                         var def = HumanoidBoneMapper.Definitions.FirstOrDefault(d => d.CanonicalName.Equals(canonical, StringComparison.OrdinalIgnoreCase));
                         if (def != null)
                         {
-                            string resolved = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def);
+                            string resolved = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def, rp);
                             if (!string.IsNullOrEmpty(resolved)) tIdx = targetSkeleton.FindBone(resolved);
                         }
                     }
@@ -2177,7 +2220,7 @@ namespace DeadlockPlayground.Importer
             }
 
             // Precompute definition target bone indices and cleaned aliases ONCE (eliminates O(B * D) C++ FindBone lookups)
-            var defs = HumanoidBoneMapper.Definitions;
+            var defs = activeDefs;
             int[] defTargetIndices = new int[defs.Count];
             string[][] defCleanAliases = new string[defs.Count][];
             string[] defCanonicalLower = new string[defs.Count];
@@ -2185,8 +2228,10 @@ namespace DeadlockPlayground.Importer
             for (int d = 0; d < defs.Count; d++)
             {
                 var def = defs[d];
-                defRespectClear[d] = userCustomRemap != null && userCustomRemap.ContainsKey(def.CanonicalName);
-                string tgtResolved = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def);
+                string tgtResolved = HumanoidBoneMapper.ResolveTargetBone(targetSkeleton, def, rp);
+                defRespectClear[d] = userCustomRemap != null &&
+                    (userCustomRemap.ContainsKey(def.CanonicalName) ||
+                     (!string.IsNullOrEmpty(tgtResolved) && userCustomRemap.ContainsKey(tgtResolved)));
                 defTargetIndices[d] = !string.IsNullOrEmpty(tgtResolved) ? targetSkeleton.FindBone(tgtResolved) : -1;
                 defCanonicalLower[d] = def.CanonicalName.ToLowerInvariant();
                 if (defTargetIndices[d] != -1 && !defRespectClear[d])
@@ -2206,7 +2251,11 @@ namespace DeadlockPlayground.Importer
                 string rawName = srcRawNames[sIdx];
 
                 // Check exact name match first (when target bone is not already taken)
-                int exact = targetSkeleton.FindBone(rawName);
+                int exact = string.IsNullOrEmpty(rp)
+                    ? targetSkeleton.FindBone(rawName)
+                    : (rawName.StartsWith(rp, StringComparison.OrdinalIgnoreCase)
+                        ? targetSkeleton.FindBone(rawName)
+                        : targetSkeleton.FindBone(rp + rawName));
                 if (exact != -1 && !usedTargets.Contains(exact))
                 {
                     map[sIdx] = exact;
@@ -2228,7 +2277,7 @@ namespace DeadlockPlayground.Importer
                     if (tIdx == -1 || usedTargets.Contains(tIdx) || defRespectClear[d]) continue;
                     var def = defs[d];
 
-                    bool isCentral = def.Group == HumanoidBoneMapper.BoneGroup.Pelvis || def.Group == HumanoidBoneMapper.BoneGroup.Spine || def.Group == HumanoidBoneMapper.BoneGroup.Head || def.Group == HumanoidBoneMapper.BoneGroup.Root;
+                    bool isCentral = def.Group == HumanoidBoneMapper.BoneGroup.Pelvis || def.Group == HumanoidBoneMapper.BoneGroup.Spine || def.Group == HumanoidBoneMapper.BoneGroup.Head || def.Group == HumanoidBoneMapper.BoneGroup.Root || def.Group == HumanoidBoneMapper.BoneGroup.Tail;
                     if (isCentral && hasLateralTag) continue;
                     if (def.CanonicalName == "head" && hasForehead) continue;
 
@@ -2239,13 +2288,25 @@ namespace DeadlockPlayground.Importer
 
                     // Anatomical hand-vs-foot isolation: articulated toes (e.g. C_TOES_INDEX2.R) must never match fingers/arms,
                     // and hand/finger bones must never match foot/toe/leg slots.
-                    bool isUpperLimbOrFinger = def.Group == HumanoidBoneMapper.BoneGroup.LeftHandFingers || def.Group == HumanoidBoneMapper.BoneGroup.RightHandFingers ||
-                                               def.Group == HumanoidBoneMapper.BoneGroup.LeftArm || def.Group == HumanoidBoneMapper.BoneGroup.RightArm;
+                    bool isFingerGroup = def.Group == HumanoidBoneMapper.BoneGroup.LeftHandFingers || def.Group == HumanoidBoneMapper.BoneGroup.RightHandFingers;
+                    bool isUpperLimbOrFinger = isFingerGroup || def.Group == HumanoidBoneMapper.BoneGroup.LeftArm || def.Group == HumanoidBoneMapper.BoneGroup.RightArm;
                     bool isLowerLimb = def.Group == HumanoidBoneMapper.BoneGroup.LeftLeg || def.Group == HumanoidBoneMapper.BoneGroup.RightLeg;
-                    if (isUpperLimbOrFinger && (cleanNoGltf.Contains("toe") || cleanNoGltf.Contains("foot") || cleanNoGltf.Contains("ankle") || cleanNoGltf.Contains("heel") || cleanNoGltf.Contains("sole") || cleanNoGltf.Contains("ball")))
+                    if (isFingerGroup && HumanoidBoneMapper.IsNonHandAnatomyForFingerSlot(cleanNoGltf))
                         continue;
-                    if (isLowerLimb && (cleanNoGltf.Contains("hand") || cleanNoGltf.Contains("wrist") || cleanNoGltf.Contains("finger") || cleanNoGltf.Contains("palm") || cleanNoGltf.Contains("arm")))
-                        continue;
+                    if (!isQuadrupedTarget)
+                    {
+                        if (isUpperLimbOrFinger && (cleanNoGltf.Contains("toe") || cleanNoGltf.Contains("foot") || cleanNoGltf.Contains("ankle") || cleanNoGltf.Contains("heel") || cleanNoGltf.Contains("sole") || cleanNoGltf.Contains("ball")))
+                            continue;
+                        if (isLowerLimb && (cleanNoGltf.Contains("hand") || cleanNoGltf.Contains("wrist") || cleanNoGltf.Contains("finger") || cleanNoGltf.Contains("palm") || cleanNoGltf.Contains("arm")))
+                            continue;
+                    }
+                    else
+                    {
+                        if (isUpperLimbOrFinger && (cleanNoGltf.Contains("back_") || cleanNoGltf.Contains("hind") || cleanNoGltf.Contains("rear_")))
+                            continue;
+                        if (isLowerLimb && (cleanNoGltf.Contains("front_") || cleanNoGltf.Contains("foreleg") || cleanNoGltf.Contains("fore_leg") || cleanNoGltf.Contains("forepaw") || cleanNoGltf.Contains("scap")))
+                            continue;
+                    }
 
                     bool sourceMatch = cleanNoGltf == defCanonicalLower[d];
                     if (!sourceMatch)
@@ -2298,21 +2359,30 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            // Collapse unmapped .001 twist bones into their mapped parent limb bone
+            // Collapse unmapped .001 twist bones into their mapped parent limb bone (strictly preserving L/R side parity)
             for (int sIdx = 0; sIdx < srcCount; sIdx++)
             {
                 if (map.ContainsKey(sIdx)) continue;
                 string clean = srcCleanNoGltf[sIdx];
+                string rawLower = srcRawNames[sIdx].ToLowerInvariant();
+                bool srcIsLeft = clean.EndsWith("_l") || clean.Contains("_l_") || clean.Contains("left") || rawLower.EndsWith(".l") || rawLower.Contains(".l.");
+                bool srcIsRight = clean.EndsWith("_r") || clean.Contains("_r_") || clean.Contains("right") || rawLower.EndsWith(".r") || rawLower.Contains(".r.");
 
                 if (clean.EndsWith("_001") || clean.EndsWith(".001") || clean.Contains("twist"))
                 {
-                    string baseName = clean.Replace("_001", "").Replace(".001", "").Replace("twist", "");
+                    string baseName = clean.Replace("_001", "").Replace(".001", "").Replace("twist", "").Trim('_');
+                    if (baseName.Length < 3) continue;
                     for (int otherIdx = 0; otherIdx < srcCount; otherIdx++)
                     {
                         if (map.TryGetValue(otherIdx, out int tgtMapped))
                         {
+                            string tgtName = targetSkeleton.GetBoneName(tgtMapped);
+                            if (srcIsLeft && !srcIsRight && tgtName.EndsWith("_R", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (srcIsRight && !srcIsLeft && tgtName.EndsWith("_L", StringComparison.OrdinalIgnoreCase)) continue;
+
                             string otherClean = srcCleanNoGltf[otherIdx];
-                            if (otherClean == baseName || otherClean.StartsWith(baseName + "_") || baseName.StartsWith(otherClean))
+                            if (otherClean.Length < 3) continue;
+                            if (otherClean == baseName || otherClean.StartsWith(baseName + "_") || baseName.StartsWith(otherClean + "_"))
                             {
                                 map[sIdx] = tgtMapped;
                                 break;
@@ -2330,6 +2400,8 @@ namespace DeadlockPlayground.Importer
         /// which lack independent <c>finger_ring_*</c> / <c>finger_pinky_*</c>): routes unmapped source Ring/Pinky
         /// (or missing Index) phalanges onto the hero's corresponding <c>finger_middle_0/1/2</c> instead of collapsing
         /// them onto the rigid palm (<c>hand_L/R</c>), so all fingers curl together around weapons.
+        /// Strictly requires the source bone to descend from a mapped hand/arm/finger ancestor and rejects all
+        /// foot/toe/pelvis/torso/head/cloth tokens so articulated toes (e.g. <c>c_toes_index1.l</c>) are NEVER hijacked.
         /// </summary>
         private static bool TryResolveGroupedFingerFallback(
             int sourceBone,
@@ -2340,7 +2412,24 @@ namespace DeadlockPlayground.Importer
             out int targetIdx)
         {
             targetIdx = -1;
-            if (string.IsNullOrEmpty(srcNameRaw) || targetSkeleton == null) return false;
+            if (string.IsNullOrEmpty(srcNameRaw) || sourceSkeleton == null || targetSkeleton == null || sourceToTargetMap == null)
+                return false;
+
+            // Reject non-hand anatomical bones (toes, feet, legs, pelvis, torso, head, hair/cloth)
+            if (srcNameRaw.Contains("toe") || srcNameRaw.Contains("foot") || srcNameRaw.Contains("ankle") ||
+                srcNameRaw.Contains("heel") || srcNameRaw.Contains("sole") || srcNameRaw.Contains("leg") ||
+                srcNameRaw.Contains("thigh") || srcNameRaw.Contains("calf") || srcNameRaw.Contains("knee") ||
+                srcNameRaw.Contains("pelvis") || srcNameRaw.Contains("hip") || srcNameRaw.Contains("spine") ||
+                srcNameRaw.Contains("chest") || srcNameRaw.Contains("neck") || srcNameRaw.Contains("head") ||
+                srcNameRaw.Contains("eye") || srcNameRaw.Contains("lip") || srcNameRaw.Contains("jaw") ||
+                srcNameRaw.Contains("ear") || srcNameRaw.Contains("tail") || srcNameRaw.Contains("hair") ||
+                srcNameRaw.Contains("braid") || srcNameRaw.Contains("skirt") || srcNameRaw.Contains("dress") ||
+                srcNameRaw.Contains("coat") || srcNameRaw.Contains("cape") || srcNameRaw.Contains("breast") ||
+                srcNameRaw.Contains("butt") || srcNameRaw.Contains("vag") || srcNameRaw.Contains("groin") ||
+                srcNameRaw.Contains("crotch"))
+            {
+                return false;
+            }
 
             bool isRing = srcNameRaw.Contains("ring");
             bool isPinky = srcNameRaw.Contains("pinky") || srcNameRaw.Contains("little");
@@ -2349,27 +2438,55 @@ namespace DeadlockPlayground.Importer
             bool isThumb = srcNameRaw.Contains("thumb");
             if (!isRing && !isPinky && !isMiddle && !isIndex && !isThumb) return false;
 
-            // Determine side (L vs R) from name or mapped hand ancestor
+            // MANDATORY hierarchy verification: bone MUST descend from a mapped hand, finger, or forearm bone!
+            // This guarantees articulated toes (under foot/ankle) or body/pelvis helpers can NEVER route to fingers.
+            string ancestorSide = null;
+            string rigPrefix = "";
+            bool hasHandAncestor = false;
+            int cur = sourceBone;
+            int guard = 0;
+            while (cur != -1 && guard++ < 48)
+            {
+                cur = sourceSkeleton.GetBoneParent(cur);
+                if (cur != -1 && sourceToTargetMap.TryGetValue(cur, out int ancTgt) && ancTgt >= 0 && ancTgt < targetSkeleton.GetBoneCount())
+                {
+                    string ancName = targetSkeleton.GetBoneName(ancTgt);
+                    string ancLower = ancName.ToLowerInvariant();
+                    if (ancLower.Contains("hand") || ancLower.Contains("finger") || ancLower.Contains("arm_lower") || ancLower.Contains("forearm"))
+                    {
+                        hasHandAncestor = true;
+                        if (ancName.EndsWith("_L", StringComparison.OrdinalIgnoreCase)) ancestorSide = "L";
+                        else if (ancName.EndsWith("_R", StringComparison.OrdinalIgnoreCase)) ancestorSide = "R";
+
+                        int handPos = ancLower.IndexOf("hand_", StringComparison.Ordinal);
+                        if (handPos > 0) rigPrefix = ancName[..handPos];
+                        else
+                        {
+                            int fingPos = ancLower.IndexOf("finger_", StringComparison.Ordinal);
+                            if (fingPos > 0) rigPrefix = ancName[..fingPos];
+                            else
+                            {
+                                int armPos = ancLower.IndexOf("arm_", StringComparison.Ordinal);
+                                if (armPos > 0) rigPrefix = ancName[..armPos];
+                            }
+                        }
+                    }
+                    // Stop at the nearest mapped ancestor either way (if nearest mapped ancestor is ankle/pelvis/spine, reject!)
+                    break;
+                }
+            }
+            if (!hasHandAncestor) return false;
+
+            // Determine side (L vs R) from name or mapped hand ancestor, requiring side consistency
             string side = null;
             if (srcNameRaw.Contains("lhand") || srcNameRaw.Contains("left") || srcNameRaw.EndsWith("_l") || srcNameRaw.EndsWith(".l") || srcNameRaw.StartsWith("l_"))
                 side = "L";
             else if (srcNameRaw.Contains("rhand") || srcNameRaw.Contains("right") || srcNameRaw.EndsWith("_r") || srcNameRaw.EndsWith(".r") || srcNameRaw.StartsWith("r_"))
                 side = "R";
             else
-            {
-                int cur = sourceBone;
-                while (cur != -1)
-                {
-                    cur = sourceSkeleton.GetBoneParent(cur);
-                    if (cur != -1 && sourceToTargetMap.TryGetValue(cur, out int ancTgt) && ancTgt >= 0 && ancTgt < targetSkeleton.GetBoneCount())
-                    {
-                        string ancName = targetSkeleton.GetBoneName(ancTgt);
-                        if (ancName.EndsWith("_L", StringComparison.OrdinalIgnoreCase)) { side = "L"; break; }
-                        if (ancName.EndsWith("_R", StringComparison.OrdinalIgnoreCase)) { side = "R"; break; }
-                    }
-                }
-            }
-            if (side == null) return false;
+                side = ancestorSide;
+
+            if (side == null || (ancestorSide != null && side != ancestorSide)) return false;
 
             // Determine phalanx depth 0/1/2 from trailing digit or chain depth under hand
             int phalanx = -1;
@@ -2388,7 +2505,7 @@ namespace DeadlockPlayground.Importer
             {
                 for (int p = phalanx; p >= 0; p--)
                 {
-                    int idx = FindBoneAny(targetSkeleton, $"finger_{fg}_{p}_{side}");
+                    int idx = FindBoneAny(targetSkeleton, $"{rigPrefix}finger_{fg}_{p}_{side}");
                     if (idx >= 0)
                     {
                         targetIdx = idx;

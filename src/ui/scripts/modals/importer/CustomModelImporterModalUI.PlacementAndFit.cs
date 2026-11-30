@@ -495,10 +495,17 @@ namespace DeadlockPlayground.UI
             _previewHeroSkeleton?.ResetBonePoses();
 
             var activeFilter = GetActiveImportedSubmeshFilter();
-            var (heroMin, heroMax, heroOk) = CustomModelAutoRigger.ComputeAuthenticHeroBounds(_previewHeroClone);
+            bool targetingSubRig = !string.IsNullOrEmpty(_targetRigPrefix);
+            bool isStaticTarget = _previewHeroSkeleton == null || _previewHeroSkeleton.GetBoneCount() == 0;
+            bool preserveTargetBoundsOrigin = targetingSubRig || isStaticTarget;
+            var (heroMin, heroMax, heroOk) = targetingSubRig
+                ? CustomModelAutoRigger.ComputeSubRigHeroBounds(_previewHeroClone, _previewHeroSkeleton, _targetRigPrefix)
+                : CustomModelAutoRigger.ComputeAuthenticHeroBounds(_previewHeroClone);
             var (modelMin, modelMax, modelOk) = CustomModelAutoRigger.ComputePristineModelBounds(_previewModelInstance, activeFilter);
 
-            float heroHeight = heroOk ? (heroMax.Y - Math.Max(0.0f, heroMin.Y)) : 2.45f;
+            float heroHeight = heroOk
+                ? (preserveTargetBoundsOrigin ? MathF.Max(0.15f, heroMax.Y - heroMin.Y) : (heroMax.Y - Math.Max(0.0f, heroMin.Y)))
+                : (preserveTargetBoundsOrigin ? 1.0f : 2.45f);
             float modelHeight = modelOk ? (modelMax.Y - modelMin.Y) : 1.0f;
 
             if (modelHeight < 0.0001f)
@@ -518,20 +525,58 @@ namespace DeadlockPlayground.UI
             _spinScale.SetValueNoSignal(roundedScale);
             _sliderScale.SetValueNoSignal(roundedScale);
 
-            // 2. Default Yaw = 0° so imported models keep their authored forward orientation without manual rotation
+            // 2. Orientation: auto-detect forward facing yaw for quadruped sub-rigs (e.g. +X cat_rigged.glb -> +Z Calico Ava),
+            //    while keeping Yaw = 0° for normal humanoid models.
+            double autoYawDeg = 0.0;
+            bool isQuadTarget = HumanoidBoneMapper.IsQuadrupedTargetRig(_previewHeroSkeleton, _targetRigPrefix);
+            var srcSkelFit = GetValidSourceSkeleton();
+            if (isQuadTarget && srcSkelFit != null && _previewHeroSkeleton != null)
+            {
+                var qMap = HumanoidBoneMapper.AutoMap(srcSkelFit, _previewHeroSkeleton, _targetRigPrefix);
+                string pPelvis = _targetRigPrefix + "pelvis";
+                string pHead = _targetRigPrefix + "head";
+                int tPelvis = _previewHeroSkeleton.FindBone(pPelvis);
+                int tHead = _previewHeroSkeleton.FindBone(pHead);
+                if (tPelvis >= 0 && tHead >= 0 &&
+                    qMap.TryGetValue(pPelvis, out string sPelvisName) && !string.IsNullOrEmpty(sPelvisName) &&
+                    qMap.TryGetValue(pHead, out string sHeadName) && !string.IsNullOrEmpty(sHeadName))
+                {
+                    int sPelvis = srcSkelFit.FindBone(sPelvisName);
+                    int sHead = srcSkelFit.FindBone(sHeadName);
+                    if (sPelvis >= 0 && sHead >= 0)
+                    {
+                        Transform3D sToRoot = CustomModelAutoRigger.ComputeTransformRelativeToRoot(srcSkelFit, _previewModelInstance);
+                        Vector3 srcFwd = (sToRoot * srcSkelFit.GetBoneGlobalRest(sHead).Origin) - (sToRoot * srcSkelFit.GetBoneGlobalRest(sPelvis).Origin);
+                        Vector3 tgtFwd = _previewHeroSkeleton.GetBoneGlobalRest(tHead).Origin - _previewHeroSkeleton.GetBoneGlobalRest(tPelvis).Origin;
+                        srcFwd.Y = 0f; tgtFwd.Y = 0f;
+                        if (srcFwd.LengthSquared() > 1e-6f && tgtFwd.LengthSquared() > 1e-6f)
+                        {
+                            float srcAng = MathF.Atan2(srcFwd.X, srcFwd.Z);
+                            float tgtAng = MathF.Atan2(tgtFwd.X, tgtFwd.Z);
+                            float deltaDeg = Mathf.RadToDeg(Mathf.Wrap(tgtAng - srcAng, -Mathf.Pi, Mathf.Pi));
+                            // Snap clean cardinal angles (0 / ±90 / 180) when within 22°
+                            float snapped90 = MathF.Round(deltaDeg / 90f) * 90f;
+                            autoYawDeg = MathF.Abs(deltaDeg - snapped90) <= 22f ? snapped90 : Math.Round(deltaDeg, 1);
+                        }
+                    }
+                }
+            }
+
             _spinRotPitch.SetValueNoSignal(0.0);
-            _spinRotYaw.SetValueNoSignal(0.0);
+            _spinRotYaw.SetValueNoSignal(autoYawDeg);
             _spinRotRoll.SetValueNoSignal(0.0);
 
-            // 3. Calculate Center X and Z (under Yaw = 0°, local X/Z map directly without sign inversion)
+            // 3. Calculate Center X and Z (accounting for autoYawDeg so rotated quadrupeds center cleanly on target!)
             Vector3 heroCenter = (heroMin + heroMax) * 0.5f;
             Vector3 modelCenter = (modelMin + modelMax) * 0.5f;
+            Vector3 rotatedScaledCenter = new Basis(Vector3.Up, Mathf.DegToRad((float)autoYawDeg)) * (modelCenter * scale);
 
-            float posX = heroCenter.X - (modelCenter.X * scale);
-            float posZ = heroCenter.Z - (modelCenter.Z * scale);
+            float posX = heroCenter.X - rotatedScaledCenter.X;
+            float posZ = heroCenter.Z - rotatedScaledCenter.Z;
 
-            // 4. Plant feet strictly on the ground floor plane (Y = 0.0f)
-            float posY = 0.0f - (modelMin.Y * scale);
+            // 4. Plant feet on ground floor (Y = 0) for main hero, or align to target's bounds min-Y for sub-rigs / static props (e.g. viscous_sphere)
+            float baseFloorY = (preserveTargetBoundsOrigin && heroOk) ? heroMin.Y : 0.0f;
+            float posY = baseFloorY - (modelMin.Y * scale);
 
             _spinPosX.SetValueNoSignal(Math.Round(posX, 3));
             _spinPosY.SetValueNoSignal(Math.Round(posY, 3));
@@ -539,14 +584,15 @@ namespace DeadlockPlayground.UI
 
             ApplyTransformToPreviewModel(immediate: true);
 
-            // 5. Frame Camera on the Hero and Model
+            // 5. Frame Camera on the Hero (or targeted Sub-Rig) and Model
             _orbitTarget = new Vector3(heroCenter.X, (heroMin.Y + heroMax.Y) * 0.5f, heroCenter.Z);
-            _orbitDist = Mathf.Max(heroHeight * 1.65f, 2.4f);
+            _orbitDist = Mathf.Max(heroHeight * 1.65f, targetingSubRig ? 1.6f : 2.4f);
             _orbitPitch = 0.12f;
             _orbitYaw = 0.0f;
             UpdateCamera();
 
-            SetBottomStatus($"Auto-Fit applied: Scale={scale:F3}x | Pos=({posX:F2}, {posY:F2}, {posZ:F2}) | Yaw=0°", StatusTone.Success);
+            string targetTag = targetingSubRig ? $" [Sub-Rig '{_targetRigPrefix}']" : "";
+            SetBottomStatus($"Auto-Fit applied{targetTag}: Scale={scale:F3}x | Pos=({posX:F2}, {posY:F2}, {posZ:F2}) | Yaw=0°", StatusTone.Success);
             if (GetValidSourceSkeleton() == null)
             {
                 AutoCalibratePoseFromMesh(triggerRigUpdate: false);

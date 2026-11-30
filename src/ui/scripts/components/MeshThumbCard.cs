@@ -223,27 +223,25 @@ namespace DeadlockPlayground.UI
             _btnCut.Pressed += () => CutPressed?.Invoke();
             btnRow.AddChild(_btnCut);
 
-            if (!isHeroKeepMode)
+            _btnSculpt = new Button
             {
-                _btnSculpt = new Button
-                {
-                    Text = "Sculpt",
-                    ThemeTypeVariation = "ToolbarButton",
-                    CustomMinimumSize = new Vector2(76, 34),
-                    TooltipText = "Reshape, non-uniform scale, brush sculpt, or edit faces on this specific mesh in 3D"
-                };
-                var scIcon = GD.Load<Texture2D>("res://assets/at-icons/mesh_select.svg");
-                if (scIcon != null)
-                {
-                    _btnSculpt.Icon = scIcon;
-                    _btnSculpt.ExpandIcon = true;
-                    _btnSculpt.AddThemeConstantOverride("icon_max_width", 16);
-                    _btnSculpt.AddThemeConstantOverride("h_separation", 5);
-                }
-                ImporterStyle.ApplyFontSize(_btnSculpt, ImporterStyle.FontHint);
-                _btnSculpt.Pressed += () => SculptPressed?.Invoke();
-                btnRow.AddChild(_btnSculpt);
+                Text = "Edit",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(62, 34),
+                Visible = !isHeroKeepMode,
+                TooltipText = "Open unified 3D Mesh Editor (Sculpt, Edit Faces, Extrude, Fill Hole, Flip Normals, Scale/Fit)"
+            };
+            var scIcon = GD.Load<Texture2D>("res://assets/at-icons/brush.svg");
+            if (scIcon != null)
+            {
+                _btnSculpt.Icon = scIcon;
+                _btnSculpt.ExpandIcon = true;
+                _btnSculpt.AddThemeConstantOverride("icon_max_width", 15);
+                _btnSculpt.AddThemeConstantOverride("h_separation", 4);
             }
+            ImporterStyle.ApplyFontSize(_btnSculpt, ImporterStyle.FontHint);
+            _btnSculpt.Pressed += () => SculptPressed?.Invoke();
+            btnRow.AddChild(_btnSculpt);
 
             vBox.AddChild(btnRow);
 
@@ -310,6 +308,12 @@ namespace DeadlockPlayground.UI
         {
             if (_btnCut != null && GodotObject.IsInstanceValid(_btnCut))
                 _btnCut.Visible = visible;
+        }
+
+        public void SetSculptButtonVisible(bool visible)
+        {
+            if (_btnSculpt != null && GodotObject.IsInstanceValid(_btnSculpt))
+                _btnSculpt.Visible = visible;
         }
 
         public void SetSculptBadge(bool hasEdits, string tooltipSummary = "")

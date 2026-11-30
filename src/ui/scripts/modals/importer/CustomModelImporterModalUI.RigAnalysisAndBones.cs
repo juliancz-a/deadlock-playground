@@ -384,6 +384,8 @@ namespace DeadlockPlayground.UI
                         string capturedHeroKeepKey = keepKey;
                         string capturedHeroLabel = cleanLabel;
                         hCard.CutPressed += () => EnterMeshCutModeForOriginalHero(capturedHeroKeepKey, capturedHeroLabel);
+                        hCard.SetSculptButtonVisible(true);
+                        hCard.SculptPressed += () => EnterImportedSculptModeForMesh(capturedHeroKeepKey, isVanillaTarget: true);
                         heroGrid.AddChild(hCard);
                         _meshThumbService?.RequestThumbnail($"hero_{keepKey}", mi.Mesh, s, new Color(0.68f, 0.85f, 0.78f), tex => hCard.SetThumbnail(tex));
                     }
@@ -429,6 +431,8 @@ namespace DeadlockPlayground.UI
                     };
                     string capturedSingleHeroName = hName;
                     hCard.CutPressed += () => EnterMeshCutModeForOriginalHero(capturedSingleHeroName, capturedSingleHeroName);
+                    hCard.SetSculptButtonVisible(true);
+                    hCard.SculptPressed += () => EnterImportedSculptModeForMesh(capturedSingleHeroName, isVanillaTarget: true);
                     heroGrid.AddChild(hCard);
                     _meshThumbService?.RequestThumbnail($"hero_{hName}", mi.Mesh, -1, new Color(0.68f, 0.85f, 0.78f), tex => hCard.SetThumbnail(tex));
                 }
@@ -1098,6 +1102,7 @@ namespace DeadlockPlayground.UI
                 HumanoidBoneMapper.BoneGroup.LeftLeg => "left_leg",
                 HumanoidBoneMapper.BoneGroup.RightLeg => "right_leg",
                 HumanoidBoneMapper.BoneGroup.Secondary => "secondary",
+                HumanoidBoneMapper.BoneGroup.Tail => "tail",
                 _ => "secondary"
             };
         }
@@ -1318,20 +1323,60 @@ namespace DeadlockPlayground.UI
                     _lblRigProfileConfidence.Text = $"Detected: {detName} ({confPct}% conf) · {_lastWeightedSrcBones.Count}/{srcCount} weighted";
                 }
 
-                // Compute conflict-free 1-to-1 AutoMap (matching CustomModelAutoRigger exactly)
+                // Compute conflict-free 1-to-1 AutoMap (matching CustomModelAutoRigger exactly, including embedded sub-rigs)
+                bool isQuadrupedSubRig = HumanoidBoneMapper.IsQuadrupedTargetRig(_previewHeroSkeleton, _targetRigPrefix);
+                var activeDefs = HumanoidBoneMapper.GetDefinitionsForTargetRig(_previewHeroSkeleton, _targetRigPrefix);
                 Dictionary<string, string> autoMapByTarget = _previewHeroSkeleton != null
-                    ? HumanoidBoneMapper.AutoMap(sourceSkeleton, _previewHeroSkeleton)
+                    ? HumanoidBoneMapper.AutoMap(sourceSkeleton, _previewHeroSkeleton, _targetRigPrefix)
                     : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
-                // Create categorized accordion sections
-                var torsoSec = CreateBoneCategorySection(_boxBoneMappingContainer, "torso", "Torso & Head", defaultExpanded: true);
-                var leftArmSec = CreateBoneCategorySection(_boxBoneMappingContainer, "left_arm", "Left Arm & Hand", defaultExpanded: true);
+                if (!string.IsNullOrEmpty(_targetRigPrefix))
+                {
+                    var activeProfile = _detectedSubRigs?.FirstOrDefault(p =>
+                        string.Equals(p.Prefix ?? "", _targetRigPrefix, StringComparison.OrdinalIgnoreCase));
+                    string rigTitle = activeProfile?.DisplayName ?? _targetRigPrefix.TrimEnd('_');
+                    string rigKindLabel = isQuadrupedSubRig ? "Quadruped" : "Humanoid";
+                    var banner = new PanelContainer { ThemeTypeVariation = "SubPanelContainer", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+                    var bPad = new MarginContainer();
+                    bPad.AddThemeConstantOverride("margin_left", 8);
+                    bPad.AddThemeConstantOverride("margin_right", 8);
+                    bPad.AddThemeConstantOverride("margin_top", 5);
+                    bPad.AddThemeConstantOverride("margin_bottom", 5);
+                    banner.AddChild(bPad);
+                    var bLbl = new Label
+                    {
+                        Text = $"Target Sub-Rig: {rigTitle}  [{rigKindLabel} · {_targetRigPrefix}*]",
+                        AutowrapMode = TextServer.AutowrapMode.WordSmart
+                    };
+                    ImporterStyle.ApplyFontSize(bLbl, ImporterStyle.FontHint);
+                    bLbl.AddThemeColorOverride("font_color", ThemeManager.GetColor(nameof(ThemePaletteData.AccentPrimary)));
+                    bPad.AddChild(bLbl);
+                    _boxBoneMappingContainer.AddChild(banner);
+                }
+
+                // Create categorized accordion sections (quadruped-aware when targeting Ava cat_* etc.)
+                var torsoSec = CreateBoneCategorySection(_boxBoneMappingContainer, "torso",
+                    isQuadrupedSubRig ? "Torso, Neck & Head" : "Torso & Head", defaultExpanded: true);
+                var leftArmSec = CreateBoneCategorySection(_boxBoneMappingContainer, "left_arm",
+                    isQuadrupedSubRig ? "Front Left Leg & Paw" : "Left Arm & Hand", defaultExpanded: true);
                 var leftFingersSec = CreateBoneCategorySection(leftArmSec.BodyBox, "left_fingers", "Left Fingers", defaultExpanded: false);
-                var rightArmSec = CreateBoneCategorySection(_boxBoneMappingContainer, "right_arm", "Right Arm & Hand", defaultExpanded: true);
+                var rightArmSec = CreateBoneCategorySection(_boxBoneMappingContainer, "right_arm",
+                    isQuadrupedSubRig ? "Front Right Leg & Paw" : "Right Arm & Hand", defaultExpanded: true);
                 var rightFingersSec = CreateBoneCategorySection(rightArmSec.BodyBox, "right_fingers", "Right Fingers", defaultExpanded: false);
-                var leftLegSec = CreateBoneCategorySection(_boxBoneMappingContainer, "left_leg", "Left Leg & Foot", defaultExpanded: true);
-                var rightLegSec = CreateBoneCategorySection(_boxBoneMappingContainer, "right_leg", "Right Leg & Foot", defaultExpanded: true);
+                var leftLegSec = CreateBoneCategorySection(_boxBoneMappingContainer, "left_leg",
+                    isQuadrupedSubRig ? "Back Left Leg & Paw" : "Left Leg & Foot", defaultExpanded: true);
+                var rightLegSec = CreateBoneCategorySection(_boxBoneMappingContainer, "right_leg",
+                    isQuadrupedSubRig ? "Back Right Leg & Paw" : "Right Leg & Foot", defaultExpanded: true);
+                var tailSec = isQuadrupedSubRig
+                    ? CreateBoneCategorySection(_boxBoneMappingContainer, "tail", "Tail Chain", defaultExpanded: true)
+                    : null;
                 var secondarySec = CreateBoneCategorySection(_boxBoneMappingContainer, "secondary", "Secondary & Twist Bones", defaultExpanded: false);
+                if (isQuadrupedSubRig)
+                {
+                    leftFingersSec.Card.Visible = false;
+                    rightFingersSec.Card.Visible = false;
+                    secondarySec.Card.Visible = false;
+                }
 
                 // Cache source dropdown item entries once (clean glTF suffix de-emphasis + hierarchy tooltip)
                 var srcRawNames = new string[srcCount];
@@ -1353,12 +1398,17 @@ namespace DeadlockPlayground.UI
                     if (!string.IsNullOrEmpty(v)) usedAutoMappedSources.Add(v);
                 }
 
-                foreach (var def in HumanoidBoneMapper.Definitions)
+                foreach (var def in activeDefs)
                 {
                     string targetHeroBone = _previewHeroSkeleton != null
-                        ? HumanoidBoneMapper.ResolveTargetBone(_previewHeroSkeleton, def)
+                        ? HumanoidBoneMapper.ResolveTargetBone(_previewHeroSkeleton, def, _targetRigPrefix)
                         : def.CanonicalName;
                     if (string.IsNullOrEmpty(targetHeroBone)) continue;
+
+                    // When targeting an embedded sub-rig (cat_ / rider_), key _userBoneRemap & _boneRowsByCanonical by the
+                    // explicit prefixed hero bone name (e.g. "cat_front_leg_upper_L", "cat_tail_0", "rider_pelvis")
+                    // so manual dropdown edits are 100% unambiguous and never collide with main-hero bone names.
+                    string remapKey = !string.IsNullOrEmpty(_targetRigPrefix) ? targetHeroBone : def.CanonicalName;
 
                     string matchedBoneName = "";
                     if (_previewHeroSkeleton != null)
@@ -1370,6 +1420,7 @@ namespace DeadlockPlayground.UI
                         matchedBoneName = HumanoidBoneMapper.ResolveSourceBone(sourceSkeleton, def);
                     }
                     if (string.IsNullOrEmpty(matchedBoneName) &&
+                        !isQuadrupedSubRig &&
                         _lastRigAnalysis != null &&
                         _lastRigAnalysis.CanonicalToSource.TryGetValue(def.CanonicalName, out int clsSrcIdx) &&
                         clsSrcIdx >= 0 && clsSrcIdx < srcRawNames.Length)
@@ -1386,7 +1437,7 @@ namespace DeadlockPlayground.UI
                         usedAutoMappedSources.Add(matchedBoneName);
                     }
                     matchedBoneName ??= "";
-                    _autoMappedSnapshot[def.CanonicalName] = matchedBoneName;
+                    _autoMappedSnapshot[remapKey] = matchedBoneName;
 
                     string catKey = GetBoneCategoryKey(def.Group);
                     if (!_boneCategoryByKey.TryGetValue(catKey, out var section)) section = secondarySec;
@@ -1394,13 +1445,18 @@ namespace DeadlockPlayground.UI
                     var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
                     row.AddThemeConstantOverride("separation", 6);
 
-                    bool isCore = RequiredCoreCanonicalBones.Contains(def.CanonicalName);
+                    bool isCore = isQuadrupedSubRig
+                        ? (def.CanonicalName is "pelvis" or "head" or "front_leg_upper_L" or "front_leg_lower_L" or "front_leg_upper_R" or "front_leg_lower_R" or "back_leg_upper_L" or "back_leg_lower_L" or "back_leg_upper_R" or "back_leg_lower_R")
+                        : RequiredCoreCanonicalBones.Contains(def.CanonicalName);
                     bool isMatched = !string.IsNullOrEmpty(matchedBoneName);
                     string statusGlyph = isMatched ? "✓ " : (isCore ? "⚠ " : "○ ");
+                    string rowDisplayLabel = !string.IsNullOrEmpty(_targetRigPrefix)
+                        ? $"{def.DisplayLabel} ({targetHeroBone})"
+                        : def.DisplayLabel;
                     var lblTarget = new Label
                     {
-                        Text = statusGlyph + def.DisplayLabel,
-                        CustomMinimumSize = new Vector2(128, 28),
+                        Text = statusGlyph + rowDisplayLabel,
+                        CustomMinimumSize = new Vector2(!string.IsNullOrEmpty(_targetRigPrefix) ? 185 : 128, 28),
                         SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
                         ClipText = true,
                         TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
@@ -1430,7 +1486,7 @@ namespace DeadlockPlayground.UI
                     SelectBoneDropdownBySourceName(optBone, sourceSkeleton, matchedBoneName);
                     if (!string.IsNullOrEmpty(matchedBoneName))
                     {
-                        _userBoneRemap[def.CanonicalName] = matchedBoneName;
+                        _userBoneRemap[remapKey] = matchedBoneName;
                         optBone.TooltipText = FormatSourceBoneTooltip(matchedBoneName, sourceSkeleton);
                     }
                     else
@@ -1457,9 +1513,9 @@ namespace DeadlockPlayground.UI
 
                     var entry = new BoneRowEntryState
                     {
-                        CanonicalName = def.CanonicalName,
+                        CanonicalName = remapKey,
                         TargetBoneName = targetHeroBone,
-                        DisplayLabel = def.DisplayLabel,
+                        DisplayLabel = rowDisplayLabel,
                         Group = def.Group,
                         CategoryKey = catKey,
                         IsRequiredCore = isCore,
@@ -1469,7 +1525,7 @@ namespace DeadlockPlayground.UI
                         StatusBadge = lblRowStatus
                     };
                     section.Rows.Add(entry);
-                    _boneRowsByCanonical[def.CanonicalName] = entry;
+                    _boneRowsByCanonical[remapKey] = entry;
 
                     btnDisableSlot.Pressed += () =>
                     {
@@ -1872,7 +1928,8 @@ namespace DeadlockPlayground.UI
                     hasVisibleChildCard = true;
                 }
 
-                bool sectionVisible = visibleRows > 0 || hasVisibleChildCard || !isFiltering;
+                bool sectionVisible = (sec.Rows.Count > 0 || hasVisibleChildCard) &&
+                                      (visibleRows > 0 || hasVisibleChildCard || !isFiltering);
                 sec.Card.Visible = sectionVisible;
 
                 if (isFiltering && (visibleRows > 0 || hasVisibleChildCard))
@@ -1892,7 +1949,7 @@ namespace DeadlockPlayground.UI
             if (srcSkel == null) return;
 
             var autoMap = _previewHeroSkeleton != null
-                ? HumanoidBoneMapper.AutoMap(srcSkel, _previewHeroSkeleton)
+                ? HumanoidBoneMapper.AutoMap(srcSkel, _previewHeroSkeleton, _targetRigPrefix)
                 : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             _isUpdatingBoneDropdowns = true;

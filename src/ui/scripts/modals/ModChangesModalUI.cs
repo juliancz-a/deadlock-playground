@@ -30,6 +30,22 @@ namespace DeadlockPlayground.UI
         public event Action<string, string> OnExportHeroModRequested; // heroId, heroDisplayName
         public event Action OnExportModRequested;
 
+        private bool _refreshDeferredPending;
+
+        private void ScheduleRefreshList()
+        {
+            if (_refreshDeferredPending || !IsInsideTree() || IsQueuedForDeletion()) return;
+            _refreshDeferredPending = true;
+            CallDeferred(MethodName.PerformDeferredRefreshList);
+        }
+
+        private void PerformDeferredRefreshList()
+        {
+            _refreshDeferredPending = false;
+            if (!IsInsideTree() || IsQueuedForDeletion()) return;
+            RefreshList();
+        }
+
         public override void _Ready()
         {
             Name = "ModChangesModal";
@@ -43,12 +59,12 @@ namespace DeadlockPlayground.UI
 
             BuildUI();
 
-            ModWorkspaceSession.Instance.OnWorkspaceChanged += RefreshList;
+            ModWorkspaceSession.Instance.OnWorkspaceChanged += ScheduleRefreshList;
         }
 
         public override void _ExitTree()
         {
-            ModWorkspaceSession.Instance.OnWorkspaceChanged -= RefreshList;
+            ModWorkspaceSession.Instance.OnWorkspaceChanged -= ScheduleRefreshList;
         }
 
         private void BuildUI()
@@ -693,7 +709,7 @@ namespace DeadlockPlayground.UI
             trashBtn.Pressed += () =>
             {
                 ModWorkspaceSession.Instance.RemoveAsset(delHero, delPath);
-                RefreshList();
+                ScheduleRefreshList();
             };
             row.AddChild(trashBtn);
 
@@ -742,7 +758,7 @@ namespace DeadlockPlayground.UI
                     animDiscardBtn.Pressed += () =>
                     {
                         ModWorkspaceSession.Instance.DiscardAnimation(aHeroId, aCleanName);
-                        RefreshList();
+                        ScheduleRefreshList();
                     };
                     animRow.AddChild(animDiscardBtn);
 
@@ -769,7 +785,7 @@ namespace DeadlockPlayground.UI
         private void OnClearAllClicked()
         {
             ModWorkspaceSession.Instance.CleanupTempSession();
-            RefreshList();
+            ScheduleRefreshList();
         }
     }
 }

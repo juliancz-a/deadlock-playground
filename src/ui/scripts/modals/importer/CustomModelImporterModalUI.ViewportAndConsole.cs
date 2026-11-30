@@ -38,6 +38,411 @@ namespace DeadlockPlayground.UI
         private VBoxContainer _viewportBottomRightStack;
         private PanelContainer _viewportCameraPill;
 
+        // Manual Bone Pose 3D Viewport HUD & Visual Highlight Indicator
+        private Control _manualPoseViewportHud;
+        private OptionButton _optHudManualPoseBone;
+        private Button _btnHudManualPosePropagate;
+        private Button _btnHudManualPoseMirror;
+        private Label _lblHudManualPoseDelta;
+        private MeshInstance3D _manualPoseIndicatorMesh;
+        private bool _isSyncingManualPoseHud;
+
+        private bool IsManualPoseGizmoActive()
+        {
+            if (IsPinEditActive() || IsWeightPaintActive() || IsMeshCutActive() || IsImportedSculptActive() || IsWeaponSocketHudActive())
+                return false;
+            return _optGizmoTarget != null && _optGizmoTarget.Selected >= 0 &&
+                   _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) == 6;
+        }
+
+        private void ToggleDirectManualPoseMode(bool on)
+        {
+            if (on)
+            {
+                // Exit any conflicting viewport overlay mode cleanly
+                if (IsMeshCutActive()) ExitMeshCutMode();
+                if (IsImportedSculptActive()) ExitImportedSculptMode();
+                if (IsWeaponSocketHudActive()) ExitWeaponSocketHud();
+                if (_isGizmoEditingSyntheticChain) SetSyntheticChainGizmoActive(false);
+                if (_btnWeightPaintMode != null && _btnWeightPaintMode.ButtonPressed)
+                    _btnWeightPaintMode.ButtonPressed = false;
+                if (_isEditReferenceBonesMode)
+                    _isEditReferenceBonesMode = false;
+
+                // Automatically turn on bone visibility so the user can see & click any bone directly in 3D
+                if (!_showBones)
+                {
+                    _showBones = true;
+                    _btnToggleBones?.SetPressedNoSignal(true);
+                    if (_boneLegendRow != null) _boneLegendRow.Visible = true;
+                }
+
+                // Ensure a valid bone is selected
+                if (string.IsNullOrEmpty(GetSelectedManualPoseBoneName()))
+                    RefreshManualPoseBoneOptions(_targetRigPrefix);
+
+                SelectGizmoTargetById(6);
+                RedrawBoneWireframe();
+                RedrawManualPoseIndicator();
+                SyncManualPoseViewportHud();
+                SetBottomStatus("Manual Pose Bone mode — click any bone in 3D or pick from the top bar, then drag the gizmo to lift/rotate.", StatusTone.Info);
+            }
+            else
+            {
+                if (IsManualPoseGizmoActive())
+                    SelectGizmoTargetById(0);
+                SyncManualPoseViewportHud();
+                RedrawManualPoseIndicator();
+                if (_showBones) RedrawBoneWireframe();
+            }
+        }
+
+        private void BuildManualPoseViewportHud(Control viewportPanel)
+        {
+            if (viewportPanel == null) return;
+
+            var topMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Ignore,
+                Visible = false
+            };
+            topMargin.AddThemeConstantOverride("margin_left", 10);
+            topMargin.AddThemeConstantOverride("margin_right", 10);
+            topMargin.AddThemeConstantOverride("margin_top", 10);
+            viewportPanel.AddChild(topMargin);
+            _manualPoseViewportHud = topMargin;
+
+            var pill = new PanelContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
+                MouseFilter = Control.MouseFilterEnum.Stop
+            };
+            pill.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            topMargin.AddChild(pill);
+
+            var pad = new MarginContainer();
+            pad.AddThemeConstantOverride("margin_left", 8);
+            pad.AddThemeConstantOverride("margin_right", 8);
+            pad.AddThemeConstantOverride("margin_top", 4);
+            pad.AddThemeConstantOverride("margin_bottom", 4);
+            pill.AddChild(pad);
+
+            var row = new HBoxContainer();
+            row.AddThemeConstantOverride("separation", 6);
+            pad.AddChild(row);
+
+            var lblTitle = new Label
+            {
+                Text = "Pose Bone:",
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                ThemeTypeVariation = "BadgeLabelInfo"
+            };
+            row.AddChild(lblTitle);
+
+            _optHudManualPoseBone = new OptionButton
+            {
+                CustomMinimumSize = new Vector2(150, 26),
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                TooltipText = "Select the bone to move/rotate (or click any bone directly in the 3D viewport)"
+            };
+            ConfigureOptionButton(_optHudManualPoseBone, 150);
+            _optHudManualPoseBone.ItemSelected += (idx) =>
+            {
+                if (_isSyncingManualPoseHud || _optHudManualPoseBone == null) return;
+                string bn = _optHudManualPoseBone.GetItemMetadata((int)idx).AsString();
+                if (!string.IsNullOrEmpty(bn))
+                {
+                    _selectedViewportBoneName = bn;
+                    TrySelectManualPoseBone(bn);
+                    if (_showBones) RedrawBoneWireframe();
+                    RedrawManualPoseIndicator();
+                    SyncManualPoseViewportHud();
+                }
+            };
+            row.AddChild(_optHudManualPoseBone);
+
+            _lblHudManualPoseDelta = new Label
+            {
+                Text = "0.0cm",
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                ThemeTypeVariation = "MutedLabel",
+                TooltipText = "Current position / rotation offset on this bone"
+            };
+            row.AddChild(_lblHudManualPoseDelta);
+
+            row.AddChild(CreateViewportHudSeparator());
+
+            _btnHudManualPosePropagate = CreateViewportHudButton("Chain", 52, 26, toggle: true, pressed: true,
+                tip: "Propagate movement & rotation to child bones (e.g. lifting chest carries shoulders, arms & head)");
+            _btnHudManualPosePropagate.Toggled += (on) =>
+            {
+                if (_isSyncingManualPoseHud) return;
+                _chkManualPosePropagate?.SetPressedNoSignal(on);
+                OnManualPoseSpinboxChanged();
+                ApplyHudSubtleToggleVisual(_btnHudManualPosePropagate, on);
+            };
+            row.AddChild(_btnHudManualPosePropagate);
+
+            _btnHudManualPoseMirror = CreateViewportHudButton("Mirror", 54, 26, toggle: true, pressed: false,
+                tip: "Mirror edits symmetrically to the opposite L/R bone");
+            _btnHudManualPoseMirror.Toggled += (on) =>
+            {
+                if (_isSyncingManualPoseHud) return;
+                _chkManualPoseMirror?.SetPressedNoSignal(on);
+                ApplyHudSubtleToggleVisual(_btnHudManualPoseMirror, on);
+            };
+            row.AddChild(_btnHudManualPoseMirror);
+
+            row.AddChild(CreateViewportHudSeparator());
+
+            var btnResetBone = CreateViewportHudButton("Reset Bone", 76, 26, tip: "Reset manual offset on the selected bone");
+            btnResetBone.Pressed += () =>
+            {
+                string bn = GetSelectedManualPoseBoneName();
+                if (string.IsNullOrEmpty(bn)) return;
+                _manualBonePoseOffsets.Remove(bn);
+                if (_chkManualPoseMirror?.ButtonPressed ?? false)
+                {
+                    string mirrored = CustomWeightPaintEditor.MirrorBoneName(bn);
+                    if (!string.IsNullOrEmpty(mirrored)) _manualBonePoseOffsets.Remove(mirrored);
+                }
+                SyncManualPoseSpinboxesFromSelected();
+                UpdateManualPoseSummaryLabel();
+                UpdateGizmoTargetTransform();
+                if (_showBones) RedrawBoneWireframe();
+                RedrawManualPoseIndicator();
+                SyncManualPoseViewportHud();
+                TriggerRealtimeRigUpdate();
+            };
+            row.AddChild(btnResetBone);
+
+            var btnDone = CreateViewportHudButton("Done ✓", 62, 26, tip: "Exit Manual Bone Pose mode (keeps your baked pose offsets)");
+            btnDone.ThemeTypeVariation = "PrimaryActionButton";
+            btnDone.Pressed += () => ToggleDirectManualPoseMode(false);
+            row.AddChild(btnDone);
+        }
+
+        private void SyncManualPoseViewportHud()
+        {
+            bool active = IsManualPoseGizmoActive();
+            if (_btnViewportManualPose != null && GodotObject.IsInstanceValid(_btnViewportManualPose))
+            {
+                _btnViewportManualPose.SetPressedNoSignal(active);
+                ApplyHudSubtleToggleVisual(_btnViewportManualPose, active);
+            }
+            if (_manualPoseViewportHud == null || !GodotObject.IsInstanceValid(_manualPoseViewportHud))
+                return;
+
+            _manualPoseViewportHud.Visible = active;
+            if (!active) return;
+
+            _isSyncingManualPoseHud = true;
+            try
+            {
+                if (_optHudManualPoseBone != null && _optManualPoseBone != null)
+                {
+                    _optHudManualPoseBone.Clear();
+                    for (int i = 0; i < _optManualPoseBone.ItemCount; i++)
+                    {
+                        _optHudManualPoseBone.AddItem(_optManualPoseBone.GetItemText(i), i);
+                        _optHudManualPoseBone.SetItemMetadata(i, _optManualPoseBone.GetItemMetadata(i));
+                    }
+                    if (_optManualPoseBone.Selected >= 0 && _optManualPoseBone.Selected < _optHudManualPoseBone.ItemCount)
+                        _optHudManualPoseBone.Select(_optManualPoseBone.Selected);
+                }
+
+                bool prop = _chkManualPosePropagate?.ButtonPressed ?? true;
+                bool mir = _chkManualPoseMirror?.ButtonPressed ?? false;
+                if (_btnHudManualPosePropagate != null)
+                {
+                    _btnHudManualPosePropagate.SetPressedNoSignal(prop);
+                    ApplyHudSubtleToggleVisual(_btnHudManualPosePropagate, prop);
+                }
+                if (_btnHudManualPoseMirror != null)
+                {
+                    _btnHudManualPoseMirror.SetPressedNoSignal(mir);
+                    ApplyHudSubtleToggleVisual(_btnHudManualPoseMirror, mir);
+                }
+
+                if (_lblHudManualPoseDelta != null)
+                {
+                    string bn = GetSelectedManualPoseBoneName();
+                    if (!string.IsNullOrEmpty(bn) && _manualBonePoseOffsets.TryGetValue(bn, out var off) && off != null && !off.IsIdentity)
+                    {
+                        float distCm = off.PositionOffset.Length() * 100f;
+                        float rotMax = MathF.Max(MathF.Abs(off.RotationDeg.X), MathF.Max(MathF.Abs(off.RotationDeg.Y), MathF.Abs(off.RotationDeg.Z)));
+                        _lblHudManualPoseDelta.Text = rotMax > 0.5f
+                            ? $"Δ {distCm:F1}cm · {rotMax:F0}°"
+                            : $"Δ {distCm:F1}cm";
+                    }
+                    else
+                    {
+                        _lblHudManualPoseDelta.Text = "0.0cm";
+                    }
+                }
+            }
+            finally
+            {
+                _isSyncingManualPoseHud = false;
+            }
+        }
+
+        private Transform3D[] ComputeActiveManualPoseVertDeltasOrNull()
+        {
+            if (_previewHeroSkeleton == null || _manualBonePoseOffsets.Count == 0)
+                return null;
+            return CustomModelAutoRigger.TryComputeManualBonePoseMatrices(_previewHeroSkeleton, _manualBonePoseOffsets, out var vertDeltas, out _)
+                ? vertDeltas
+                : null;
+        }
+
+        private Vector3 GetDisplayedBoneOriginInSkelSpace(int boneIdx, Transform3D[] manualVertDeltas)
+        {
+            if (_previewHeroSkeleton == null || boneIdx < 0 || boneIdx >= _previewHeroSkeleton.GetBoneCount())
+                return Vector3.Zero;
+
+            Vector3 poseOrigin = _previewHeroSkeleton.GetBoneGlobalPose(boneIdx).Origin;
+            if (manualVertDeltas == null || boneIdx >= manualVertDeltas.Length)
+                return poseOrigin;
+
+            Transform3D rest = _previewHeroSkeleton.GetBoneGlobalRest(boneIdx);
+            Vector3 posedRestOrigin = manualVertDeltas[boneIdx] * rest.Origin;
+            // Apply current animation pose delta relative to rest so wireframe tracks BOTH manual pose AND playback
+            Transform3D animDelta = _previewHeroSkeleton.GetBoneGlobalPose(boneIdx) * rest.AffineInverse();
+            return animDelta * posedRestOrigin;
+        }
+
+        private void RedrawManualPoseIndicator()
+        {
+            if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton))
+            {
+                if (_manualPoseIndicatorMesh != null && GodotObject.IsInstanceValid(_manualPoseIndicatorMesh))
+                    _manualPoseIndicatorMesh.Visible = false;
+                return;
+            }
+
+            bool active = IsManualPoseGizmoActive();
+            if (!active)
+            {
+                if (_manualPoseIndicatorMesh != null && GodotObject.IsInstanceValid(_manualPoseIndicatorMesh))
+                    _manualPoseIndicatorMesh.Visible = false;
+                return;
+            }
+
+            string boneName = GetSelectedManualPoseBoneName();
+            int bIdx = !string.IsNullOrEmpty(boneName) ? _previewHeroSkeleton.FindBone(boneName) : -1;
+            if (bIdx < 0)
+            {
+                if (_manualPoseIndicatorMesh != null && GodotObject.IsInstanceValid(_manualPoseIndicatorMesh))
+                    _manualPoseIndicatorMesh.Visible = false;
+                return;
+            }
+
+            if (_manualPoseIndicatorMesh == null || !GodotObject.IsInstanceValid(_manualPoseIndicatorMesh) || _manualPoseIndicatorMesh.GetParent() != _previewHeroSkeleton)
+            {
+                if (_manualPoseIndicatorMesh != null && GodotObject.IsInstanceValid(_manualPoseIndicatorMesh))
+                    _manualPoseIndicatorMesh.QueueFree();
+                _manualPoseIndicatorMesh = new MeshInstance3D
+                {
+                    Name = "ManualPoseBoneIndicator",
+                    Layers = 1u,
+                    MaterialOverride = new StandardMaterial3D
+                    {
+                        ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
+                        VertexColorUseAsAlbedo = true,
+                        Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
+                        NoDepthTest = true,
+                        RenderPriority = 99
+                    }
+                };
+                _previewHeroSkeleton.AddChild(_manualPoseIndicatorMesh);
+            }
+
+            var manualVertDeltas = ComputeActiveManualPoseVertDeltasOrNull();
+            Vector3 restOrigin = _previewHeroSkeleton.GetBoneGlobalPose(bIdx).Origin;
+            Vector3 posedOrigin = GetDisplayedBoneOriginInSkelSpace(bIdx, manualVertDeltas);
+
+            var im = new ImmediateMesh();
+            im.SurfaceBegin(Mesh.PrimitiveType.Lines);
+
+            // 1. Highlighted bone segment from parent -> active bone (bright cyan)
+            int parentIdx = _previewHeroSkeleton.GetBoneParent(bIdx);
+            Color activeCol = new Color(0.20f, 0.98f, 1.0f, 1.0f);
+            if (parentIdx >= 0)
+            {
+                Vector3 pOrigin = GetDisplayedBoneOriginInSkelSpace(parentIdx, manualVertDeltas);
+                im.SurfaceSetColor(activeCol);
+                im.SurfaceAddVertex(pOrigin);
+                im.SurfaceAddVertex(posedOrigin);
+            }
+
+            // 2. Highlight immediate children (or entire propagated chain if Propagate is ON)
+            bool prop = _chkManualPosePropagate?.ButtonPressed ?? true;
+            int bCount = _previewHeroSkeleton.GetBoneCount();
+            var chainSet = new HashSet<int> { bIdx };
+            if (prop)
+            {
+                bool added = true;
+                while (added)
+                {
+                    added = false;
+                    for (int i = 0; i < bCount; i++)
+                    {
+                        if (!chainSet.Contains(i) && chainSet.Contains(_previewHeroSkeleton.GetBoneParent(i)))
+                        {
+                            chainSet.Add(i);
+                            added = true;
+                        }
+                    }
+                }
+            }
+            Color chainCol = new Color(1.0f, 0.85f, 0.25f, 0.95f);
+            for (int i = 0; i < bCount; i++)
+            {
+                int p = _previewHeroSkeleton.GetBoneParent(i);
+                if (p < 0) continue;
+                bool drawChild = (p == bIdx) || (prop && chainSet.Contains(i) && chainSet.Contains(p));
+                if (!drawChild) continue;
+                im.SurfaceSetColor(p == bIdx ? activeCol : chainCol);
+                im.SurfaceAddVertex(GetDisplayedBoneOriginInSkelSpace(p, manualVertDeltas));
+                im.SurfaceAddVertex(GetDisplayedBoneOriginInSkelSpace(i, manualVertDeltas));
+            }
+
+            // 3. Bright orange-gold displacement tether line from original rest origin -> moved origin + 3D cross at rest origin
+            float disp = restOrigin.DistanceTo(posedOrigin);
+            if (disp > 0.002f)
+            {
+                Color tetherCol = new Color(1.0f, 0.55f, 0.12f, 1.0f);
+                im.SurfaceSetColor(tetherCol);
+                im.SurfaceAddVertex(restOrigin);
+                im.SurfaceAddVertex(posedOrigin);
+
+                float cs = 0.022f;
+                im.SurfaceSetColor(new Color(1.0f, 0.55f, 0.12f, 0.80f));
+                im.SurfaceAddVertex(restOrigin - new Vector3(cs, 0, 0)); im.SurfaceAddVertex(restOrigin + new Vector3(cs, 0, 0));
+                im.SurfaceAddVertex(restOrigin - new Vector3(0, cs, 0)); im.SurfaceAddVertex(restOrigin + new Vector3(0, cs, 0));
+                im.SurfaceAddVertex(restOrigin - new Vector3(0, 0, cs)); im.SurfaceAddVertex(restOrigin + new Vector3(0, 0, cs));
+            }
+
+            // 4. Crisp 3D diamond halo around the active bone's current pivot
+            float r = 0.032f;
+            im.SurfaceSetColor(Colors.White);
+            Vector3 up = posedOrigin + new Vector3(0, r, 0), dn = posedOrigin - new Vector3(0, r, 0);
+            Vector3 lt = posedOrigin - new Vector3(r, 0, 0), rt = posedOrigin + new Vector3(r, 0, 0);
+            Vector3 fw = posedOrigin + new Vector3(0, 0, r), bk = posedOrigin - new Vector3(0, 0, r);
+            im.SurfaceAddVertex(up); im.SurfaceAddVertex(rt); im.SurfaceAddVertex(rt); im.SurfaceAddVertex(dn);
+            im.SurfaceAddVertex(dn); im.SurfaceAddVertex(lt); im.SurfaceAddVertex(lt); im.SurfaceAddVertex(up);
+            im.SurfaceAddVertex(up); im.SurfaceAddVertex(fw); im.SurfaceAddVertex(fw); im.SurfaceAddVertex(dn);
+            im.SurfaceAddVertex(dn); im.SurfaceAddVertex(bk); im.SurfaceAddVertex(bk); im.SurfaceAddVertex(up);
+
+            im.SurfaceEnd();
+            _manualPoseIndicatorMesh.Mesh = im;
+            _manualPoseIndicatorMesh.Visible = true;
+        }
+
         private VBoxContainer EnsureViewportBottomRightStack(Control viewportPanel)
         {
             if (_viewportBottomRightStack != null && GodotObject.IsInstanceValid(_viewportBottomRightStack))
@@ -756,6 +1161,7 @@ namespace DeadlockPlayground.UI
                 ? _previewHeroSkeleton.GetMeta("OriginalHeroBoneCount").AsInt32()
                 : bCount;
             var appendedKinds = BuildAppendedBoneColorMap();
+            var manualVertDeltas = ComputeActiveManualPoseVertDeltasOrNull();
 
             for (int b = 0; b < bCount; b++)
             {
@@ -763,7 +1169,7 @@ namespace DeadlockPlayground.UI
                 if (!ClassifyBoneOverlay(bName, b, origCount, appendedKinds).Visible)
                     continue;
 
-                Vector3 wp = skelGlobal * _previewHeroSkeleton.GetBoneGlobalPose(b).Origin;
+                Vector3 wp = skelGlobal * GetDisplayedBoneOriginInSkelSpace(b, manualVertDeltas);
                 if (!_previewCamera.IsPositionBehind(wp))
                 {
                     Vector2 sp = _previewCamera.UnprojectPosition(wp);
@@ -826,6 +1232,11 @@ namespace DeadlockPlayground.UI
                     }
                     UpdateSelectedBoneBadge();
                     RedrawBoneWireframe();
+                    int activeGizmo = _optGizmoTarget?.Selected >= 0 ? _optGizmoTarget.GetItemId(_optGizmoTarget.Selected) : 0;
+                    if (activeGizmo == 6)
+                    {
+                        TrySelectManualPoseBone(bName);
+                    }
                     SetBottomStatus($"Selected bone '{bName}'.", StatusTone.Info);
                     return true;
                 }
@@ -1260,8 +1671,17 @@ namespace DeadlockPlayground.UI
             string bName, int boneIdx, int origCount, Dictionary<string, Color> appendedByKind, HashSet<string> subdividedClothBones = null)
         {
             string lower = (bName ?? "").ToLowerInvariant();
-            bool isSelected = !string.IsNullOrEmpty(_selectedViewportBoneName) &&
-                              bName.Equals(_selectedViewportBoneName, StringComparison.OrdinalIgnoreCase);
+            string activeManualBone = IsManualPoseGizmoActive() ? GetSelectedManualPoseBoneName() : "";
+            bool isManualSelected = !string.IsNullOrEmpty(activeManualBone) &&
+                                    bName.Equals(activeManualBone, StringComparison.OrdinalIgnoreCase);
+            bool isSelected = isManualSelected || (!string.IsNullOrEmpty(_selectedViewportBoneName) &&
+                              bName.Equals(_selectedViewportBoneName, StringComparison.OrdinalIgnoreCase));
+            bool hasManualOffset = _manualBonePoseOffsets.TryGetValue(bName, out var mOff) && mOff != null && !mOff.IsIdentity;
+
+            if (isManualSelected)
+                return (new Color(0.25f, 0.98f, 1.0f, 1.0f), 2.05f, true);
+            if (hasManualOffset)
+                return (new Color(1.0f, 0.72f, 0.18f, 1.0f), isSelected ? 1.95f : 1.48f, true);
 
             if (_disabledSourceBones.Contains(bName))
                 return (new Color(0.95f, 0.25f, 0.25f, 0.98f), isSelected ? 1.85f : 1.35f, _chkBoneFilterDisabled?.ButtonPressed ?? true);
@@ -1330,6 +1750,7 @@ namespace DeadlockPlayground.UI
 
             var appendedByKind = BuildAppendedBoneColorMap();
             var subdividedClothBones = BuildSubdividedClothBoneSet();
+            var manualVertDeltas = ComputeActiveManualPoseVertDeltasOrNull();
 
             int bCount = _previewHeroSkeleton.GetBoneCount();
             for (int b = 1; b < bCount; b++)
@@ -1341,8 +1762,8 @@ namespace DeadlockPlayground.UI
                 var (col, _, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind, subdividedClothBones);
                 if (!vis) continue;
 
-                Vector3 p0 = _previewHeroSkeleton.GetBoneGlobalPose(b).Origin;
-                Vector3 p1 = _previewHeroSkeleton.GetBoneGlobalPose(p).Origin;
+                Vector3 p0 = GetDisplayedBoneOriginInSkelSpace(b, manualVertDeltas);
+                Vector3 p1 = GetDisplayedBoneOriginInSkelSpace(p, manualVertDeltas);
                 im.SurfaceSetColor(col);
                 im.SurfaceAddVertex(p0);
                 im.SurfaceAddVertex(p1);
@@ -1433,7 +1854,7 @@ namespace DeadlockPlayground.UI
                     string bName = _previewHeroSkeleton.GetBoneName(b);
                     var (col, scale, vis) = ClassifyBoneOverlay(bName, b, origCount, appendedByKind, subdividedClothBones);
                     if (!vis) continue;
-                    Vector3 origin = _previewHeroSkeleton.GetBoneGlobalPose(b).Origin;
+                    Vector3 origin = GetDisplayedBoneOriginInSkelSpace(b, manualVertDeltas);
                     Transform3D xf = new Transform3D(Basis.Identity.Scaled(new Vector3(scale, scale, scale)), origin);
                     mm.SetInstanceTransform(writeIdx, xf);
                     mm.SetInstanceColor(writeIdx, col);
@@ -1441,6 +1862,7 @@ namespace DeadlockPlayground.UI
                 }
                 _bonesJointPointsMesh.Visible = _showBones;
             }
+            RedrawManualPoseIndicator();
         }
 
         private void CleanupPreviewResources()
