@@ -1136,27 +1136,90 @@ namespace DeadlockPlayground.UI
                         }
                     }
 
-                    foreach (var mi in CustomModelAutoRigger.CollectMeshes(_previewHeroClone))
+                    HashSet<string> targetSet = null;
+                    if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
+                    {
+                        targetSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { _activeImpSculptTargetMesh };
+                    }
+
+                    var heroMeshes = _previewGhostMeshes.Count > 0
+                        ? _previewGhostMeshes.Where(m => m != null && GodotObject.IsInstanceValid(m)).ToList()
+                        : CustomModelAutoRigger.CollectMeshes(_previewHeroClone);
+
+                    foreach (var mi in heroMeshes)
                     {
                         if (mi?.Mesh == null) continue;
                         string miName = mi.Name.ToString();
-                        bool matchesTarget = !string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
-                                             string.Equals(miName, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase);
-                        bool matchesKept = keptSet == null || keptSet.Contains(miName);
-                        for (int s = 0; s < mi.Mesh.GetSurfaceCount(); s++)
+                        int surfCount = mi.Mesh.GetSurfaceCount();
+                        if (surfCount <= 0) continue;
+
+                        bool anyShown = false;
+                        bool allShown = true;
+                        bool[] showSurf = new bool[surfCount];
+                        for (int s = 0; s < surfCount; s++)
                         {
                             string dk = CustomModelAutoRigger.MakeOriginalSurfaceDeformKey(mi, s);
-                            if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh) &&
-                                string.Equals(dk, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase))
-                                matchesTarget = true;
-                            if (keptSet != null && keptSet.Contains(dk))
-                                matchesKept = true;
+                            bool isTargetSurf = targetSet != null &&
+                                (CustomModelAutoRigger.IsOriginalSurfaceKept(targetSet, miName, s) ||
+                                 string.Equals(dk, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase));
+                            bool isKeptSurf = keptSet == null ||
+                                CustomModelAutoRigger.IsOriginalSurfaceKept(keptSet, miName, s) ||
+                                keptSet.Contains(dk);
+
+                            bool show = (_impSculptIsolateTarget && targetSet != null)
+                                ? isTargetSurf
+                                : (isKeptSurf || isTargetSurf);
+                            showSurf[s] = show;
+                            if (show) anyShown = true;
+                            else allShown = false;
                         }
 
-                        if (_impSculptIsolateTarget && !string.IsNullOrEmpty(_activeImpSculptTargetMesh))
-                            mi.Visible = matchesTarget;
+                        if (!anyShown)
+                        {
+                            mi.Visible = false;
+                        }
+                        else if (allShown)
+                        {
+                            if (_previewHeroOriginalMaterials.TryGetValue(mi, out var orig))
+                            {
+                                mi.MaterialOverride = orig.Override;
+                                for (int s = 0; s < surfCount; s++)
+                                {
+                                    Material mat = (orig.SurfaceOverrides != null && s < orig.SurfaceOverrides.Length)
+                                        ? orig.SurfaceOverrides[s]
+                                        : null;
+                                    mi.SetSurfaceOverrideMaterial(s, mat);
+                                }
+                            }
+                            else
+                            {
+                                mi.MaterialOverride = null;
+                                for (int s = 0; s < surfCount; s++) mi.SetSurfaceOverrideMaterial(s, null);
+                            }
+                            mi.Visible = true;
+                        }
                         else
-                            mi.Visible = matchesKept || matchesTarget;
+                        {
+                            // Multi-surface vanilla mesh (e.g. Mina's body::0 / body::1): hide unchecked surfaces individually!
+                            mi.MaterialOverride = null;
+                            _previewHeroOriginalMaterials.TryGetValue(mi, out var orig);
+                            _hiddenSurfaceMaterial ??= CustomModelAutoRigger.CreateHiddenSurfaceMaterial();
+                            for (int s = 0; s < surfCount; s++)
+                            {
+                                if (showSurf[s])
+                                {
+                                    Material mat = (orig.SurfaceOverrides != null && s < orig.SurfaceOverrides.Length)
+                                        ? orig.SurfaceOverrides[s]
+                                        : null;
+                                    mi.SetSurfaceOverrideMaterial(s, mat);
+                                }
+                                else
+                                {
+                                    mi.SetSurfaceOverrideMaterial(s, _hiddenSurfaceMaterial);
+                                }
+                            }
+                            mi.Visible = true;
+                        }
                     }
                 }
                 return;
@@ -1938,10 +2001,16 @@ namespace DeadlockPlayground.UI
 
                 for (int s = 0; s < srcMi.Mesh.GetSurfaceCount(); s++)
                 {
+                    // Skip hidden surfaces on multi-surface vanilla meshes (e.g. Mina)
+                    if (_hiddenSurfaceMaterial != null && ReferenceEquals(srcMi.GetSurfaceOverrideMaterial(s), _hiddenSurfaceMaterial))
+                        continue;
+
                     string surfKey = CustomModelAutoRigger.MakeOriginalSurfaceDeformKey(srcMi, s);
+                    string keepKey = CustomModelAutoRigger.MakeSurfaceKeepKey(mName, s);
                     if (!string.IsNullOrEmpty(_activeImpSculptTargetMesh))
                     {
                         bool match = string.Equals(surfKey, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase) ||
+                                     string.Equals(keepKey, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase) ||
                                      string.Equals(mName, _activeImpSculptTargetMesh, StringComparison.OrdinalIgnoreCase);
                         if (!match) continue;
                     }

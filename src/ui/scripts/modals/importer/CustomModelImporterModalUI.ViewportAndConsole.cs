@@ -341,22 +341,26 @@ namespace DeadlockPlayground.UI
                 return;
             }
 
+            var boneStickShader = GetBoneStickShader();
             if (_manualPoseIndicatorMesh == null || !GodotObject.IsInstanceValid(_manualPoseIndicatorMesh) || _manualPoseIndicatorMesh.GetParent() != _previewHeroSkeleton)
             {
                 if (_manualPoseIndicatorMesh != null && GodotObject.IsInstanceValid(_manualPoseIndicatorMesh))
                     _manualPoseIndicatorMesh.QueueFree();
-                _manualPoseIndicatorMesh = new MeshInstance3D
-                {
-                    Name = "ManualPoseBoneIndicator",
-                    Layers = 1u,
-                    MaterialOverride = new StandardMaterial3D
+                Material indMat = boneStickShader != null
+                    ? new ShaderMaterial { Shader = boneStickShader, RenderPriority = 99 }
+                    : new StandardMaterial3D
                     {
                         ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
                         VertexColorUseAsAlbedo = true,
                         Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
                         NoDepthTest = true,
                         RenderPriority = 99
-                    }
+                    };
+                _manualPoseIndicatorMesh = new MeshInstance3D
+                {
+                    Name = "ManualPoseBoneIndicator",
+                    Layers = 1u,
+                    MaterialOverride = indMat
                 };
                 _previewHeroSkeleton.AddChild(_manualPoseIndicatorMesh);
             }
@@ -364,9 +368,19 @@ namespace DeadlockPlayground.UI
             var manualVertDeltas = ComputeActiveManualPoseVertDeltasOrNull();
             Vector3 restOrigin = _previewHeroSkeleton.GetBoneGlobalPose(bIdx).Origin;
             Vector3 posedOrigin = GetDisplayedBoneOriginInSkelSpace(bIdx, manualVertDeltas);
+            Vector3 camLocal = (_previewCamera != null && _previewHeroSkeleton.IsInsideTree())
+                ? _previewHeroSkeleton.GlobalTransform.AffineInverse() * _previewCamera.GlobalPosition
+                : new Vector3(0f, 1.2f, 3.0f);
 
+            bool useRibbons = boneStickShader != null;
             var im = new ImmediateMesh();
-            im.SurfaceBegin(Mesh.PrimitiveType.Lines);
+            im.SurfaceBegin(useRibbons ? Mesh.PrimitiveType.Triangles : Mesh.PrimitiveType.Lines);
+
+            void EmitSeg(Vector3 a, Vector3 b, Color c, float hw)
+            {
+                if (useRibbons) AddOutlinedBoneQuad(im, a, b, camLocal, hw, c);
+                else { im.SurfaceSetColor(c); im.SurfaceAddVertex(a); im.SurfaceAddVertex(b); }
+            }
 
             // 1. Highlighted bone segment from parent -> active bone (bright cyan)
             int parentIdx = _previewHeroSkeleton.GetBoneParent(bIdx);
@@ -374,9 +388,7 @@ namespace DeadlockPlayground.UI
             if (parentIdx >= 0)
             {
                 Vector3 pOrigin = GetDisplayedBoneOriginInSkelSpace(parentIdx, manualVertDeltas);
-                im.SurfaceSetColor(activeCol);
-                im.SurfaceAddVertex(pOrigin);
-                im.SurfaceAddVertex(posedOrigin);
+                EmitSeg(pOrigin, posedOrigin, activeCol, 0.0055f);
             }
 
             // 2. Highlight immediate children (or entire propagated chain if Propagate is ON)
@@ -406,9 +418,10 @@ namespace DeadlockPlayground.UI
                 if (p < 0) continue;
                 bool drawChild = (p == bIdx) || (prop && chainSet.Contains(i) && chainSet.Contains(p));
                 if (!drawChild) continue;
-                im.SurfaceSetColor(p == bIdx ? activeCol : chainCol);
-                im.SurfaceAddVertex(GetDisplayedBoneOriginInSkelSpace(p, manualVertDeltas));
-                im.SurfaceAddVertex(GetDisplayedBoneOriginInSkelSpace(i, manualVertDeltas));
+                EmitSeg(GetDisplayedBoneOriginInSkelSpace(p, manualVertDeltas),
+                        GetDisplayedBoneOriginInSkelSpace(i, manualVertDeltas),
+                        p == bIdx ? activeCol : chainCol,
+                        p == bIdx ? 0.0050f : 0.0038f);
             }
 
             // 3. Bright orange-gold displacement tether line from original rest origin -> moved origin + 3D cross at rest origin
@@ -416,27 +429,24 @@ namespace DeadlockPlayground.UI
             if (disp > 0.002f)
             {
                 Color tetherCol = new Color(1.0f, 0.55f, 0.12f, 1.0f);
-                im.SurfaceSetColor(tetherCol);
-                im.SurfaceAddVertex(restOrigin);
-                im.SurfaceAddVertex(posedOrigin);
+                EmitSeg(restOrigin, posedOrigin, tetherCol, 0.0052f);
 
                 float cs = 0.022f;
-                im.SurfaceSetColor(new Color(1.0f, 0.55f, 0.12f, 0.80f));
-                im.SurfaceAddVertex(restOrigin - new Vector3(cs, 0, 0)); im.SurfaceAddVertex(restOrigin + new Vector3(cs, 0, 0));
-                im.SurfaceAddVertex(restOrigin - new Vector3(0, cs, 0)); im.SurfaceAddVertex(restOrigin + new Vector3(0, cs, 0));
-                im.SurfaceAddVertex(restOrigin - new Vector3(0, 0, cs)); im.SurfaceAddVertex(restOrigin + new Vector3(0, 0, cs));
+                Color crossCol = new Color(1.0f, 0.55f, 0.12f, 0.92f);
+                EmitSeg(restOrigin - new Vector3(cs, 0, 0), restOrigin + new Vector3(cs, 0, 0), crossCol, 0.0032f);
+                EmitSeg(restOrigin - new Vector3(0, cs, 0), restOrigin + new Vector3(0, cs, 0), crossCol, 0.0032f);
+                EmitSeg(restOrigin - new Vector3(0, 0, cs), restOrigin + new Vector3(0, 0, cs), crossCol, 0.0032f);
             }
 
             // 4. Crisp 3D diamond halo around the active bone's current pivot
             float r = 0.032f;
-            im.SurfaceSetColor(Colors.White);
             Vector3 up = posedOrigin + new Vector3(0, r, 0), dn = posedOrigin - new Vector3(0, r, 0);
             Vector3 lt = posedOrigin - new Vector3(r, 0, 0), rt = posedOrigin + new Vector3(r, 0, 0);
             Vector3 fw = posedOrigin + new Vector3(0, 0, r), bk = posedOrigin - new Vector3(0, 0, r);
-            im.SurfaceAddVertex(up); im.SurfaceAddVertex(rt); im.SurfaceAddVertex(rt); im.SurfaceAddVertex(dn);
-            im.SurfaceAddVertex(dn); im.SurfaceAddVertex(lt); im.SurfaceAddVertex(lt); im.SurfaceAddVertex(up);
-            im.SurfaceAddVertex(up); im.SurfaceAddVertex(fw); im.SurfaceAddVertex(fw); im.SurfaceAddVertex(dn);
-            im.SurfaceAddVertex(dn); im.SurfaceAddVertex(bk); im.SurfaceAddVertex(bk); im.SurfaceAddVertex(up);
+            EmitSeg(up, rt, Colors.White, 0.0038f); EmitSeg(rt, dn, Colors.White, 0.0038f);
+            EmitSeg(dn, lt, Colors.White, 0.0038f); EmitSeg(lt, up, Colors.White, 0.0038f);
+            EmitSeg(up, fw, Colors.White, 0.0038f); EmitSeg(fw, dn, Colors.White, 0.0038f);
+            EmitSeg(dn, bk, Colors.White, 0.0038f); EmitSeg(bk, up, Colors.White, 0.0038f);
 
             im.SurfaceEnd();
             _manualPoseIndicatorMesh.Mesh = im;
@@ -511,6 +521,7 @@ namespace DeadlockPlayground.UI
         private int _boneSourceFilterMode = 0; // 0 = Modded Only (default), 1 = Vanilla Hero, 2 = Both
         private readonly Button[] _boneSourceFilterBtns = new Button[3];
         private Shader _jointRingShaderCache;
+        private Shader _boneStickShaderCache;
         private readonly HashSet<string> _activeCustomWeightedBoneNames = new(StringComparer.OrdinalIgnoreCase);
 
         private Shader GetJointRingShader()
@@ -520,6 +531,44 @@ namespace DeadlockPlayground.UI
                 _jointRingShaderCache = GD.Load<Shader>("res://assets/shaders/importer_joint_ring.gdshader");
             }
             return _jointRingShaderCache;
+        }
+
+        private Shader GetBoneStickShader()
+        {
+            if (_boneStickShaderCache == null)
+            {
+                _boneStickShaderCache = GD.Load<Shader>("res://assets/shaders/importer_bone_stick.gdshader");
+            }
+            return _boneStickShaderCache;
+        }
+
+        private static void AddOutlinedBoneQuad(ImmediateMesh im, Vector3 a, Vector3 b, Vector3 camLocalPos, float halfWidth, Color col)
+        {
+            Vector3 seg = b - a;
+            if (seg.LengthSquared() < 1e-8f) return;
+            Vector3 mid = (a + b) * 0.5f;
+            Vector3 viewDir = camLocalPos - mid;
+            Vector3 side = seg.Cross(viewDir);
+            if (side.LengthSquared() < 1e-8f)
+            {
+                side = seg.Cross(Vector3.Up);
+                if (side.LengthSquared() < 1e-8f) side = seg.Cross(Vector3.Right);
+            }
+            side = side.Normalized() * halfWidth;
+
+            Vector3 a0 = a - side;
+            Vector3 a1 = a + side;
+            Vector3 b0 = b - side;
+            Vector3 b1 = b + side;
+
+            im.SurfaceSetColor(col);
+            im.SurfaceSetUV(new Vector2(0f, 0f)); im.SurfaceAddVertex(a0);
+            im.SurfaceSetUV(new Vector2(1f, 0f)); im.SurfaceAddVertex(b0);
+            im.SurfaceSetUV(new Vector2(1f, 1f)); im.SurfaceAddVertex(b1);
+
+            im.SurfaceSetUV(new Vector2(0f, 0f)); im.SurfaceAddVertex(a0);
+            im.SurfaceSetUV(new Vector2(1f, 1f)); im.SurfaceAddVertex(b1);
+            im.SurfaceSetUV(new Vector2(0f, 1f)); im.SurfaceAddVertex(a1);
         }
 
         private void RebuildActiveCustomWeightedBoneSet()
@@ -1741,8 +1790,14 @@ namespace DeadlockPlayground.UI
             }
             _bonesDebugMesh.Visible = _showBones;
 
+            var boneStickShader = _bonesOnTop ? GetBoneStickShader() : null;
+            bool useRibbons = boneStickShader != null;
+            Vector3 camLocal = (_previewCamera != null && _previewHeroSkeleton.IsInsideTree())
+                ? _previewHeroSkeleton.GlobalTransform.AffineInverse() * _previewCamera.GlobalPosition
+                : new Vector3(0f, 1.2f, 3.0f);
+
             var im = new ImmediateMesh();
-            im.SurfaceBegin(Mesh.PrimitiveType.Lines);
+            im.SurfaceBegin(useRibbons ? Mesh.PrimitiveType.Triangles : Mesh.PrimitiveType.Lines);
 
             int origCount = _previewHeroSkeleton.HasMeta("OriginalHeroBoneCount")
                 ? _previewHeroSkeleton.GetMeta("OriginalHeroBoneCount").AsInt32()
@@ -1764,13 +1819,31 @@ namespace DeadlockPlayground.UI
 
                 Vector3 p0 = GetDisplayedBoneOriginInSkelSpace(b, manualVertDeltas);
                 Vector3 p1 = GetDisplayedBoneOriginInSkelSpace(p, manualVertDeltas);
-                im.SurfaceSetColor(col);
-                im.SurfaceAddVertex(p0);
-                im.SurfaceAddVertex(p1);
+                if (useRibbons)
+                {
+                    AddOutlinedBoneQuad(im, p0, p1, camLocal, 0.0036f, col);
+                }
+                else
+                {
+                    im.SurfaceSetColor(col);
+                    im.SurfaceAddVertex(p0);
+                    im.SurfaceAddVertex(p1);
+                }
             }
 
             im.SurfaceEnd();
-            if (_bonesDebugMesh.MaterialOverride is StandardMaterial3D existingMat)
+            if (useRibbons)
+            {
+                if (_bonesDebugMesh.MaterialOverride is not ShaderMaterial smStick || smStick.Shader != boneStickShader)
+                {
+                    _bonesDebugMesh.MaterialOverride = new ShaderMaterial
+                    {
+                        Shader = boneStickShader,
+                        RenderPriority = 95
+                    };
+                }
+            }
+            else if (_bonesDebugMesh.MaterialOverride is StandardMaterial3D existingMat)
             {
                 existingMat.NoDepthTest = _bonesOnTop;
                 existingMat.RenderPriority = _bonesOnTop ? 95 : 10;
@@ -1813,7 +1886,7 @@ namespace DeadlockPlayground.UI
                 }
                 var quad = new QuadMesh
                 {
-                    Size = new Vector2(0.032f, 0.032f),
+                    Size = new Vector2(0.038f, 0.038f),
                     Material = ringMat
                 };
                 _bonesJointPointsMesh = new MultiMeshInstance3D

@@ -1909,6 +1909,8 @@ namespace DeadlockPlayground.UI
             );
             _previewCamera.GlobalPosition = camPos;
             _previewCamera.LookAt(_orbitTarget, Vector3.Up);
+            if (_showBones && _bonesOnTop) RedrawBoneWireframeColorCoded();
+            else if (IsManualPoseGizmoActive()) RedrawManualPoseIndicator();
         }
 
         private void RedrawBoneWireframe()
