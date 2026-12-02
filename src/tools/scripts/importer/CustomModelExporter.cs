@@ -1055,7 +1055,20 @@ namespace DeadlockPlayground.Importer
 
             if (keptCompositeMeshes == null) return;
 
-            var emptyClothSet = new HashSet<int>();
+            // Collect all $cloth* skeleton bone indices so sculpted/cut vanilla meshes (e.g. Warden's body when
+            // sculpting his head or hiding a surface) preserve their exact per-vertex cloth_enable$0 weights
+            // and compile as Source 2 DMX bound cleanly to the hero's vanilla ClothProxyMeshList!
+            var clothBoneSet = new HashSet<int>();
+            if (skeleton != null && GodotObject.IsInstanceValid(skeleton))
+            {
+                int bCnt = skeleton.GetBoneCount();
+                for (int b = 0; b < bCnt; b++)
+                {
+                    if (skeleton.GetBoneName(b).Contains("$cloth", StringComparison.OrdinalIgnoreCase))
+                        clothBoneSet.Add(b);
+                }
+            }
+
             foreach (var meshInst in keptCompositeMeshes)
             {
                 if (meshInst == null || !GodotObject.IsInstanceValid(meshInst) || meshInst.Mesh == null || !meshInst.Visible)
@@ -1111,6 +1124,37 @@ namespace DeadlockPlayground.Importer
                         ? arrays[(int)Mesh.ArrayType.Weights].AsFloat32Array()
                         : null;
 
+                    // Extract exact per-vertex cloth_enable$0 weights from the vanilla mesh's $cloth* bone influences
+                    // BEFORE NormalizeAndCapWeights strips $cloth* bones for rigid fallback skinning!
+                    float[] vanillaClothEnable = null;
+                    if (clothBoneSet.Count > 0 && rawBones != null && rawWeights != null && rawBones.Length >= vCount * 4 && rawWeights.Length >= vCount * 4)
+                    {
+                        int stride = (rawBones.Length >= vCount * 8 && rawWeights.Length >= vCount * 8) ? 8 : 4;
+                        float[] tmpCloth = new float[vCount];
+                        bool anyClothVert = false;
+                        for (int vi = 0; vi < vCount; vi++)
+                        {
+                            float cSum = 0f;
+                            int baseOff = vi * stride;
+                            for (int k = 0; k < stride; k++)
+                            {
+                                float w = rawWeights[baseOff + k];
+                                if (w <= 0.0001f) continue;
+                                int bi = rawBones[baseOff + k];
+                                int skIdx = bindToSkelMap.TryGetValue(bi, out int mapped) ? mapped : bi;
+                                if (clothBoneSet.Contains(skIdx))
+                                    cSum += w;
+                            }
+                            if (cSum > 0.001f)
+                            {
+                                tmpCloth[vi] = Math.Clamp(cSum, 0f, 1f);
+                                anyClothVert = true;
+                            }
+                        }
+                        if (anyClothVert)
+                            vanillaClothEnable = tmpCloth;
+                    }
+
                     int[] cappedBones = new int[vCount * 4];
                     float[] cappedWeights = new float[vCount * 4];
                     NormalizeAndCapWeights(
@@ -1118,7 +1162,7 @@ namespace DeadlockPlayground.Importer
                         rawBones,
                         rawWeights,
                         bindToSkelMap,
-                        emptyClothSet,
+                        clothBoneSet,
                         skeleton,
                         bundle.BoneNames.Count,
                         cappedBones,
@@ -1148,7 +1192,8 @@ namespace DeadlockPlayground.Importer
                         VertexColors = rawColors,
                         Indices = rawIndices,
                         BoneIndices = cappedBones,
-                        BoneWeights = cappedWeights
+                        BoneWeights = cappedWeights,
+                        ClothEnableWeights = vanillaClothEnable
                     });
                 }
             }
@@ -1808,13 +1853,21 @@ namespace DeadlockPlayground.Importer
                     Directory.CreateDirectory(contentMatDir);
 
                     // 1. Decompile vanilla hero .vmdl_c via ValveResourceFormat.IO.ModelExtract
-                    progress?.Report(new ExportProgressReport(0.30f, $"[INFO] Extracting authentic ModelDoc template from vanilla '{vmdlRel}_c' via ValveResourceFormat..."));
-                    var (decompiledVmdlText, extractedSubfiles, vrfBones) = DecompileVanillaHeroVmdl(bundle, vmdlRel + "_c", modelFolderRel, reconstructSoftbody: false);
+                    // Preserve vanilla Softbody & ClothProxyMeshList whenever any vanilla hero clothing/body mesh is kept
+                    // (e.g. adding an accessory like a hat onto Warden while keeping his coat/body) so vanilla cloth physics stay alive!
+                    bool preserveVanillaCloth = bundle.HasExplicitKeptVanillaFilter &&
+                        (bundle.AllowedKeptVanillaDmxNames.Count > 0 || bundle.PreservedVanillaSubmeshes.Count > 0);
+                    progress?.Report(new ExportProgressReport(0.30f, $"[INFO] Extracting authentic ModelDoc template from vanilla '{vmdlRel}_c' via ValveResourceFormat{(preserveVanillaCloth ? " (preserving vanilla cloth/softbody)" : "")}..."));
+                    var (decompiledVmdlText, extractedSubfiles, vrfBones) = DecompileVanillaHeroVmdl(bundle, vmdlRel + "_c", modelFolderRel, reconstructSoftbody: preserveVanillaCloth);
 
                     // Write physics hull/mesh .dmx subfiles, cloth proxies (when enabled), and non-replaced weapon/prop .dmx subfiles into contentModelDir
                     var writtenSubfileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                     bool customReplacesWeapon = bundle.Submeshes.Any(sm => IsWeaponReplacementSubmesh(sm));
-                    var allowedStandaloneDmxLeafs = ResolveAllowedStandaloneDmxLeafs(decompiledVmdlText, bundle, customReplacesWeapon);
+                    var (allowedStandaloneDmxLeafs, allowedStandaloneRenderMeshNames) =
+                        ResolveAllowedStandaloneDmxLeafs(decompiledVmdlText, bundle, customReplacesWeapon);
+                    var referencedClothProxyLeafs = preserveVanillaCloth
+                        ? ResolveClothProxyDmxLeafs(decompiledVmdlText)
+                        : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
                     foreach (var (subFileName, subBytes) in extractedSubfiles)
                     {
@@ -1824,7 +1877,11 @@ namespace DeadlockPlayground.Importer
                         string stem = Path.GetFileNameWithoutExtension(leafName).TrimStart('_');
 
                         bool isPhysicsShape = lowerLeaf.Contains("hull") || lowerLeaf.Contains("phys");
-                        bool isClothProxy = lowerLeaf.Contains("cloth_proxy") && allowedStandaloneDmxLeafs.Count > 0;
+                        bool isClothProxy = preserveVanillaCloth && (
+                            referencedClothProxyLeafs.Contains(leafName) ||
+                            lowerLeaf.Contains("cloth_proxy") ||
+                            lowerLeaf.Contains("_cloth") ||
+                            lowerLeaf.Contains("cloth_"));
                         bool isWeaponDmx = !lowerLeaf.Contains("_lod") && (
                             allowedStandaloneDmxLeafs.Contains(leafName) ||
                             (bundle.HasExplicitKeptVanillaFilter
@@ -1851,6 +1908,32 @@ namespace DeadlockPlayground.Importer
                     {
                         targetSkeletonBones = ParseSkeletonBonesFromVmdlText(decompiledVmdlText);
                     }
+                    // Strip compiled $cloth_* helper bones from targetSkeletonBones before writing custom SMDs:
+                    // resourcecompiler.exe generates $cloth_m0p* dynamically from ClothProxyMeshFile, so emitting
+                    // them statically in custom SMDs duplicates all $cloth bones (e.g. 152 -> 304 on Warden).
+                    if (preserveVanillaCloth && targetSkeletonBones != null && targetSkeletonBones.Any(b => b.Name.Contains("$cloth", StringComparison.OrdinalIgnoreCase)))
+                    {
+                        var oldToNew = new Dictionary<int, int>();
+                        var filtered = new List<VmdlSkeletonBone>(targetSkeletonBones.Count);
+                        foreach (var b in targetSkeletonBones)
+                        {
+                            if (b.Name.Contains("$cloth", StringComparison.OrdinalIgnoreCase)) continue;
+                            int newIdx = filtered.Count;
+                            oldToNew[b.Index] = newIdx;
+                            filtered.Add(new VmdlSkeletonBone
+                            {
+                                Index = newIdx,
+                                Name = b.Name,
+                                ParentIndex = b.ParentIndex >= 0 && oldToNew.TryGetValue(b.ParentIndex, out int mappedParent) ? mappedParent : -1,
+                                Origin = b.Origin,
+                                AnglesDeg = b.AnglesDeg,
+                                ParentRot = b.ParentRot,
+                                HasParentRot = b.HasParentRot
+                            });
+                        }
+                        targetSkeletonBones = filtered;
+                    }
+
                     EnsureClothChainLeafTipBonesInBundle(bundle);
                     MergePreservedCustomBonesIntoSkeleton(bundle, targetSkeletonBones);
                     ExtendShortLeafClothBonesInBundle(bundle, targetSkeletonBones);
@@ -1859,13 +1942,20 @@ namespace DeadlockPlayground.Importer
 
                     // 2. Group custom submeshes into body vs accessory groups and write Source 2 bind-pose SMD(s)
                     string primaryBodyMeshName = DetectPrimaryBodyGroupMeshName(decompiledVmdlText, modelBaseName);
-                    bool primaryBodyKeptInVanillaDmx = writtenSubfileNames.Any(leaf =>
-                    {
-                        string stem = Path.GetFileNameWithoutExtension(leaf).TrimStart('_');
-                        return stem.Equals(primaryBodyMeshName.TrimStart('_'), StringComparison.OrdinalIgnoreCase) &&
-                               (bundle.AllowedKeptVanillaDmxNames.Contains(primaryBodyMeshName) ||
-                                bundle.AllowedKeptVanillaDmxNames.Contains(stem));
-                    });
+                    string cleanPrimaryBody = primaryBodyMeshName.TrimStart('_');
+                    bool primaryBodyKeptInVanillaDmx =
+                        allowedStandaloneRenderMeshNames.Contains(primaryBodyMeshName) ||
+                        allowedStandaloneRenderMeshNames.Contains(cleanPrimaryBody) ||
+                        writtenSubfileNames.Any(leaf =>
+                        {
+                            string stem = Path.GetFileNameWithoutExtension(leaf).TrimStart('_');
+                            bool nameMatches = stem.Equals(cleanPrimaryBody, StringComparison.OrdinalIgnoreCase) ||
+                                               stem.Equals($"{modelBaseName}_{cleanPrimaryBody}", StringComparison.OrdinalIgnoreCase);
+                            return nameMatches &&
+                                   (bundle.AllowedKeptVanillaDmxNames.Contains(primaryBodyMeshName) ||
+                                    bundle.AllowedKeptVanillaDmxNames.Contains(cleanPrimaryBody) ||
+                                    bundle.AllowedKeptVanillaDmxNames.Contains(stem));
+                        });
                     string customSmdMeshName = primaryBodyKeptInVanillaDmx
                         ? $"{modelBaseName}_custom_accessories"
                         : primaryBodyMeshName;
@@ -2644,22 +2734,23 @@ namespace DeadlockPlayground.Importer
                    name.Contains("bow") || name.Contains("katana");
         }
 
-        private static HashSet<string> ResolveAllowedStandaloneDmxLeafs(
+        private static (HashSet<string> LeafSet, HashSet<string> RenderMeshNames) ResolveAllowedStandaloneDmxLeafs(
             string decompiledVmdlText,
             CustomModelExportBundle bundle,
             bool customReplacesWeapon)
         {
             var leafSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (string.IsNullOrEmpty(decompiledVmdlText)) return leafSet;
+            var rmNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(decompiledVmdlText)) return (leafSet, rmNames);
 
             var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
             string origRenderMeshBlock = blocks.FirstOrDefault(b => b.ClassName == "RenderMeshList").BlockText;
-            if (string.IsNullOrEmpty(origRenderMeshBlock)) return leafSet;
+            if (string.IsNullOrEmpty(origRenderMeshBlock)) return (leafSet, rmNames);
 
             int chIdx = IndexOfChildrenArrayOutsideQuotes(origRenderMeshBlock);
             int ob = chIdx >= 0 ? origRenderMeshBlock.IndexOf('[', chIdx) : -1;
             int cb = ob >= 0 ? FindMatchingBracket(origRenderMeshBlock, ob, '[', ']') : -1;
-            if (cb <= ob) return leafSet;
+            if (cb <= ob) return (leafSet, rmNames);
 
             foreach (var rmObj in SplitTopLevelKvObjects(origRenderMeshBlock.Substring(ob + 1, cb - ob - 1)))
             {
@@ -2683,7 +2774,42 @@ namespace DeadlockPlayground.Importer
                         rmName.Contains("weapon", StringComparison.OrdinalIgnoreCase)));
 
                 if (keep)
+                {
                     leafSet.Add(leaf);
+                    rmNames.Add(rmName);
+                    if (!string.IsNullOrEmpty(cleanRm)) rmNames.Add(cleanRm);
+                }
+            }
+            return (leafSet, rmNames);
+        }
+
+        /// <summary>
+        /// Extracts all exact .dmx leaf filenames referenced inside any ClothProxyMeshList block
+        /// of the decompiled vanilla .vmdl so every hero's cloth proxies are staged regardless of naming.
+        /// </summary>
+        private static HashSet<string> ResolveClothProxyDmxLeafs(string decompiledVmdlText)
+        {
+            var leafSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(decompiledVmdlText)) return leafSet;
+
+            var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
+            foreach (var (cls, blockText) in blocks)
+            {
+                if (cls != "ClothProxyMeshList" || string.IsNullOrEmpty(blockText)) continue;
+                int chIdx = IndexOfChildrenArrayOutsideQuotes(blockText);
+                int ob = chIdx >= 0 ? blockText.IndexOf('[', chIdx) : -1;
+                int cb = ob >= 0 ? FindMatchingBracket(blockText, ob, '[', ']') : -1;
+                if (cb <= ob) continue;
+
+                foreach (var cpObj in SplitTopLevelKvObjects(blockText.Substring(ob + 1, cb - ob - 1)))
+                {
+                    string cpFile = ExtractKvStringProperty(cpObj, "filename");
+                    if (!string.IsNullOrEmpty(cpFile))
+                    {
+                        string leaf = Path.GetFileName(cpFile);
+                        if (!string.IsNullOrEmpty(leaf)) leafSet.Add(leaf);
+                    }
+                }
             }
             return leafSet;
         }
@@ -3039,7 +3165,9 @@ namespace DeadlockPlayground.Importer
 
                     if (cls == "ClothProxyMeshList" && hasCustomClothProxyFile)
                     {
-                        string patchedProxyList = PatchClothProxyMeshListBlock(blockText, customClothProxyRelPath, keepVanillaEntries: customRenderMeshes.Count > 1 || preservedWeaponEntries.Count > 0);
+                        bool keepVanillaCloth = customRenderMeshes.Count > 1 || preservedWeaponEntries.Count > 0 ||
+                            (bundle.HasExplicitKeptVanillaFilter && (bundle.AllowedKeptVanillaDmxNames.Count > 0 || bundle.PreservedVanillaSubmeshes.Count > 0));
+                        string patchedProxyList = PatchClothProxyMeshListBlock(blockText, customClothProxyRelPath, keepVanillaEntries: keepVanillaCloth);
                         outSb.AppendLine("\t\t\t" + patchedProxyList.TrimStart() + ",");
                         wroteClothProxyMeshList = true;
                         continue;

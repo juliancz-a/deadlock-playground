@@ -371,12 +371,16 @@ namespace DeadlockPlayground.Importer
                     try
                     {
                         var fbxDoc = new FbxDocument();
+                        // Only pass BasePath when loading from a Godot res:// path; passing an external OS path
+                        // makes FbxDocument call ResourceLoader.load() on raw .png files and spam C++ "No loader found"
+                        // errors, while our own FbxTextureManifestParser + Image.LoadFromFile loads them cleanly right after.
+                        string fbxBasePath = filePath.StartsWith("res://", StringComparison.OrdinalIgnoreCase) ? baseDir : "";
                         var fbxState = new FbxState
                         {
                             HandleBinaryImageMode = GltfState.HandleBinaryImageModeEnum.EmbedAsUncompressed,
-                            BasePath = baseDir
+                            BasePath = fbxBasePath
                         };
-                        if (fbxDoc.AppendFromFile(filePath, fbxState, 0, baseDir) == Error.Ok)
+                        if (fbxDoc.AppendFromFile(filePath, fbxState, 0, fbxBasePath) == Error.Ok)
                         {
                             importedScene = fbxDoc.GenerateScene(fbxState);
                         }
@@ -470,7 +474,52 @@ namespace DeadlockPlayground.Importer
             }
 
             SanitizeImportedModelMaterials(sceneRoot);
+            RecenterFarOffOriginStaticScene(sceneRoot);
             return sceneRoot;
+        }
+
+        /// <summary>
+        /// Recenters unrigged static models (e.g. Sketchfab/Maya/FBX props exported meters away from world origin,
+        /// such as a bear trap node translated to X = -15m) so their local pivot sits cleanly at the center-bottom
+        /// of their geometry. Prevents Auto-Fit from hitting position spinbox clamps or orbiting/flying away on
+        /// rotate/scale. Leaves rigged skeletons and normal near-origin models completely untouched.
+        /// </summary>
+        public static void RecenterFarOffOriginStaticScene(Node3D sceneRoot)
+        {
+            if (sceneRoot == null || !GodotObject.IsInstanceValid(sceneRoot)) return;
+            if (FindSkeleton(sceneRoot) != null) return;
+
+            var (minV, maxV, valid) = ComputePristineModelBounds(sceneRoot);
+            if (!valid) return;
+
+            Vector3 size = maxV - minV;
+            Vector3 center = (minV + maxV) * 0.5f;
+            float maxDim = MathF.Max(0.01f, MathF.Max(size.X, MathF.Max(size.Y, size.Z)));
+            float horizDist = MathF.Sqrt(center.X * center.X + center.Z * center.Z);
+            float verticalClearance = minV.Y > 0f ? minV.Y : (maxV.Y < 0f ? -maxV.Y : 0f);
+
+            bool farOffOrigin = horizDist > MathF.Max(2.5f, maxDim * 2.0f) ||
+                                verticalClearance > MathF.Max(3.0f, maxDim * 2.5f);
+            if (!farOffOrigin) return;
+
+            Vector3 offset = new Vector3(-center.X, -minV.Y, -center.Z);
+            bool shiftedAny = false;
+            foreach (Node child in sceneRoot.GetChildren())
+            {
+                if (child is Node3D child3D)
+                {
+                    Transform3D t = child3D.Transform;
+                    t.Origin += offset;
+                    child3D.Transform = t;
+                    shiftedAny = true;
+                }
+            }
+
+            if (shiftedAny)
+            {
+                sceneRoot.SetMeta("RecenteredOffOriginOffset", offset);
+                GD.Print($"[CustomModelAutoRigger] Recentered far-off-origin static model by ({offset.X:F2}, {offset.Y:F2}, {offset.Z:F2})m (was {horizDist:F2}m off XZ origin, size={size.X:F2}x{size.Y:F2}x{size.Z:F2}m).");
+            }
         }
 
         /// <summary>

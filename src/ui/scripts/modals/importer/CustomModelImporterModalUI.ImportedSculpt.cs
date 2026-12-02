@@ -405,17 +405,13 @@ namespace DeadlockPlayground.UI
 
             topRow.AddChild(CreateViewportHudSeparator());
 
-            _btnHudSculptModeBrush = CreateHudIconButton("res://assets/at-icons/brush.svg", "Sculpt Mode — Freeform 3D brushes (Grab, Inflate, Shrink, Smooth, Erase)", toggle: true, pressed: true, size: 68, iconPx: 14, text: "Sculpt");
+            _btnHudSculptModeBrush = CreateHudIconButton("res://assets/at-icons/brush.svg", "Sculpt Mode — Freeform 3D brushes (Grab, Inflate, Shrink, Smooth, Erase)", toggle: true, pressed: true, size: 74, iconPx: 15, text: "Sculpt");
             _btnHudSculptModeBrush.Pressed += () => SetSculptSubMode(faceEdit: false);
             topRow.AddChild(_btnHudSculptModeBrush);
 
-            _btnHudSculptModeFaces = CreateHudIconButton("res://assets/at-icons/face.svg", "Edit Mode — Select faces or open rims, then Move (G), Scale (S), Extrude (E), Fill (F), Graft, Flip, or Delete (X)", toggle: true, pressed: false, size: 58, iconPx: 14, text: "Edit");
+            _btnHudSculptModeFaces = CreateHudIconButton("res://assets/at-icons/face.svg", "Edit Mode — Select faces or open rims, then Move (G), Scale (S), Extrude (E), Fill (F), Graft, Flip, Cut (X), Keep Only, or Restore Cuts", toggle: true, pressed: false, size: 64, iconPx: 15, text: "Edit");
             _btnHudSculptModeFaces.Pressed += () => SetSculptSubMode(faceEdit: true);
             topRow.AddChild(_btnHudSculptModeFaces);
-
-            _btnHudSculptModeCut = CreateHudIconButton("res://assets/at-icons/scissors.svg", "Cut Mode — Delete, isolate, or restore triangles (with Bone Region & Restore tools)", toggle: true, pressed: false, size: 56, iconPx: 14, text: "Cut");
-            _btnHudSculptModeCut.Pressed += SwitchFromSculptToMeshCutMode;
-            topRow.AddChild(_btnHudSculptModeCut);
 
             topRow.AddChild(CreateViewportHudSeparator());
 
@@ -426,7 +422,9 @@ namespace DeadlockPlayground.UI
             _btnHudHeroVisCycle = CreateHudIconButton("res://assets/at-icons/ghost.svg", "Reference Hero Visibility: Ghost (click or press H to cycle Ghost / Show / Hide)");
             _btnHudHeroVisCycle.Pressed += () =>
             {
+                if (_isEditingVanillaTarget || _workflowIntent == ImportWorkflowIntent.VanillaMeshEdit) return;
                 SetPinEditHeroVisMode((_pinEditHeroVisMode + 1) % 3);
+                ApplyImpSculptIsolationVisibility();
                 SyncImportedSculptViewportHud();
             };
             topRow.AddChild(_btnHudHeroVisCycle);
@@ -591,9 +589,19 @@ namespace DeadlockPlayground.UI
             btnFlip.Pressed += () => ExecuteContextualMeshAction(MeshExpansionOpKind.FlipNormals);
             _boxHudFaceTools.AddChild(btnFlip);
 
-            var btnDelFaces = CreateHudIconButton("res://assets/at-icons/trash_can.svg", "Delete / Cut Selected Faces (X / Del) — Non-destructive triangle cut (undoable)", size: 32, iconPx: 17);
+            _boxHudFaceTools.AddChild(new HSeparator());
+
+            var btnDelFaces = CreateHudIconButton("res://assets/at-icons/scissors.svg", "Cut Selected Faces (X / Del) — Non-destructively remove selected faces (undoable)", size: 32, iconPx: 17);
             btnDelFaces.Pressed += DeleteSelectedFacesInEditMode;
             _boxHudFaceTools.AddChild(btnDelFaces);
+
+            var btnKeepOnlyFaces = CreateHudIconButton("res://assets/at-icons/target.svg", "Keep Only Selected (Crop) — Remove everything except the selected faces (undoable)", size: 32, iconPx: 17);
+            btnKeepOnlyFaces.Pressed += KeepOnlySelectedFacesInEditMode;
+            _boxHudFaceTools.AddChild(btnKeepOnlyFaces);
+
+            var btnRestoreCuts = CreateHudIconButton("res://assets/at-icons/arrow_counterclockwise.svg", "Restore All Cut Faces — Unhide all cut triangles on this target (undoable)", size: 32, iconPx: 17);
+            btnRestoreCuts.Pressed += RestoreCutFacesInEditMode;
+            _boxHudFaceTools.AddChild(btnRestoreCuts);
 
             railRoot.AddChild(_boxHudFaceTools);
 
@@ -1038,7 +1046,10 @@ namespace DeadlockPlayground.UI
             if (_isFaceEditSubMode == faceEdit) return;
             CancelFaceEditTransform(restore: true);
             _isFaceEditSubMode = faceEdit;
-            if (!faceEdit) ClearFaceEditSelection(refreshVisual: false);
+            if (faceEdit)
+                UpdateBrushRingVisual(Vector3.Zero, Vector3.Up, 0.05f, false);
+            else
+                ClearFaceEditSelection(refreshVisual: false);
             RefreshFaceEditOverlay3D();
             SyncImportedSculptViewportHud();
             SetBottomStatus(faceEdit
@@ -1096,16 +1107,21 @@ namespace DeadlockPlayground.UI
 
             if (_btnHudHeroVisCycle != null)
             {
-                string hvIcon = _pinEditHeroVisMode switch
+                bool showHeroVisBtn = !_isEditingVanillaTarget && _workflowIntent != ImportWorkflowIntent.VanillaMeshEdit;
+                _btnHudHeroVisCycle.Visible = showHeroVisBtn;
+                if (showHeroVisBtn)
                 {
-                    0 => "res://assets/at-icons/eye.svg",
-                    1 => "res://assets/at-icons/ghost.svg",
-                    _ => "res://assets/at-icons/eye_closed.svg"
-                };
-                string hvName = _pinEditHeroVisMode switch { 0 => "Show", 1 => "Ghost", _ => "Hide" };
-                SetButtonIcon(_btnHudHeroVisCycle, hvIcon, 16);
-                _btnHudHeroVisCycle.TooltipText = $"Reference Hero Visibility: {hvName} (click or press H to cycle)";
-                ApplyHudSubtleToggleVisual(_btnHudHeroVisCycle, _pinEditHeroVisMode != 2);
+                    string hvIcon = _pinEditHeroVisMode switch
+                    {
+                        0 => "res://assets/at-icons/eye.svg",
+                        1 => "res://assets/at-icons/ghost.svg",
+                        _ => "res://assets/at-icons/eye_closed.svg"
+                    };
+                    string hvName = _pinEditHeroVisMode switch { 0 => "Show", 1 => "Ghost", _ => "Hide" };
+                    SetButtonIcon(_btnHudHeroVisCycle, hvIcon, 16);
+                    _btnHudHeroVisCycle.TooltipText = $"Reference Hero Visibility: {hvName} (click or press H to cycle)";
+                    ApplyHudSubtleToggleVisual(_btnHudHeroVisCycle, _pinEditHeroVisMode != 2);
+                }
             }
         }
 
@@ -1362,11 +1378,15 @@ namespace DeadlockPlayground.UI
                     _targetRigPrefix);
             }
             _impSculptOriginalMeshRestore = CustomModelAutoRigger.ApplyImportedMeshSculptToScene(_previewModelInstance, opts);
+            var previewImpMeshes = CustomModelAutoRigger.CollectMeshes(_previewModelInstance);
+            foreach (var pm in previewImpMeshes)
+            {
+                if (pm != null && GodotObject.IsInstanceValid(pm) && pm.HasMeta("OriginalPreCutMesh"))
+                    pm.RemoveMeta("OriginalPreCutMesh");
+            }
             if (_importedMeshCutMasks.Count > 0)
             {
-                CustomModelAutoRigger.ApplyImportedMeshCutMasks(
-                    CustomModelAutoRigger.CollectMeshes(_previewModelInstance),
-                    _importedMeshCutMasks);
+                CustomModelAutoRigger.ApplyImportedMeshCutMasks(previewImpMeshes, _importedMeshCutMasks);
             }
             ApplyImpSculptIsolationVisibility();
             RebuildImportedSculptCaches();
@@ -2396,25 +2416,18 @@ namespace DeadlockPlayground.UI
                         }
 
                         var liveMesh = new ArrayMesh();
-                        for (int s = 0; s < c.DisplayMi.Mesh.GetSurfaceCount(); s++)
+                        int origSurfCount = c.DisplayMi.Mesh.GetSurfaceCount();
+                        for (int s = 0; s < origSurfCount; s++)
                         {
                             var sArr = s == targetSurf ? arrays : c.DisplayMi.Mesh.SurfaceGetArrays(s);
                             var sMat = c.DisplayMi.Mesh.SurfaceGetMaterial(s);
-                            Mesh.ArrayFormat sFmt = default;
-                            if (sArr != null && sArr.Count > (int)Mesh.ArrayType.Bones &&
-                                sArr[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil &&
-                                sArr[(int)Mesh.ArrayType.Vertex].VariantType != Variant.Type.Nil)
-                            {
-                                var sbArr = sArr[(int)Mesh.ArrayType.Bones].AsInt32Array();
-                                var svArr = sArr[(int)Mesh.ArrayType.Vertex].AsVector3Array();
-                                if (sbArr != null && svArr != null && svArr.Length > 0 && sbArr.Length == svArr.Length * 8)
-                                    sFmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
-                            }
+                            Mesh.ArrayFormat sFmt = CustomModelAutoRigger.SanitizeSurfaceArraysForRebuild(sArr);
                             liveMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, sArr, null, null, sFmt);
                             if (sMat != null && liveMesh.GetSurfaceCount() > 0)
                                 liveMesh.SurfaceSetMaterial(liveMesh.GetSurfaceCount() - 1, sMat);
                         }
-                        c.DisplayMi.Mesh = liveMesh;
+                        if (liveMesh.GetSurfaceCount() == origSurfCount)
+                            c.DisplayMi.Mesh = liveMesh;
                     }
                 }
             }

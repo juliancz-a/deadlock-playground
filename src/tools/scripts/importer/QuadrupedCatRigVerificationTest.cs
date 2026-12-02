@@ -40,13 +40,44 @@ namespace DeadlockPlayground.Tools
                     return;
                 }
 
-                var vpkLoader = new VpkLoaderTest();
+                var vpkLoader = new VpkLoaderTest { Name = "VpkLoaderTest" };
                 Root.AddChild(vpkLoader);
                 await ToSignal(this, SceneTree.SignalName.ProcessFrame);
 
                 var calicoEntry = DeadlockHeroCatalog.ResolveHero("nano") ?? DeadlockHeroCatalog.ResolveHero("calico");
                 Node3D calicoNode = await vpkLoader.LoadHeroModelAsync(calicoEntry);
                 Skeleton3D heroSkel = CustomModelAutoRigger.FindSkeleton(calicoNode);
+
+                // Simulate studio HeroMeshHierarchy.ScanHero before importing (creates GeneratedSubmeshes on multi-surface meshes!)
+                var hierarchy = new DeadlockPlayground.Painter.HeroMeshHierarchy { Name = "HeroMeshHierarchy" };
+                Root.AddChild(hierarchy);
+                hierarchy.ScanHero(calicoNode);
+
+                var origMeshes = CustomModelAutoRigger.CollectOriginalHeroMeshes(calicoNode);
+                GD.Print($"[Calico Diag] CollectOriginalHeroMeshes count={origMeshes.Count}:");
+                foreach (var m in origMeshes)
+                {
+                    int sc = m.Mesh?.GetSurfaceCount() ?? 0;
+                    bool hasGen = m.HasMeta("GeneratedSubmeshes");
+                    GD.Print($"  - '{m.Name}' visible={m.Visible} surfs={sc} hasGen={hasGen}");
+                }
+                var subRigKeys = CustomModelAutoRigger.CollectHeroMeshKeysForSubRig(calicoNode, heroSkel, "cat_");
+                GD.Print($"[Calico Diag] CollectHeroMeshKeysForSubRig('cat_') count={subRigKeys.Count}: [{string.Join(", ", subRigKeys)}]");
+                Check(subRigKeys.Count == 1 && subRigKeys[0].Contains("cat", StringComparison.OrdinalIgnoreCase),
+                    $"CollectHeroMeshKeysForSubRig('cat_') isolates ONLY Ava mesh (got [{string.Join(", ", subRigKeys)}])");
+
+                // Also verify CollectHeroMeshKeysForSubRig works when the hero clone is parented inside an unnamed @SubViewport (importer modal preview!)
+                var unnamedUiWrap = new VBoxContainer(); // Godot auto-names "@VBoxContainer@..."
+                var unnamedSubVp = new SubViewport();    // Godot auto-names "@SubViewport@..."
+                Root.AddChild(unnamedUiWrap);
+                unnamedUiWrap.AddChild(unnamedSubVp);
+                var previewClone = calicoNode.Duplicate() as Node3D;
+                unnamedSubVp.AddChild(previewClone);
+                var previewSkel = CustomModelAutoRigger.FindSkeleton(previewClone);
+                var previewSubRigKeys = CustomModelAutoRigger.CollectHeroMeshKeysForSubRig(previewClone, previewSkel, "cat_");
+                Check(previewSubRigKeys.Count == 1 && previewSubRigKeys[0].Contains("cat", StringComparison.OrdinalIgnoreCase),
+                    $"CollectHeroMeshKeysForSubRig works inside unnamed modal @SubViewport (got [{string.Join(", ", previewSubRigKeys)}])");
+                unnamedUiWrap.QueueFree();
 
                 Node3D catScene = CustomModelAutoRigger.LoadAndSanitize3DModelScene(catPath);
                 Skeleton3D srcSkel = CustomModelAutoRigger.FindSkeleton(catScene);
@@ -109,12 +140,39 @@ namespace DeadlockPlayground.Tools
                     AutoSnapLegsToHero = true,  // Back Legs
                     AutoSnapHeadToHero = true,  // Spine/Neck/Head
                     AutoSnapTailToHero = true,  // Tail
-                    IsPreviewOnly = true
+                    ExplicitReplacedTargets = subRigKeys,
+                    IsPreviewOnly = false
                 };
 
                 var rigResult = CustomModelAutoRigger.RigAndBind(catScene, calicoNode, opts);
                 Check(rigResult != null && rigResult.Success && rigResult.CustomSubmeshes.Count > 0,
                     $"RigAndBind(cat_rigged.glb -> Calico cat_*) succeeded ({rigResult?.CustomSubmeshes?.Count ?? 0} mesh(es), err='{rigResult?.ErrorMessage}')");
+
+                hierarchy.ScanHero(calicoNode);
+                int visibleCalicoSurfs = 0;
+                int hiddenCatSurfs = 0;
+                foreach (var m in CustomModelAutoRigger.CollectOriginalHeroMeshes(calicoNode))
+                {
+                    if (m.HasMeta("GeneratedSubmeshes"))
+                    {
+                        foreach (var gv in m.GetMeta("GeneratedSubmeshes").AsGodotArray())
+                        {
+                            if (gv.AsGodotObject() is MeshInstance3D subMi && GodotObject.IsInstanceValid(subMi))
+                            {
+                                GD.Print($"  [Post-Confirm Sub] '{subMi.Name}' visible={subMi.Visible} hiddenMeta={subMi.HasMeta("UserHiddenByCustomModel")}");
+                                if (subMi.Visible) visibleCalicoSurfs++;
+                                else hiddenCatSurfs++;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        GD.Print($"  [Post-Confirm Mesh] '{m.Name}' visible={m.Visible} hiddenMeta={m.HasMeta("UserHiddenByCustomModel")}");
+                        if (m.Visible) visibleCalicoSurfs++;
+                        else hiddenCatSurfs++;
+                    }
+                }
+                Check(visibleCalicoSurfs > 0, $"Original Calico surfaces remain visible after cat confirm (visible={visibleCalicoSurfs}, hidden={hiddenCatSurfs})");
 
                 if (rigResult != null && rigResult.Success && rigResult.CustomSubmeshes.Count > 0)
                 {

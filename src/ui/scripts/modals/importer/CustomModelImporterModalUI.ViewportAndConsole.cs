@@ -637,9 +637,16 @@ namespace DeadlockPlayground.UI
             var (heroMin, heroMax, heroOk) = _previewHeroClone != null
                 ? CustomModelAutoRigger.ComputeAuthenticHeroBounds(_previewHeroClone)
                 : (Vector3.Zero, new Vector3(0, 2.0f, 0), false);
+            bool isSmallProp = IsSmallOrNonHumanoidTarget(heroMin, heroMax, heroOk);
+            Vector3 heroSize = heroOk ? (heroMax - heroMin) : new Vector3(0.8f, 2.0f, 0.8f);
+            float heroMaxDim = MathF.Max(0.15f, MathF.Max(heroSize.X, MathF.Max(heroSize.Y, heroSize.Z)));
             float h = heroOk ? MathF.Max(1.0f, heroMax.Y - MathF.Min(0f, heroMin.Y)) : 2.2f;
-            _orbitTarget = new Vector3(0f, heroOk ? (heroMin.Y + heroMax.Y) * 0.5f : 1.0f, 0f);
-            _orbitDist = Mathf.Max(h * 1.55f, 2.2f);
+            _orbitTarget = heroOk
+                ? new Vector3((heroMin.X + heroMax.X) * 0.5f, (heroMin.Y + heroMax.Y) * 0.5f, (heroMin.Z + heroMax.Z) * 0.5f)
+                : new Vector3(0f, 1.0f, 0f);
+            _orbitDist = isSmallProp
+                ? Mathf.Max(heroMaxDim * 1.9f, 0.55f)
+                : Mathf.Max(h * 1.55f, 2.2f);
 
             switch (preset)
             {

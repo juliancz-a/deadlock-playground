@@ -217,7 +217,7 @@ namespace DeadlockPlayground.Importer
             };
         }
 
-        private static void ApplyReplacementMode(Node3D heroNode, List<MeshInstance3D> customMeshes, RiggingOptions options, Node3D slotContainer = null)
+        public static void ApplyReplacementMode(Node3D heroNode, List<MeshInstance3D> customMeshes, RiggingOptions options, Node3D slotContainer = null)
         {
             // In preview mode inside modal, NEVER hide ghost reference mannequin meshes!
             if (options.IsPreviewOnly) return;
@@ -1514,17 +1514,11 @@ namespace DeadlockPlayground.Importer
                 {
                     var arrays = pristineMesh.SurfaceGetArrays(s);
                     Material surfMat = pristineMesh.SurfaceGetMaterial(s);
-                    Mesh.ArrayFormat fmt = default;
                     if (arrays == null || arrays.Count <= (int)Mesh.ArrayType.Vertex) continue;
                     var verts = GetVector3Array(arrays[(int)Mesh.ArrayType.Vertex]);
                     if (verts == null || verts.Length == 0) continue;
 
-                    if (arrays.Count > (int)Mesh.ArrayType.Bones && arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil)
-                    {
-                        var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
-                        if (bArr != null && bArr.Length == verts.Length * 8)
-                            fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
-                    }
+                    Mesh.ArrayFormat fmt = SanitizeSurfaceArraysForRebuild(arrays);
 
                     if (surfMasks[s] != null && surfMasks[s].Count > 0)
                     {

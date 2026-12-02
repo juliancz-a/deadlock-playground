@@ -469,12 +469,17 @@ namespace DeadlockPlayground.UI
                     cardVBox.AddChild(cmBox);
                 }
 
-                // 0b. Custom Accessories & Outfit Part Replacements
+                // 0b. Custom Character Slots, Accessories & Outfit Part Replacements
                 if (hero.Accessories != null && hero.Accessories.Count > 0)
                 {
+                    bool anyCharSlot = hero.Accessories.Any(a =>
+                        a != null && (a.ModelConfig?.IsAdditionalCharacterSlot == true ||
+                                      (a.SlotId?.StartsWith("char_", StringComparison.OrdinalIgnoreCase) ?? false)));
                     cardVBox.AddChild(new Label
                     {
-                        Text = $"• Accessories & Outfit Parts ({hero.Accessories.Count}/{DeadlockPlayground.Importer.CustomModelAutoRigger.MaxAccessorySlots})",
+                        Text = anyCharSlot
+                            ? $"• Character Slots & Accessories ({hero.Accessories.Count}/{DeadlockPlayground.Importer.CustomModelAutoRigger.MaxAccessorySlots})"
+                            : $"• Accessories & Outfit Parts ({hero.Accessories.Count}/{DeadlockPlayground.Importer.CustomModelAutoRigger.MaxAccessorySlots})",
                         ThemeTypeVariation = "HeaderLabel"
                     });
 
@@ -485,11 +490,13 @@ namespace DeadlockPlayground.UI
                         accBox.AddThemeConstantOverride("separation", 10);
                         accBox.AddChild(new Control { CustomMinimumSize = new Vector2(16, 0) });
 
+                        bool isCharSlot = acc.ModelConfig?.IsAdditionalCharacterSlot == true ||
+                                          (acc.SlotId?.StartsWith("char_", StringComparison.OrdinalIgnoreCase) ?? false);
                         bool isReplace = acc.ModelConfig?.Intent == (int)DeadlockPlayground.Importer.CustomModelAutoRigger.AccessoryIntent.ReplacePart
                             || (acc.ModelConfig?.ExplicitReplacedTargets?.Count ?? 0) > 0;
                         accBox.AddChild(new Label
                         {
-                            Text = isReplace ? "[REPLACE PART]" : "[ACCESSORY]",
+                            Text = isCharSlot ? "[CHARACTER SLOT]" : (isReplace ? "[REPLACE PART]" : "[ACCESSORY]"),
                             ThemeTypeVariation = "BadgeLabelInfo",
                             SizeFlagsVertical = SizeFlags.ShrinkCenter
                         });

@@ -1823,7 +1823,7 @@ namespace DeadlockPlayground.UI
                     if (mb.ButtonIndex == MouseButton.WheelUp)
                     {
                         _isGuidedCameraLocked = false;
-                        _orbitDist = Mathf.Max(0.25f, _orbitDist * 0.90f);
+                        _orbitDist = Mathf.Max(0.15f, _orbitDist * 0.90f);
                         UpdateCamera();
                         GetViewport().SetInputAsHandled();
                     }

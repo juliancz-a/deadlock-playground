@@ -17,6 +17,30 @@ namespace DeadlockPlayground.UI
         {
             if (_optRiggingMethod == null) return;
             _optRiggingMethod.Clear();
+
+            if (IsNonHumanoidExtraModelTarget())
+            {
+                int targetBones = _previewHeroSkeleton?.GetBoneCount() ?? 0;
+                if (hasRig && targetBones > 0)
+                {
+                    _optRiggingMethod.AddItem("Keep Existing Rig (Prop Bone Remap)", (int)CustomModelAutoRigger.RiggingMethod.PreRiggedSkeletonRemap);
+                }
+                if (targetBones >= 2)
+                {
+                    _optRiggingMethod.AddItem($"Prop Auto-Rig — Vanilla Surface Transfer ({targetBones} Bones)", (int)CustomModelAutoRigger.RiggingMethod.KnnSurfaceProjection);
+                    _optRiggingMethod.AddItem("Rigid Bone Attachment (Single Bone / Static)", (int)CustomModelAutoRigger.RiggingMethod.RigidSingleBone);
+                }
+                else
+                {
+                    _optRiggingMethod.AddItem(targetBones == 0 ? "Static Extra Model (No Skeleton)" : "Rigid Bone Attachment (Single Bone)", (int)CustomModelAutoRigger.RiggingMethod.RigidSingleBone);
+                    if (targetBones > 0)
+                        _optRiggingMethod.AddItem("Prop Auto-Rig — Vanilla Surface Transfer", (int)CustomModelAutoRigger.RiggingMethod.KnnSurfaceProjection);
+                }
+                _optRiggingMethod.Select(0);
+                RefreshMethodCards(hasRig);
+                return;
+            }
+
             if (hasRig)
             {
                 _optRiggingMethod.AddItem("Skeleton Bone Remap (Recommended — Preserves Rig)", (int)CustomModelAutoRigger.RiggingMethod.PreRiggedSkeletonRemap);
@@ -200,7 +224,7 @@ namespace DeadlockPlayground.UI
                 _tab2SubView = 0;
                 SyncPartialBodyUiState();
             }
-            else if (method == CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig)
+            else if (method == CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig && !IsNonHumanoidExtraModelTarget())
             {
                 if (!_userMovedLandmarkPins && (_referenceRig == null || _referenceRig.Joints.Count == 0))
                 {
@@ -1500,6 +1524,15 @@ namespace DeadlockPlayground.UI
                         CustomMinimumSize = new Vector2(34, 0),
                         HorizontalAlignment = HorizontalAlignment.Center
                     };
+                    var btnPickBone = new Button
+                    {
+                        Text = "",
+                        ThemeTypeVariation = "ToolbarButton",
+                        IconAlignment = HorizontalAlignment.Center,
+                        CustomMinimumSize = new Vector2(28, 28),
+                        TooltipText = $"Search & pick a source bone for '{rowDisplayLabel}'"
+                    };
+                    SetButtonIcon(btnPickBone, "res://assets/at-icons/magnifying_glass.svg", 14);
                     var btnDisableSlot = new Button
                     {
                         Text = "×",
@@ -1507,6 +1540,7 @@ namespace DeadlockPlayground.UI
                         TooltipText = "Clear / unmap this bone slot (sets it back to [ None / Auto-Collapse ])"
                     };
                     row.AddChild(optBone);
+                    row.AddChild(btnPickBone);
                     row.AddChild(lblRowStatus);
                     row.AddChild(btnDisableSlot);
                     section.BodyBox.AddChild(row);
@@ -1526,6 +1560,46 @@ namespace DeadlockPlayground.UI
                     };
                     section.Rows.Add(entry);
                     _boneRowsByCanonical[remapKey] = entry;
+
+                    btnPickBone.Pressed += () =>
+                    {
+                        string cur = _userBoneRemap.TryGetValue(entry.CanonicalName, out var ex) ? ex : "";
+                        OpenSourceBonePickerPopup(
+                            $"Pick Source Bone → {entry.DisplayLabel}",
+                            cur,
+                            (pickedBone) =>
+                            {
+                                var srcSkelNow = GetValidSourceSkeleton();
+                                if (srcSkelNow == null) return;
+                                if (string.IsNullOrEmpty(pickedBone))
+                                {
+                                    _userBoneRemap.Remove(entry.CanonicalName);
+                                    _isUpdatingBoneDropdowns = true;
+                                    try
+                                    {
+                                        entry.BoneDropdown.Select(0);
+                                        entry.BoneDropdown.TooltipText = "Unmapped (auto-collapses to parent bone)";
+                                    }
+                                    finally { _isUpdatingBoneDropdowns = false; }
+                                }
+                                else
+                                {
+                                    _userBoneRemap[entry.CanonicalName] = pickedBone;
+                                    _isUpdatingBoneDropdowns = true;
+                                    try
+                                    {
+                                        SelectBoneDropdownBySourceName(entry.BoneDropdown, srcSkelNow, pickedBone);
+                                        entry.BoneDropdown.TooltipText = FormatSourceBoneTooltip(pickedBone, srcSkelNow);
+                                    }
+                                    finally { _isUpdatingBoneDropdowns = false; }
+                                }
+                                UpdateBoneMappingValidationBadges();
+                                RefreshBoneTabDiffSummary();
+                                ApplyBoneMappingFilter();
+                                MarkRemapStaleAndRefresh();
+                            },
+                            allowClear: true);
+                    };
 
                     btnDisableSlot.Pressed += () =>
                     {
@@ -1680,6 +1754,172 @@ namespace DeadlockPlayground.UI
                 RefreshDisabledBonesList();
                 RefreshBoneTabDiffSummary();
             }
+        }
+
+        private PopupPanel _sourceBonePickerPopup;
+        private Label _lblBonePickerTitle;
+        private LineEdit _txtBonePickerSearch;
+        private ItemList _listBonePicker;
+        private Button _btnBonePickerClear;
+        private Action<string> _onBonePickerPicked;
+        private readonly List<(string RawName, string DisplayLabel, string SearchHaystack)> _bonePickerAllItems = new();
+
+        private void OpenSourceBonePickerPopup(string title, string currentBone, Action<string> onPicked, bool allowClear = true)
+        {
+            var srcSkel = GetValidSourceSkeleton();
+            if (srcSkel == null || srcSkel.GetBoneCount() == 0)
+            {
+                SetBottomStatus("No source skeleton bones available to pick.", StatusTone.Warning);
+                return;
+            }
+
+            if (_sourceBonePickerPopup == null || !GodotObject.IsInstanceValid(_sourceBonePickerPopup))
+            {
+                _sourceBonePickerPopup = new PopupPanel
+                {
+                    Size = new Vector2I(440, 460),
+                    ThemeTypeVariation = "ModalPanel"
+                };
+
+                var pad = new MarginContainer();
+                pad.AddThemeConstantOverride("margin_left", 12);
+                pad.AddThemeConstantOverride("margin_right", 12);
+                pad.AddThemeConstantOverride("margin_top", 10);
+                pad.AddThemeConstantOverride("margin_bottom", 10);
+                _sourceBonePickerPopup.AddChild(pad);
+
+                var vbox = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, SizeFlagsVertical = Control.SizeFlags.ExpandFill };
+                vbox.AddThemeConstantOverride("separation", 8);
+                pad.AddChild(vbox);
+
+                _lblBonePickerTitle = new Label { Text = "Search Source Bones", ClipText = true };
+                ImporterStyle.ApplyFontSize(_lblBonePickerTitle, ImporterStyle.FontBody);
+                vbox.AddChild(_lblBonePickerTitle);
+
+                _txtBonePickerSearch = new LineEdit
+                {
+                    PlaceholderText = "Type to filter bones (e.g. sleeve, hair, leg, spine)...",
+                    ClearButtonEnabled = true,
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+                };
+                _txtBonePickerSearch.TextChanged += (_) => RefreshSourceBonePickerList();
+                _txtBonePickerSearch.TextSubmitted += (_) => CommitTopOrSelectedBonePickerItem();
+                vbox.AddChild(_txtBonePickerSearch);
+
+                _listBonePicker = new ItemList
+                {
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                    CustomMinimumSize = new Vector2(0, 310),
+                    AllowReselect = true
+                };
+                _listBonePicker.ItemActivated += (idx) => CommitBonePickerItem((int)idx);
+                vbox.AddChild(_listBonePicker);
+
+                var btnRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+                btnRow.AddThemeConstantOverride("separation", 6);
+
+                _btnBonePickerClear = new Button
+                {
+                    Text = "Clear / Unmap",
+                    ThemeTypeVariation = "ToolbarButton",
+                    CustomMinimumSize = new Vector2(105, 28)
+                };
+                _btnBonePickerClear.Pressed += () =>
+                {
+                    var cb = _onBonePickerPicked;
+                    _sourceBonePickerPopup.Hide();
+                    cb?.Invoke("");
+                };
+                btnRow.AddChild(_btnBonePickerClear);
+
+                var spacer = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+                btnRow.AddChild(spacer);
+
+                var btnCancel = new Button { Text = "Cancel", ThemeTypeVariation = "ToolbarButton", CustomMinimumSize = new Vector2(72, 28) };
+                btnCancel.Pressed += () => _sourceBonePickerPopup.Hide();
+                btnRow.AddChild(btnCancel);
+
+                var btnSelect = new Button { Text = "Select", ThemeTypeVariation = "ImporterPrimaryButton", CustomMinimumSize = new Vector2(80, 28) };
+                btnSelect.Pressed += CommitTopOrSelectedBonePickerItem;
+                btnRow.AddChild(btnSelect);
+
+                vbox.AddChild(btnRow);
+                AddChild(_sourceBonePickerPopup);
+            }
+
+            _onBonePickerPicked = onPicked;
+            _lblBonePickerTitle.Text = title;
+            _btnBonePickerClear.Visible = allowClear;
+
+            _bonePickerAllItems.Clear();
+            int count = srcSkel.GetBoneCount();
+            for (int b = 0; b < count; b++)
+            {
+                string raw = srcSkel.GetBoneName(b);
+                int p = srcSkel.GetBoneParent(b);
+                string parentName = p >= 0 ? srcSkel.GetBoneName(p) : "root";
+                string disp = $"{raw}   [{parentName}]";
+                string hay = $"{raw} {parentName}".ToLowerInvariant();
+                _bonePickerAllItems.Add((raw, disp, hay));
+            }
+
+            _txtBonePickerSearch.Text = "";
+            RefreshSourceBonePickerList(currentBone);
+            _sourceBonePickerPopup.PopupCentered(new Vector2I(460, 480));
+            _txtBonePickerSearch.GrabFocus();
+        }
+
+        private void RefreshSourceBonePickerList(string preselectRaw = null)
+        {
+            if (_listBonePicker == null) return;
+            string q = (_txtBonePickerSearch?.Text ?? "").Trim().ToLowerInvariant();
+            string[] tokens = string.IsNullOrEmpty(q) ? Array.Empty<string>() : q.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+
+            _listBonePicker.Clear();
+            int preIdx = -1;
+            for (int i = 0; i < _bonePickerAllItems.Count; i++)
+            {
+                var item = _bonePickerAllItems[i];
+                bool match = true;
+                for (int t = 0; t < tokens.Length; t++)
+                {
+                    if (!item.SearchHaystack.Contains(tokens[t])) { match = false; break; }
+                }
+                if (!match) continue;
+
+                int idx = _listBonePicker.AddItem(item.DisplayLabel);
+                _listBonePicker.SetItemMetadata(idx, item.RawName);
+                if (!string.IsNullOrEmpty(preselectRaw) && item.RawName.Equals(preselectRaw, StringComparison.OrdinalIgnoreCase))
+                    preIdx = idx;
+            }
+
+            if (preIdx >= 0)
+            {
+                _listBonePicker.Select(preIdx);
+                _listBonePicker.EnsureCurrentIsVisible();
+            }
+            else if (_listBonePicker.ItemCount > 0)
+            {
+                _listBonePicker.Select(0);
+            }
+        }
+
+        private void CommitTopOrSelectedBonePickerItem()
+        {
+            if (_listBonePicker == null || _listBonePicker.ItemCount == 0) return;
+            var sel = _listBonePicker.GetSelectedItems();
+            int idx = (sel != null && sel.Length > 0) ? sel[0] : 0;
+            CommitBonePickerItem(idx);
+        }
+
+        private void CommitBonePickerItem(int idx)
+        {
+            if (_listBonePicker == null || idx < 0 || idx >= _listBonePicker.ItemCount) return;
+            string raw = _listBonePicker.GetItemMetadata(idx).AsString();
+            var cb = _onBonePickerPicked;
+            _sourceBonePickerPopup?.Hide();
+            cb?.Invoke(raw);
         }
 
         private static void SelectBoneDropdownBySourceName(OptionButton optBone, Skeleton3D sourceSkeleton, string sourceBoneName)

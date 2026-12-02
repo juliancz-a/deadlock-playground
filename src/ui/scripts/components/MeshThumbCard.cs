@@ -209,35 +209,34 @@ namespace DeadlockPlayground.UI
                 Text = "Cut",
                 ThemeTypeVariation = "ToolbarButton",
                 CustomMinimumSize = new Vector2(54, 34),
+                Visible = false,
                 TooltipText = "Cut / trim triangles away from this mesh in the 3D viewport (non-destructive, undoable)"
             };
-            var cutIcon = GD.Load<Texture2D>("res://assets/at-icons/scissors.svg");
-            if (cutIcon != null)
-            {
-                _btnCut.Icon = cutIcon;
-                _btnCut.ExpandIcon = true;
-                _btnCut.AddThemeConstantOverride("icon_max_width", 14);
-                _btnCut.AddThemeConstantOverride("h_separation", 4);
-            }
-            ImporterStyle.ApplyFontSize(_btnCut, ImporterStyle.FontHint);
-            _btnCut.Pressed += () => CutPressed?.Invoke();
             btnRow.AddChild(_btnCut);
 
             _btnSculpt = new Button
             {
                 Text = "Edit",
                 ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(62, 34),
-                Visible = !isHeroKeepMode,
-                TooltipText = "Open unified 3D Mesh Editor (Sculpt, Edit Faces, Extrude, Fill Hole, Flip Normals, Scale/Fit)"
+                CustomMinimumSize = new Vector2(78, 34),
+                Visible = true,
+                TooltipText = "Open unified 3D Mesh Editor (Sculpt, Edit Faces, Cut, Extrude, Fill Hole, Flip Normals, Scale/Fit)"
             };
             var scIcon = GD.Load<Texture2D>("res://assets/at-icons/brush.svg");
             if (scIcon != null)
             {
-                _btnSculpt.Icon = scIcon;
-                _btnSculpt.ExpandIcon = true;
-                _btnSculpt.AddThemeConstantOverride("icon_max_width", 15);
-                _btnSculpt.AddThemeConstantOverride("h_separation", 4);
+                var img = scIcon.GetImage();
+                if (img != null && !img.IsEmpty())
+                {
+                    img.Resize(16, 16, Image.Interpolation.Lanczos);
+                    _btnSculpt.Icon = ImageTexture.CreateFromImage(img);
+                }
+                else
+                {
+                    _btnSculpt.Icon = scIcon;
+                }
+                _btnSculpt.ExpandIcon = false;
+                _btnSculpt.AddThemeConstantOverride("h_separation", 5);
             }
             ImporterStyle.ApplyFontSize(_btnSculpt, ImporterStyle.FontHint);
             _btnSculpt.Pressed += () => SculptPressed?.Invoke();
@@ -306,8 +305,9 @@ namespace DeadlockPlayground.UI
 
         public void SetCutButtonVisible(bool visible)
         {
+            // Cut tools are now consolidated inside the unified Edit mode; keep the redundant card button hidden.
             if (_btnCut != null && GodotObject.IsInstanceValid(_btnCut))
-                _btnCut.Visible = visible;
+                _btnCut.Visible = false;
         }
 
         public void SetSculptButtonVisible(bool visible)
@@ -321,17 +321,17 @@ namespace DeadlockPlayground.UI
             if (_btnSculpt == null || !GodotObject.IsInstanceValid(_btnSculpt)) return;
             if (hasEdits)
             {
-                _btnSculpt.Text = "Sculpt •";
+                _btnSculpt.Text = "Edit •";
                 _btnSculpt.TooltipText = string.IsNullOrEmpty(tooltipSummary)
-                    ? "Custom reshape / non-uniform scale active on this mesh. Click to edit in 3D."
+                    ? "Custom mesh edits (sculpt / cut / scale / extrude) active on this mesh. Click to edit in 3D."
                     : tooltipSummary;
                 _btnSculpt.AddThemeColorOverride("font_color", new Color(0.45f, 0.88f, 1.0f));
                 _btnSculpt.AddThemeColorOverride("icon_normal_color", new Color(0.45f, 0.88f, 1.0f));
             }
             else
             {
-                _btnSculpt.Text = "Sculpt";
-                _btnSculpt.TooltipText = "Reshape, non-uniform scale, brush sculpt, or edit faces on this specific mesh in 3D";
+                _btnSculpt.Text = "Edit";
+                _btnSculpt.TooltipText = "Open unified 3D Mesh Editor (Sculpt, Edit Faces, Cut, Extrude, Fill Hole, Flip Normals, Scale/Fit)";
                 _btnSculpt.RemoveThemeColorOverride("font_color");
                 _btnSculpt.RemoveThemeColorOverride("icon_normal_color");
             }

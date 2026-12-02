@@ -497,11 +497,13 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         if (!allSurfsKept) continue;
 
                         bool isParentDeformed = parentMi.HasMeta("IsDeformedOriginalMesh") && parentMi.GetMeta("IsDeformedOriginalMesh").AsBool();
+                        // Preserve the authentic vanilla .dmx whenever all surfaces of a composite mesh are visible,
+                        // selected, and undeformed! Painted vanilla textures are exported separately as .vtex_c
+                        // overrides and do NOT require re-baking geometry into a clothless .smd (which destroys
+                        // native CLOTH_ENABLE / $cloth physics on heroes like Warden!).
                         bool allSelectedAndVisible = grp.Count() >= totalSurfs && grp.All(sm =>
                             sm.Mesh.Visible &&
                             (!anySelectedFlag || sm.IsSelected) &&
-                            (_layerManager == null || !_layerManager.HasPaintStrokes(_layerManager.GetMaterialKey(sm.Mesh, sm.SurfaceIndex) ?? sm.MaterialName)) &&
-                            !sm.IsDirty &&
                             !(sm.Mesh.HasMeta("IsDeformedOriginalMesh") && sm.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool()));
 
                         if (allSelectedAndVisible && !isParentDeformed)

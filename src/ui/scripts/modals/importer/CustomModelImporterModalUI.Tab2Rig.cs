@@ -95,6 +95,12 @@ namespace DeadlockPlayground.UI
         private readonly Button[] _fingerPoseButtons = new Button[4];
         private Button _btnUseKnnMethod;
 
+        // Extra-model / Prop Reference Pose Capture (e.g. open bear trap -> closed vanilla bind pose inverse bake)
+        private readonly Dictionary<string, Quaternion> _customReferencePoseRotations = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, Vector3> _customReferencePosePositions = new(StringComparer.OrdinalIgnoreCase);
+        private Control _boxPropPoseBindCard;
+        private Label _lblPropPoseStatus;
+
         // Phase 1: Vertex-Baked Manual Pre-Bind Pose Controls (Move + Rotate)
         private readonly Dictionary<string, CustomModelAutoRigger.ManualBonePoseOffset> _manualBonePoseOffsets = new(StringComparer.OrdinalIgnoreCase);
         private OptionButton _optManualPoseBone;
@@ -1094,6 +1100,67 @@ namespace DeadlockPlayground.UI
             jumpRow.AddChild(_btnRigPhysicsLink);
             box.AddChild(jumpRow);
 
+            // Extra-Model / Prop Reference Pose Match Card (e.g. open bear trap vs closed vanilla snap trap)
+            var (propPoseCard, propPoseBody) = CreateInspectorCard(
+                "Match Reference Pose (Open / Animated Prop)",
+                "If your custom prop is in a different pose than the vanilla bind pose (e.g. an open bear trap vs a closed vanilla snap trap):\n1. Play or scrub the top Animation Bar until the blue ghost matches your model.\n2. Click 'Bind to Current Pose' — weights transfer in that pose and automatically bake back into the vanilla bind pose!",
+                collapsible: false);
+            propPoseCard.Visible = false;
+            _boxPropPoseBindCard = propPoseCard;
+
+            _lblPropPoseStatus = new Label
+            {
+                Text = "Currently binding to vanilla rest pose.",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            ImporterStyle.ApplyHintStyle(_lblPropPoseStatus);
+            propPoseBody.AddChild(_lblPropPoseStatus);
+
+            var propPoseRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            propPoseRow.AddThemeConstantOverride("h_separation", 8);
+            propPoseRow.AddThemeConstantOverride("v_separation", 6);
+
+            var btnCapturePropPose = new Button
+            {
+                Text = "Bind to Current Animation Pose",
+                ThemeTypeVariation = "ImporterPrimaryButton",
+                CustomMinimumSize = new Vector2(0, 36),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                TooltipText = "Capture the current animation frame's bone pose (e.g. open trap), transfer bone weights in that pose, and inverse-bake cleanly into the vanilla bind pose."
+            };
+            SetButtonIcon(btnCapturePropPose, "res://assets/at-icons/sparkles.svg", 16);
+            btnCapturePropPose.Pressed += CaptureCurrentReferencePoseForPropBind;
+            propPoseRow.AddChild(btnCapturePropPose);
+
+            var btnResetPropPose = new Button
+            {
+                Text = "Reset Pose",
+                ThemeTypeVariation = "ImporterSecondaryButton",
+                CustomMinimumSize = new Vector2(96, 36),
+                TooltipText = "Clear captured animation pose and revert to the vanilla rest/bind pose."
+            };
+            btnResetPropPose.Pressed += ClearCapturedReferencePoseForPropBind;
+            propPoseRow.AddChild(btnResetPropPose);
+
+            propPoseBody.AddChild(propPoseRow);
+
+            var btnPropWeightPaint = new Button
+            {
+                Text = "Open Weight Paint (Refine Jaws / Moving Parts)",
+                ThemeTypeVariation = "ImporterSecondaryButton",
+                CustomMinimumSize = new Vector2(0, 34),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                TooltipText = "Inspect or paint individual bone weights (e.g. base vs left jaw vs right jaw) directly on the 3D mesh."
+            };
+            SetButtonIcon(btnPropWeightPaint, "res://assets/at-icons/brush.svg", 15);
+            btnPropWeightPaint.Pressed += () =>
+            {
+                if (_btnWeightPaintMode != null && !_btnWeightPaintMode.ButtonPressed)
+                    _btnWeightPaintMode.ButtonPressed = true;
+            };
+            propPoseBody.AddChild(btnPropWeightPaint);
+            box.AddChild(propPoseCard);
+
             // Collapsed Legacy KNN Proximity Transfer option
             var (knnFold, knnFoldBody) = CreateInspectorCard(
                 "Legacy KNN Proximity Transfer",
@@ -2072,6 +2139,11 @@ namespace DeadlockPlayground.UI
             if (_boxRigidBone != null) _boxRigidBone.Visible = isRigid;
             if (_boxPartialBodyPanel != null) _boxPartialBodyPanel.Visible = isPartialBody;
             if (_boxKnnParameters != null) _boxKnnParameters.Visible = isKnn;
+            if (_boxPropPoseBindCard != null)
+            {
+                int targetBones = _previewHeroSkeleton?.GetBoneCount() ?? 0;
+                _boxPropPoseBindCard.Visible = isKnn && IsNonHumanoidExtraModelTarget() && targetBones >= 2;
+            }
 
             // Update sticky top bar buttons dynamically for the active rigging mode
             if (_boxTab2SubNav != null) _boxTab2SubNav.Visible = !isRigid && !(isPartialBody && !isPartialPins);
@@ -2141,11 +2213,52 @@ namespace DeadlockPlayground.UI
 
             if (_btnUseKnnMethod != null)
                 _btnUseKnnMethod.SetPressedNoSignal(isKnn);
-            if (_rigMethodCards != null && !isKnn)
+            if (_rigMethodCards != null && (!isKnn || IsNonHumanoidExtraModelTarget()))
                 _rigMethodCards.Select((int)method);
             SyncEditBindButtonVisuals();
             SyncPartialBodyUiState();
             SyncQuadrupedRigUi();
+            UpdatePropPoseStatusLabel();
+        }
+
+        private void CaptureCurrentReferencePoseForPropBind()
+        {
+            if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton)) return;
+            int bCount = _previewHeroSkeleton.GetBoneCount();
+            if (bCount == 0) return;
+
+            _customReferencePoseRotations.Clear();
+            _customReferencePosePositions.Clear();
+            for (int b = 0; b < bCount; b++)
+            {
+                string bName = _previewHeroSkeleton.GetBoneName(b);
+                if (string.IsNullOrEmpty(bName)) continue;
+                _customReferencePoseRotations[bName] = _previewHeroSkeleton.GetBonePoseRotation(b);
+                _customReferencePosePositions[bName] = _previewHeroSkeleton.GetBonePosePosition(b);
+            }
+
+            UpdatePropPoseStatusLabel();
+            ExecuteLiveRigUpdate();
+            SetBottomStatus(
+                $"Bound prop to current animation pose ({_customReferencePoseRotations.Count} bones) — weights transferred in this pose and inverse-baked into vanilla bind pose!",
+                StatusTone.Success);
+        }
+
+        private void ClearCapturedReferencePoseForPropBind()
+        {
+            _customReferencePoseRotations.Clear();
+            _customReferencePosePositions.Clear();
+            UpdatePropPoseStatusLabel();
+            TriggerRealtimeRigUpdate();
+            SetBottomStatus("Cleared captured prop pose — reverted to vanilla rest pose.", StatusTone.Info);
+        }
+
+        private void UpdatePropPoseStatusLabel()
+        {
+            if (_lblPropPoseStatus == null || !GodotObject.IsInstanceValid(_lblPropPoseStatus)) return;
+            _lblPropPoseStatus.Text = _customReferencePoseRotations.Count > 0
+                ? $"✓ Bound to captured animation pose ({_customReferencePoseRotations.Count} bones) — Inverse-Bake active."
+                : "Currently binding to vanilla rest pose. Scrub to an 'open' frame above, then click Bind.";
         }
 
         private void SyncQuadrupedRigUi()
@@ -2201,6 +2314,45 @@ namespace DeadlockPlayground.UI
             bool isAccessoryFlow = _workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace;
 
             var options = new List<OptionCardGroup.OptionDef>();
+            if (IsNonHumanoidExtraModelTarget())
+            {
+                int targetBones = _previewHeroSkeleton?.GetBoneCount() ?? 0;
+                if (hasRig && targetBones > 0)
+                {
+                    options.Add(new OptionCardGroup.OptionDef
+                    {
+                        Id = (int)CustomModelAutoRigger.RiggingMethod.PreRiggedSkeletonRemap,
+                        Title = "Keep existing rig (Prop Bone Remap)",
+                        Description = $"Maps your imported prop's skeleton directly onto the {targetBones} target bone(s).",
+                        IconPath = "res://assets/at-icons/bone.svg",
+                        Recommended = true
+                    });
+                }
+                if (targetBones >= 2)
+                {
+                    options.Add(new OptionCardGroup.OptionDef
+                    {
+                        Id = (int)CustomModelAutoRigger.RiggingMethod.KnnSurfaceProjection,
+                        Title = $"Prop Auto-Rig (Transfer {targetBones} Bones)",
+                        Description = "Automatically transfers weights from the vanilla extra model's bones (e.g. trap base & jaws) onto your mesh. Refine any bone with Weight Paint.",
+                        IconPath = "res://assets/at-icons/sparkles.svg",
+                        Recommended = !hasRig
+                    });
+                }
+                options.Add(new OptionCardGroup.OptionDef
+                {
+                    Id = (int)CustomModelAutoRigger.RiggingMethod.RigidSingleBone,
+                    Title = targetBones == 0 ? "Static Extra Model (No Skeleton)" : "Rigid attach to one bone",
+                    Description = targetBones == 0
+                        ? "Target extra model has no skeleton — binds cleanly as a static replacement mesh."
+                        : "Attaches the entire prop rigidly to a single bone without deforming sub-parts.",
+                    IconPath = "res://assets/at-icons/wrench.svg",
+                    Recommended = !hasRig && targetBones <= 1
+                });
+                _rigMethodCards.SetOptions(options, (int)selectedMethod);
+                return;
+            }
+
             if (hasRig)
             {
                 options.Add(new OptionCardGroup.OptionDef

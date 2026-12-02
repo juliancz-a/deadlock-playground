@@ -385,6 +385,12 @@ namespace DeadlockPlayground.Importer
             public float CustomArmForwardDeg { get; set; } = 0f;
             public float CustomElbowStraightenPct { get; set; } = 0f;
             public float CustomLegSpreadDeg { get; set; } = 0f;
+            /// <summary>
+            /// Optional captured animation/reference pose bone rotations (e.g. an open bear trap frame) used by
+            /// Prop Auto-Rig to transfer weights in that pose and inverse-bake vertices cleanly back into bind pose.
+            /// </summary>
+            public Dictionary<string, Quaternion> CustomReferencePoseRotations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, Vector3> CustomReferencePosePositions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
             public string RigidBoneName { get; set; } = "head";
             public ReplaceMode Mode { get; set; } = ReplaceMode.FullReplacement;
             public List<string> IncludedImportedSubmeshNames { get; set; } = new();
@@ -892,13 +898,18 @@ namespace DeadlockPlayground.Importer
             /// <summary>Counter-twist helper bones (e.g. arm_upper_L_TWIST, arm_lower_L_TWIST) that must evaluate with upper/lower arm segments instead of falling through to hand.</summary>
             public HashSet<int> UpperTwistBones { get; set; }
             public HashSet<int> LowerTwistBones { get; set; }
+            /// <summary>Appended cloth/jiggle bones anchored to upper or lower arm (e.g. hanging sleeves/tassels) so they evaluate with their anchor segment instead of falling through to hand.</summary>
+            public HashSet<int> UpperClothBones { get; set; }
+            public HashSet<int> LowerClothBones { get; set; }
 
             public bool AppliesTo(int targetBoneIdx, Skeleton3D targetSkeleton)
             {
                 if (targetBoneIdx == TargetUpperBone || targetBoneIdx == TargetLowerBone || targetBoneIdx == TargetHandBone)
                     return true;
                 if ((UpperTwistBones != null && UpperTwistBones.Contains(targetBoneIdx)) ||
-                    (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)))
+                    (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)) ||
+                    (UpperClothBones != null && UpperClothBones.Contains(targetBoneIdx)) ||
+                    (LowerClothBones != null && LowerClothBones.Contains(targetBoneIdx)))
                     return true;
 
                 if (Fingers != null && Fingers.AppliesTo(targetBoneIdx))
@@ -909,7 +920,7 @@ namespace DeadlockPlayground.Importer
                     int parent = targetSkeleton.GetBoneParent(targetBoneIdx);
                     while (parent >= 0)
                     {
-                        if (parent == TargetHandBone || parent == TargetLowerBone) return true;
+                        if (parent == TargetHandBone || parent == TargetLowerBone || parent == TargetUpperBone) return true;
                         parent = targetSkeleton.GetBoneParent(parent);
                     }
                 }
@@ -918,7 +929,9 @@ namespace DeadlockPlayground.Importer
 
             public (Vector3 pos, Quaternion rot) Evaluate(int targetBoneIdx, Skeleton3D targetSkeleton, Vector3 vHero)
             {
-                if (targetBoneIdx == TargetUpperBone || (UpperTwistBones != null && UpperTwistBones.Contains(targetBoneIdx)))
+                if (targetBoneIdx == TargetUpperBone ||
+                    (UpperTwistBones != null && UpperTwistBones.Contains(targetBoneIdx)) ||
+                    (UpperClothBones != null && UpperClothBones.Contains(targetBoneIdx)))
                 {
                     Vector3 d = vHero - As;
                     float proj = d.Dot(UnitSourceUpper);
@@ -926,7 +939,9 @@ namespace DeadlockPlayground.Importer
                     return (At + RotationUpper * dScaled, RotationUpper);
                 }
 
-                if (targetBoneIdx == TargetLowerBone || (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)))
+                if (targetBoneIdx == TargetLowerBone ||
+                    (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)) ||
+                    (LowerClothBones != null && LowerClothBones.Contains(targetBoneIdx)))
                 {
                     Vector3 d = vHero - Bs;
                     float proj = d.Dot(UnitSourceLower);
@@ -1283,6 +1298,33 @@ namespace DeadlockPlayground.Importer
         public static bool PoseHeroSkeletonForOptions(Skeleton3D skeleton, RiggingOptions options)
         {
             if (skeleton == null || !GodotObject.IsInstanceValid(skeleton) || options == null) return false;
+
+            // Arbitrary captured reference pose (e.g. "Open / Armed" frame on Venator's snap trap) for inverse-pose baking
+            if (options.CustomReferencePoseRotations != null && options.CustomReferencePoseRotations.Count > 0)
+            {
+                bool appliedAny = false;
+                int bCount = skeleton.GetBoneCount();
+                for (int b = 0; b < bCount; b++)
+                {
+                    string bName = skeleton.GetBoneName(b);
+                    if (options.CustomReferencePoseRotations.TryGetValue(bName, out Quaternion rot))
+                    {
+                        skeleton.SetBonePoseRotation(b, rot.Normalized());
+                        appliedAny = true;
+                    }
+                    if (options.CustomReferencePosePositions != null &&
+                        options.CustomReferencePosePositions.TryGetValue(bName, out Vector3 pos))
+                    {
+                        skeleton.SetBonePosePosition(b, pos);
+                        appliedAny = true;
+                    }
+                }
+                if (appliedAny)
+                {
+                    skeleton.ForceUpdateAllBoneTransforms();
+                    return true;
+                }
+            }
 
             bool useTPose = options.Preset == PosePreset.TPose;
             bool hasCustomCalibration = options.Preset == PosePreset.APoseCustomAngle ||
@@ -2477,13 +2519,7 @@ namespace DeadlockPlayground.Importer
                     }
 
                     arrays[(int)Mesh.ArrayType.Vertex] = outVerts;
-                    Mesh.ArrayFormat fmt = default;
-                    if (arrays.Count > (int)Mesh.ArrayType.Bones && arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil)
-                    {
-                        var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
-                        if (bArr != null && bArr.Length == outVerts.Length * 8)
-                            fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
-                    }
+                    Mesh.ArrayFormat fmt = SanitizeSurfaceArraysForRebuild(arrays);
                     rebuilt.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, fmt);
                     if (surfMat != null && rebuilt.GetSurfaceCount() > 0)
                         rebuilt.SurfaceSetMaterial(rebuilt.GetSurfaceCount() - 1, surfMat);
@@ -2505,6 +2541,34 @@ namespace DeadlockPlayground.Importer
                         mi.Mesh = orig;
                 }
             };
+        }
+
+        /// <summary>
+        /// Strips Godot Custom0..Custom3 vertex channels (populated by glTF models with TEXCOORD_2..9)
+        /// that cause ERR_INVALID_PARAMETER ("p_arrays[ai].get_type() != Variant::PACKED_BYTE_ARRAY")
+        /// when rebuilding an ArrayMesh via AddSurfaceFromArrays, and detects FlagUse8BoneWeights.
+        /// </summary>
+        public static Mesh.ArrayFormat SanitizeSurfaceArraysForRebuild(Godot.Collections.Array arrays)
+        {
+            if (arrays == null) return default;
+            int maxIdx = arrays.Count;
+            if (maxIdx > (int)Mesh.ArrayType.Custom0) arrays[(int)Mesh.ArrayType.Custom0] = default;
+            if (maxIdx > (int)Mesh.ArrayType.Custom1) arrays[(int)Mesh.ArrayType.Custom1] = default;
+            if (maxIdx > (int)Mesh.ArrayType.Custom2) arrays[(int)Mesh.ArrayType.Custom2] = default;
+            if (maxIdx > (int)Mesh.ArrayType.Custom3) arrays[(int)Mesh.ArrayType.Custom3] = default;
+
+            Mesh.ArrayFormat fmt = default;
+            if (maxIdx > (int)Mesh.ArrayType.Bones &&
+                arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil &&
+                maxIdx > (int)Mesh.ArrayType.Vertex &&
+                arrays[(int)Mesh.ArrayType.Vertex].VariantType != Variant.Type.Nil)
+            {
+                var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
+                var vArr = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array();
+                if (bArr != null && vArr != null && vArr.Length > 0 && bArr.Length == vArr.Length * 8)
+                    fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
+            }
+            return fmt;
         }
 
     }

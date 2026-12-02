@@ -29,8 +29,11 @@ namespace DeadlockPlayground.Importer
             // 1. Build skin bind lookup: maps Skeleton3D bone index -> Skin bind index
             var (skeletonToBindMap, bindToSkeletonMap) = BuildSkinIndexMappings(heroSkeleton, heroSkin);
 
-            // 2. Pose hero skeleton if T-Pose or unrigged calibration requested, to create pose-matched donor cloud
+            // 2. Pose hero skeleton if T-Pose, custom reference pose (e.g. open bear trap), or unrigged calibration requested
             Dictionary<int, Quaternion> originalLocalRotations = BackupSkeletonLocalRotations(heroSkeleton);
+            var originalLocalPositions = new Vector3[heroSkeleton.GetBoneCount()];
+            for (int b = 0; b < originalLocalPositions.Length; b++)
+                originalLocalPositions[b] = heroSkeleton.GetBonePosePosition(b);
             heroSkeleton.ResetBonePoses(); // Force 100% symmetrical bind pose before arm adjustments!
 
             Transform3D[] posedGlobalBoneTransforms = new Transform3D[heroSkeleton.GetBoneCount()];
@@ -70,7 +73,8 @@ namespace DeadlockPlayground.Importer
                 return result;
             }
 
-            if (options.KeepFingersRigidOnHand)
+            bool isNonHumanoidProp = !IsHumanoidSkeleton(heroSkeleton) && string.IsNullOrEmpty(options?.TargetRigPrefix);
+            if (!isNonHumanoidProp && options.KeepFingersRigidOnHand)
             {
                 CollapseDonorFingerWeights(donorCloud, heroSkeleton);
             }
@@ -89,11 +93,11 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            GD.Print($"[CustomModelAutoRigger] Built donor vertex cloud in {swDonor.ElapsedMilliseconds} ms: {donorCloud.Count} posed donor vertices.");
+            GD.Print($"[CustomModelAutoRigger] Built donor vertex cloud in {swDonor.ElapsedMilliseconds} ms: {donorCloud.Count} posed donor vertices (nonHumanoidProp={isNonHumanoidProp}).");
 
             // 4. Build Spatial Hash Grid for fast KNN querying
             var swGrid = System.Diagnostics.Stopwatch.StartNew();
-            float cellSize = 0.20f; // 20 cm
+            float cellSize = isNonHumanoidProp ? 0.05f : 0.20f; // 5 cm for small mechanical/ability props, 20 cm for humanoids
             var spatialGrid = BuildSpatialHashGrid(donorCloud, cellSize);
             swGrid.Stop();
 
@@ -184,6 +188,13 @@ namespace DeadlockPlayground.Importer
                         TryApplySkinWeightOverrideSkeletonIndices(
                             options, srcMi.Name.ToString(), s, vCount, heroSkeleton, boneIndices, boneWeights);
 
+                    int effectiveKNearest = (isNonHumanoidProp && heroSkeleton.GetBoneCount() <= 12)
+                        ? Math.Min(options.KNearest, 3)
+                        : options.KNearest;
+                    int effectiveSmoothIters = (isNonHumanoidProp && heroSkeleton.GetBoneCount() <= 12)
+                        ? Math.Min(options.SmoothingIterations, 1)
+                        : options.SmoothingIterations;
+
                     if (!isSocketProp && !hasSurfaceOverride)
                     {
                         System.Threading.Tasks.Parallel.For(0, vCount, v =>
@@ -194,7 +205,7 @@ namespace DeadlockPlayground.Importer
                                 donorCloud,
                                 capsuleSegments,
                                 capsuleRegions,
-                                options.KNearest,
+                                effectiveKNearest,
                                 options.SearchRadius,
                                 cellSize,
                                 boneIndices,
@@ -206,16 +217,16 @@ namespace DeadlockPlayground.Importer
                     totalKnnMs += swKnnStep.ElapsedMilliseconds;
 
                     // Laplacian weight smoothing pass across triangle adjacency with UV seam welding
-                    if (!isSocketProp && !hasSurfaceOverride && options.SmoothingIterations > 0 && rawIndices != null && rawIndices.Length >= 3)
+                    if (!isSocketProp && !hasSurfaceOverride && effectiveSmoothIters > 0 && rawIndices != null && rawIndices.Length >= 3)
                     {
                         var swLapStep = System.Diagnostics.Stopwatch.StartNew();
-                        SmoothWeightsLaplacian(rawIndices, vCount, boneIndices, boneWeights, options.SmoothingIterations, alignedVerts);
+                        SmoothWeightsLaplacian(rawIndices, vCount, boneIndices, boneWeights, effectiveSmoothIters, alignedVerts);
                         swLapStep.Stop();
                         totalLapMs += swLapStep.ElapsedMilliseconds;
                     }
 
                     // Stabilize neck weights against floating-head stretch (e.g. Paradox/Chrono)
-                    if (!isSocketProp && !hasSurfaceOverride && options.StabilizeNeckFloatingHead)
+                    if (!isNonHumanoidProp && !isSocketProp && !hasSurfaceOverride && options.StabilizeNeckFloatingHead)
                     {
                         StabilizeNeckFloatingHeadWeights(heroSkeleton, vCount, boneIndices, boneWeights, alignedVerts);
                     }
@@ -239,7 +250,7 @@ namespace DeadlockPlayground.Importer
 
                     // Redistribute proximal limb weights onto procedural counter-twist bones (*_TWIST / *_TWIST1),
                     // soften sharp 1-bone hip seams, and prune stray distal ankle/hand bleeds in hero rest space.
-                    if (!isSocketProp && !hasSurfaceOverride && options.AutoCounterTwistWeights)
+                    if (!isNonHumanoidProp && !isSocketProp && !hasSurfaceOverride && options.AutoCounterTwistWeights)
                     {
                         AdjustLimbTwistAndHipWeights(heroSkeleton, vCount, boneIndices, boneWeights, restVerts, rawIndices, limbTwistProfile);
                     }
@@ -329,7 +340,9 @@ namespace DeadlockPlayground.Importer
 
             GD.Print($"[CustomModelAutoRigger] Timings Breakdown: KNN={totalKnnMs} ms, Laplacian={totalLapMs} ms, Bake={totalBakeMs} ms, GodotMesh={totalMeshMs} ms");
 
-            // Restore hero skeleton rotations back to original
+            // Restore hero skeleton rotations and positions back to original
+            for (int b = 0; b < originalLocalPositions.Length; b++)
+                heroSkeleton.SetBonePosePosition(b, originalLocalPositions[b]);
             RestoreSkeletonLocalRotations(heroSkeleton, originalLocalRotations);
 
             result.TotalVertices = totalVerts;
@@ -564,7 +577,8 @@ namespace DeadlockPlayground.Importer
                     AppendPreservedSourceChainToHeroSkeleton(
                         sourceSkeleton, skelToHero, targetSkeleton, heroSkin,
                         chain, activeSlotKey, options.DisabledSourceBones,
-                        preservedSrcToAppendedTgt, result.Report, headSeg, pelvisOffset, leftLeg, rightLeg);
+                        preservedSrcToAppendedTgt, result.Report, headSeg, pelvisOffset, leftLeg, rightLeg,
+                        leftArm, rightArm);
                     if (result.Report != null)
                         result.Report.Stats.ClothBoneCount += chain.AppendedHeroBoneNames.Count;
                 }

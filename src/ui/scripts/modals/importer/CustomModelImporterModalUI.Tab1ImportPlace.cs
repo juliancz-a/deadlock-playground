@@ -719,18 +719,51 @@ namespace DeadlockPlayground.UI
                 }
                 UpdateTab2SectionVisibility();
 
+                // Sync Tab 4 Replace Mode to PartialAccessory so the main hero is never wiped out
+                if (_optReplaceMode != null)
+                {
+                    for (int i = 0; i < _optReplaceMode.ItemCount; i++)
+                    {
+                        if (_optReplaceMode.GetItemId(i) == (int)CustomModelAutoRigger.ReplaceMode.PartialAccessory)
+                        {
+                            _optReplaceMode.Select(i);
+                            SyncReplaceModeUI(i);
+                            break;
+                        }
+                    }
+                }
+
                 // Auto-select ONLY the meshes driven by this companion sub-rig for Hide / Replace
                 var subRigMeshKeys = CustomModelAutoRigger.CollectHeroMeshKeysForSubRig(
                     _previewHeroClone, _previewHeroSkeleton, prefix);
-                if (subRigMeshKeys.Count > 0)
+                var replaceSet = new HashSet<string>(subRigMeshKeys, StringComparer.OrdinalIgnoreCase);
+
+                // Fallback to name-stem match (e.g. "cat_" -> "_cat_v2") if skin-weight scan returned 0 keys
+                if (replaceSet.Count == 0)
                 {
-                    SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.ReplacePart, triggerUpdate: false);
+                    string prefixStem = prefix.TrimEnd('_').ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(prefixStem))
+                    {
+                        foreach (var keepChk in _heroKeepCheckboxes)
+                        {
+                            if (!GodotObject.IsInstanceValid(keepChk) || !keepChk.HasMeta("SubmeshName")) continue;
+                            string key = keepChk.GetMeta("SubmeshName").AsString();
+                            if (key.Contains(prefixStem, StringComparison.OrdinalIgnoreCase))
+                                replaceSet.Add(key);
+                        }
+                    }
+                }
+
+                // ALWAYS keep all non-sub-rig hero meshes (e.g. Calico herself) visible and only replace sub-rig meshes!
+                _isSyncingAccUi = true;
+                try
+                {
                     foreach (var repChk in _accReplaceCheckboxes)
                     {
                         if (GodotObject.IsInstanceValid(repChk) && repChk.HasMeta("SubmeshName"))
                         {
                             string key = repChk.GetMeta("SubmeshName").AsString();
-                            repChk.SetPressedNoSignal(subRigMeshKeys.Contains(key));
+                            repChk.SetPressedNoSignal(replaceSet.Contains(key));
                         }
                     }
                     foreach (var keepChk in _heroKeepCheckboxes)
@@ -738,17 +771,24 @@ namespace DeadlockPlayground.UI
                         if (GodotObject.IsInstanceValid(keepChk) && keepChk.HasMeta("SubmeshName"))
                         {
                             string key = keepChk.GetMeta("SubmeshName").AsString();
-                            bool keep = !subRigMeshKeys.Contains(key);
+                            bool keep = !replaceSet.Contains(key);
                             keepChk.SetPressedNoSignal(keep);
                             if (_heroKeepCards.TryGetValue(keepChk, out var card) && GodotObject.IsInstanceValid(card))
                                 card.SetActive(keep);
                         }
                     }
-                    UpdatePreviewHeroKeepAndGhostMaterials();
                 }
+                finally { _isSyncingAccUi = false; }
+
+                SetAccessoryIntent(
+                    replaceSet.Count > 0
+                        ? CustomModelAutoRigger.AccessoryIntent.ReplacePart
+                        : CustomModelAutoRigger.AccessoryIntent.AddAccessory,
+                    triggerUpdate: false);
+                UpdatePreviewHeroKeepAndGhostMaterials();
 
                 SetBottomStatus(
-                    $"Targeting embedded rig '{profile?.DisplayName ?? prefix}' (slot '{_accessorySlotId}', {subRigMeshKeys.Count} hero sub-meshes isolated).",
+                    $"Targeting embedded rig '{profile?.DisplayName ?? prefix}' (slot '{_accessorySlotId}', {replaceSet.Count} sub-rig mesh(es) replaced, main hero kept).",
                     StatusTone.Success);
             }
             else
@@ -801,6 +841,30 @@ namespace DeadlockPlayground.UI
                         : CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig));
                 }
 
+                // If all hero keep checkboxes were unchecked from FullCharacter mode, restore them so the main hero stays visible!
+                bool anyHeroKept = _heroKeepCheckboxes.Any(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed);
+                if (!anyHeroKept && _heroKeepCheckboxes.Count > 0)
+                {
+                    SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.AddAccessory, triggerUpdate: false);
+                    foreach (var keepChk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(keepChk) && _heroKeepCards.TryGetValue(keepChk, out var card) && GodotObject.IsInstanceValid(card))
+                            card.SetActive(keepChk.ButtonPressed);
+                    }
+                }
+                if (_optReplaceMode != null)
+                {
+                    for (int i = 0; i < _optReplaceMode.ItemCount; i++)
+                    {
+                        if (_optReplaceMode.GetItemId(i) == (int)CustomModelAutoRigger.ReplaceMode.PartialAccessory)
+                        {
+                            _optReplaceMode.Select(i);
+                            SyncReplaceModeUI(i);
+                            break;
+                        }
+                    }
+                }
+
                 UpdateToolbarForWorkflowIntent();
                 AutoFitToHero();
                 TriggerRealtimeRigUpdate();
@@ -839,6 +903,22 @@ namespace DeadlockPlayground.UI
 
             if (_boxAccessorySetupCard != null)
                 _boxAccessorySetupCard.Visible = mode != 0;
+
+            // When switching from FullCharacter (all hero meshes unchecked) to Accessory/Weapon mode,
+            // restore all hero keep checkboxes so the original hero is kept visible by default!
+            if (mode != 0)
+            {
+                bool anyHeroKept = _heroKeepCheckboxes.Any(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed);
+                if (!anyHeroKept && _heroKeepCheckboxes.Count > 0)
+                {
+                    SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.AddAccessory, triggerUpdate: false);
+                    foreach (var keepChk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(keepChk) && _heroKeepCards.TryGetValue(keepChk, out var card) && GodotObject.IsInstanceValid(card))
+                            card.SetActive(keepChk.ButtonPressed);
+                    }
+                }
+            }
 
             if (mode == 2) // Weapon / Handheld Prop
             {

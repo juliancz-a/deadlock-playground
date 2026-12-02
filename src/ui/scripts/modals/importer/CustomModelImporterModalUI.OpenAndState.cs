@@ -441,18 +441,48 @@ namespace DeadlockPlayground.UI
                 }
 
                 var fullSrcSkeleton = GetValidSourceSkeleton();
-                if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                bool isExtraPropTarget = IsNonHumanoidExtraModelTarget();
+                int targetBoneCount = _previewHeroSkeleton?.GetBoneCount() ?? 0;
+
+                if (isExtraPropTarget)
                 {
-                    SetHeroGhostEnabled(false);
-                    if (_rightTabs != null) _rightTabs.CurrentTab = 1;
+                    // Extra / ability models (e.g. Venator's 3-bone snap trap, turrets, static props) NEVER use the
+                    // 16-pin humanoid full-body Auto-Rig! Use Prop Surface Transfer (multi-bone) or Rigid (0-1 bone)
+                    // and stay on Tab 1 with Ghost Reference ON so the user can align directly over the vanilla prop.
+                    SetHeroGhostEnabled(true);
+                    if (_rightTabs != null) _rightTabs.CurrentTab = 0;
+                    if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                    {
+                        var propMethod = targetBoneCount >= 2
+                            ? CustomModelAutoRigger.RiggingMethod.KnnSurfaceProjection
+                            : CustomModelAutoRigger.RiggingMethod.RigidSingleBone;
+                        SelectRiggingMethodById((int)propMethod);
+                    }
+                    AutoFitToHero();
+                    UpdateTab2SectionVisibility();
+                    SetBottomStatus(
+                        targetBoneCount >= 2
+                            ? $"Prop Auto-Rig active ({targetBoneCount} target bones via Vanilla Surface Transfer) — align over reference, then test animations or refine weights in Tab 2."
+                            : (targetBoneCount == 1
+                                ? "Static / single-bone extra model detected — align over reference and confirm."
+                                : "Static extra model (no skeleton) — align over reference and confirm."),
+                        StatusTone.Info);
                 }
-                // 7. CRITICAL REQUIREMENT 3: Automatic First-Frame World-Space Auto-Fit Height & Camera Frame!
-                AutoFitToHero();
-                if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                else
                 {
-                    StartGuidedOneByOnePinPlacement(clearExisting: true);
+                    if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                    {
+                        SetHeroGhostEnabled(false);
+                        if (_rightTabs != null) _rightTabs.CurrentTab = 1;
+                    }
+                    // 7. CRITICAL REQUIREMENT 3: Automatic First-Frame World-Space Auto-Fit Height & Camera Frame!
+                    AutoFitToHero();
+                    if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                    {
+                        StartGuidedOneByOnePinPlacement(clearExisting: true);
+                    }
+                    UpdateTab2SectionVisibility();
                 }
-                UpdateTab2SectionVisibility();
             }
 
             RefreshManualPoseBoneOptions(_targetRigPrefix);
@@ -493,6 +523,9 @@ namespace DeadlockPlayground.UI
                 _boxHeroKeepSection.Visible = true;
             if (_lblHeroKeepSectionTitle != null)
                 _lblHeroKeepSectionTitle.Text = isVanillaOnly ? "Vanilla Hero Meshes" : "Keep from Original Hero";
+            if (_btnToggleGhost != null) _btnToggleGhost.Visible = !isVanillaOnly;
+            if (_sliderGhostOpacity != null) _sliderGhostOpacity.Visible = !isVanillaOnly;
+            if (isVanillaOnly) SetHeroGhostEnabled(false);
         }
 
         private void RestoreRiggingOptions(CustomModelAutoRigger.RiggingOptions options)
@@ -652,6 +685,19 @@ namespace DeadlockPlayground.UI
                 _sliderLegSpread.Value = options.CustomLegSpreadDeg;
                 if (_lblLegSpreadVal != null) _lblLegSpreadVal.Text = $"{options.CustomLegSpreadDeg:0}°";
             }
+            _customReferencePoseRotations.Clear();
+            _customReferencePosePositions.Clear();
+            if (options.CustomReferencePoseRotations != null)
+            {
+                foreach (var kv in options.CustomReferencePoseRotations)
+                    _customReferencePoseRotations[kv.Key] = kv.Value;
+            }
+            if (options.CustomReferencePosePositions != null)
+            {
+                foreach (var kv in options.CustomReferencePosePositions)
+                    _customReferencePosePositions[kv.Key] = kv.Value;
+            }
+            UpdatePropPoseStatusLabel();
             if (!string.IsNullOrEmpty(options.RigidBoneName) && _optRigidBone != null)
             {
                 for (int i = 0; i < _optRigidBone.ItemCount; i++)

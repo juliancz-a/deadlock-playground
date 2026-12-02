@@ -18,6 +18,17 @@ namespace DeadlockPlayground.Importer
             return alignedTransform * ComputeTransformRelativeToRoot(mi, importedScene);
         }
 
+        /// <summary>
+        /// Returns true when the skeleton has core Deadlock humanoid spine/head bones (pelvis + head/spine_2).
+        /// Non-humanoid ability/extra models (e.g. Venator's 3-bone snaptrap, turrets, static props) return false.
+        /// </summary>
+        public static bool IsHumanoidSkeleton(Skeleton3D skel)
+        {
+            if (skel == null || skel.GetBoneCount() == 0) return false;
+            return skel.FindBone("pelvis") >= 0 &&
+                   (skel.FindBone("head") >= 0 || skel.FindBone("spine_2") >= 0);
+        }
+
         private static List<DonorVertex> ExtractHeroDonorVertices(
             Node3D heroNode,
             Skeleton3D skeleton,
@@ -58,10 +69,11 @@ namespace DeadlockPlayground.Importer
                 skinMatrices[b] = posedGlobal[b] * restGlobal[b].AffineInverse();
             }
 
-            float subGridSize = 0.045f; // 4.5 cm subsampling for dense limb coverage without spatial holes
-            var seenCells = new HashSet<Vector3I>(3500);
-            bool excludeClothHair = options?.ExcludeClothHairBones ?? true;
             string targetRigPrefix = options?.TargetRigPrefix ?? "";
+            bool isNonHumanoidProp = !IsHumanoidSkeleton(skeleton) && string.IsNullOrEmpty(targetRigPrefix);
+            float subGridSize = isNonHumanoidProp ? 0.008f : 0.045f; // 8mm for small/mechanical props vs 4.5cm for humanoids
+            var seenCells = new HashSet<Vector3I>(3500);
+            bool excludeClothHair = !isNonHumanoidProp && (options?.ExcludeClothHairBones ?? true);
             var detectedSubRigs = DetectHeroSubRigs(skeleton);
             Span<int> topBones = stackalloc int[4];
             Span<float> topWeights = stackalloc float[4];
@@ -72,12 +84,14 @@ namespace DeadlockPlayground.Importer
                 if (!allowCustomMeshes && mi.HasMeta("IsCustomImportedMesh")) continue;
 
                 string rawName = mi.Name.ToString().ToLowerInvariant();
-                if (rawName.Contains("weapon") || rawName.Contains("gun") || rawName.Contains("cloth") ||
-                    rawName.Contains("cape") || rawName.Contains("stake") || rawName.Contains("drum") ||
-                    rawName.Contains("cigar") || rawName.Contains("holster") || rawName.Contains("prop") ||
-                    rawName.Contains("_ui_") || rawName.Contains("_lod"))
+                if (rawName.Contains("_ui_") || rawName.Contains("_lod"))
+                    continue;
+                if (!isNonHumanoidProp &&
+                    (rawName.Contains("weapon") || rawName.Contains("gun") || rawName.Contains("cloth") ||
+                     rawName.Contains("cape") || rawName.Contains("stake") || rawName.Contains("drum") ||
+                     rawName.Contains("cigar") || rawName.Contains("holster") || rawName.Contains("prop")))
                 {
-                    // Skip weapon, prop, cloth, UI-head swap, and LOD meshes from donor cloud
+                    // Skip weapon, prop, cloth, UI-head swap, and LOD meshes from humanoid donor cloud
                     continue;
                 }
 
@@ -88,11 +102,12 @@ namespace DeadlockPlayground.Importer
                 {
                     Material surfMat = mi.GetActiveMaterial(s) ?? mi.Mesh.SurfaceGetMaterial(s);
                     string matLabel = ((surfMat?.ResourceName ?? "") + " " + (surfMat?.ResourcePath ?? "")).ToLowerInvariant();
-                    if (matLabel.Contains("weapon") || matLabel.Contains("gun") || matLabel.Contains("shotgun") ||
-                        matLabel.Contains("crossbow") || matLabel.Contains("stake") || matLabel.Contains("cigar") ||
-                        matLabel.Contains("drum") || matLabel.Contains("holster") || matLabel.Contains("prop") ||
-                        matLabel.Contains("sword") || matLabel.Contains("knife") || matLabel.Contains("rifle") ||
-                        matLabel.Contains("pistol"))
+                    if (!isNonHumanoidProp &&
+                        (matLabel.Contains("weapon") || matLabel.Contains("gun") || matLabel.Contains("shotgun") ||
+                         matLabel.Contains("crossbow") || matLabel.Contains("stake") || matLabel.Contains("cigar") ||
+                         matLabel.Contains("drum") || matLabel.Contains("holster") || matLabel.Contains("prop") ||
+                         matLabel.Contains("sword") || matLabel.Contains("knife") || matLabel.Contains("rifle") ||
+                         matLabel.Contains("pistol")))
                     {
                         continue;
                     }
@@ -133,7 +148,8 @@ namespace DeadlockPlayground.Importer
                                 continue;
                             }
                             string bName = rawBoneName.ToLowerInvariant();
-                            if (excludeClothHair ? IsExcludedClothOrAccessoryBone(bName) : IsAlwaysExcludedNonBodyBone(bName))
+                            if (!isNonHumanoidProp &&
+                                (excludeClothHair ? IsExcludedClothOrAccessoryBone(bName) : IsAlwaysExcludedNonBodyBone(bName)))
                             {
                                 continue;
                             }

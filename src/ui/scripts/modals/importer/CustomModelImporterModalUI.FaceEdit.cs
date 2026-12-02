@@ -60,6 +60,10 @@ namespace DeadlockPlayground.UI
         private Vector3 _extrudeWorldAxis = Vector3.Up;
         private int _extrudeSegments = 2;
         private float _extrudeCurrentDistMeters = 0f;
+        private Vector3 _faceEditLastMoveDeltaWorld = Vector3.Zero;
+        private float _faceEditLastScaleFactor = 1.0f;
+        private float _faceEditLastInflateMeters = 0.0f;
+        private Vector3 _faceEditLastCursorWorld = Vector3.Zero;
         private readonly List<(ImpSculptSurfaceCache Cache, int VertIdx, float Weight, Vector3 InitialDelta, Vector3 StartWorldPos, Vector3 StartWorldNorm, float HeroX)> _faceEditAffectedVerts = new();
 
         private ImpSculptSurfaceCache FindSculptCacheBySurfaceKey(string surfKey)
@@ -187,7 +191,7 @@ namespace DeadlockPlayground.UI
 
         private void UpdateFaceEditAxisGuideVisual()
         {
-            if (_faceEditTransformMode == FaceEditTransformMode.None || _faceEditAxisLock == 0 ||
+            if (_faceEditTransformMode == FaceEditTransformMode.None ||
                 _previewWorldRoot == null || !GodotObject.IsInstanceValid(_previewWorldRoot))
             {
                 if (_faceEditAxisLine3D != null && GodotObject.IsInstanceValid(_faceEditAxisLine3D))
@@ -206,43 +210,178 @@ namespace DeadlockPlayground.UI
                     {
                         ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded,
                         VertexColorUseAsAlbedo = true,
+                        Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
                         NoDepthTest = true,
-                        RenderPriority = 95
+                        RenderPriority = 96
                     }
                 };
                 _faceEditAxisLine3D.SetMeta("IsMeshCutOverlay", true);
                 _previewWorldRoot.AddChild(_faceEditAxisLine3D);
             }
 
-            Vector3 axis = _faceEditAxisLock switch
-            {
-                1 => Vector3.Right,
-                2 => Vector3.Up,
-                _ => Vector3.Back
-            };
-            Color col = _faceEditAxisLock switch
-            {
-                1 => new Color(1.0f, 0.25f, 0.25f),
-                2 => new Color(0.30f, 0.95f, 0.35f),
-                _ => new Color(0.30f, 0.62f, 1.0f)
-            };
             Transform3D worldInv = _previewWorldRoot.GlobalTransform.AffineInverse();
-            Vector3 p0 = worldInv * (_faceEditTransformPivotWorld - axis * 1.5f);
-            Vector3 p1 = worldInv * (_faceEditTransformPivotWorld + axis * 1.5f);
+            Vector3 pivotL = worldInv * _faceEditTransformPivotWorld;
+
+            Vector3 camRight = _previewCamera != null ? _previewCamera.GlobalTransform.Basis.X.Normalized() : Vector3.Right;
+            Vector3 camUp = _previewCamera != null ? _previewCamera.GlobalTransform.Basis.Y.Normalized() : Vector3.Up;
+            Vector3 camRightL = (worldInv.Basis * camRight).Normalized();
+            Vector3 camUpL = (worldInv.Basis * camUp).Normalized();
+
+            Color axisCol = _faceEditAxisLock switch
+            {
+                1 => new Color(1.0f, 0.28f, 0.28f, 0.95f),
+                2 => new Color(0.32f, 0.96f, 0.38f, 0.95f),
+                3 => new Color(0.34f, 0.66f, 1.0f, 0.95f),
+                _ => new Color(0.30f, 0.94f, 1.0f, 0.95f)
+            };
+
             var im = (ImmediateMesh)_faceEditAxisLine3D.Mesh;
             im.ClearSurfaces();
             im.SurfaceBegin(Mesh.PrimitiveType.Lines);
-            im.SurfaceSetColor(col); im.SurfaceAddVertex(p0);
-            im.SurfaceSetColor(col); im.SurfaceAddVertex(p1);
+
+            void AddLine(Vector3 a, Vector3 b, Color c)
+            {
+                im.SurfaceSetColor(c); im.SurfaceAddVertex(a);
+                im.SurfaceSetColor(c); im.SurfaceAddVertex(b);
+            }
+
+            void AddArrowHead(Vector3 tip, Vector3 dir, float headLen, Color c)
+            {
+                if (dir.LengthSquared() < 1e-8f) return;
+                Vector3 d = dir.Normalized();
+                Vector3 side = d.Cross(camUpL);
+                if (side.LengthSquared() < 1e-6f) side = d.Cross(camRightL);
+                side = side.Normalized();
+                Vector3 wing1 = tip - d * headLen + side * (headLen * 0.45f);
+                Vector3 wing2 = tip - d * headLen - side * (headLen * 0.45f);
+                AddLine(tip, wing1, c);
+                AddLine(tip, wing2, c);
+            }
+
+            void AddCircle(Vector3 center, float radius, int segs, Color c)
+            {
+                if (radius < 1e-4f) return;
+                for (int i = 0; i < segs; i++)
+                {
+                    float a0 = (i / (float)segs) * Mathf.Tau;
+                    float a1 = ((i + 1) / (float)segs) * Mathf.Tau;
+                    Vector3 p0 = center + (camRightL * MathF.Cos(a0) + camUpL * MathF.Sin(a0)) * radius;
+                    Vector3 p1 = center + (camRightL * MathF.Cos(a1) + camUpL * MathF.Sin(a1)) * radius;
+                    AddLine(p0, p1, c);
+                }
+            }
+
+            // 1. Pivot crosshair (Blender-style origin indicator)
+            float cr = 0.025f;
+            Color pivotCol = new Color(1.0f, 0.92f, 0.45f, 0.95f);
+            AddLine(pivotL - camRightL * cr, pivotL + camRightL * cr, pivotCol);
+            AddLine(pivotL - camUpL * cr, pivotL + camUpL * cr, pivotCol);
+
+            // 2. Full RGB axis lock guide line when X/Y/Z is active
+            if (_faceEditAxisLock != 0)
+            {
+                Vector3 axis = _faceEditAxisLock switch
+                {
+                    1 => Vector3.Right,
+                    2 => Vector3.Up,
+                    _ => Vector3.Back
+                };
+                Vector3 p0 = worldInv * (_faceEditTransformPivotWorld - axis * 1.5f);
+                Vector3 p1 = worldInv * (_faceEditTransformPivotWorld + axis * 1.5f);
+                AddLine(p0, p1, new Color(axisCol.R, axisCol.G, axisCol.B, 0.65f));
+            }
+
+            // 3. Mode-specific Blender-style guide geometry
+            if (_faceEditTransformMode == FaceEditTransformMode.Move)
+            {
+                Vector3 destL = worldInv * (_faceEditTransformPivotWorld + _faceEditLastMoveDeltaWorld);
+                Vector3 moveVec = destL - pivotL;
+                if (moveVec.Length() > 0.002f)
+                {
+                    AddLine(pivotL, destL, axisCol);
+                    AddArrowHead(destL, moveVec, Math.Clamp(moveVec.Length() * 0.25f, 0.015f, 0.045f), axisCol);
+                    AddCircle(destL, 0.014f, 12, Colors.White);
+                }
+            }
+            else if (_faceEditTransformMode == FaceEditTransformMode.Scale)
+            {
+                float baseR = 0.12f;
+                AddCircle(pivotL, baseR, 28, new Color(0.75f, 0.78f, 0.84f, 0.55f));
+                AddCircle(pivotL, baseR * Math.Clamp(_faceEditLastScaleFactor, 0.15f, 3.0f), 32, axisCol);
+
+                Vector3 curL = worldInv * _faceEditLastCursorWorld;
+                Vector3 ray = curL - pivotL;
+                if (ray.Length() > 0.004f)
+                {
+                    // Blender-style dashed radial line from pivot to cursor
+                    int dashes = 10;
+                    for (int i = 0; i < dashes; i += 2)
+                    {
+                        Vector3 d0 = pivotL.Lerp(curL, i / (float)dashes);
+                        Vector3 d1 = pivotL.Lerp(curL, Math.Min(1f, (i + 1) / (float)dashes));
+                        AddLine(d0, d1, new Color(1.0f, 1.0f, 1.0f, 0.85f));
+                    }
+                    AddArrowHead(curL, ray, 0.022f, axisCol);
+                }
+            }
+            else if (_faceEditTransformMode == FaceEditTransformMode.Inflate)
+            {
+                float baseR = 0.10f;
+                float curR = MathF.Max(0.015f, baseR + _faceEditLastInflateMeters);
+                AddCircle(pivotL, baseR, 24, new Color(0.75f, 0.78f, 0.84f, 0.50f));
+                AddCircle(pivotL, curR, 28, axisCol);
+                AddLine(pivotL + camRightL * baseR, pivotL + camRightL * curR, Colors.White);
+                AddLine(pivotL - camRightL * baseR, pivotL - camRightL * curR, Colors.White);
+            }
+            else if (_faceEditTransformMode == FaceEditTransformMode.Extrude)
+            {
+                Vector3 extAxisW = _faceEditAxisLock switch
+                {
+                    1 => Vector3.Right,
+                    2 => Vector3.Up,
+                    3 => Vector3.Back,
+                    _ => _extrudeWorldAxis
+                };
+                Vector3 tipW = _faceEditTransformPivotWorld + extAxisW * _extrudeCurrentDistMeters;
+                Vector3 tipL = worldInv * tipW;
+                Vector3 segL = tipL - pivotL;
+                // Subtle full guide rail along extrusion direction
+                AddLine(worldInv * (_faceEditTransformPivotWorld - extAxisW * 0.40f),
+                        worldInv * (_faceEditTransformPivotWorld + extAxisW * 0.65f),
+                        new Color(axisCol.R, axisCol.G, axisCol.B, 0.35f));
+
+                if (segL.Length() > 0.002f)
+                {
+                    AddLine(pivotL, tipL, axisCol);
+                    AddArrowHead(tipL, segL, Math.Clamp(segL.Length() * 0.28f, 0.015f, 0.045f), axisCol);
+
+                    // Tick marks for each extruded ring division
+                    Vector3 tickSide = segL.Normalized().Cross(camUpL);
+                    if (tickSide.LengthSquared() < 1e-6f) tickSide = segL.Normalized().Cross(camRightL);
+                    tickSide = tickSide.Normalized() * 0.016f;
+                    int segs = Math.Max(1, _extrudeSegments);
+                    for (int ri = 1; ri <= segs; ri++)
+                    {
+                        Vector3 tk = pivotL.Lerp(tipL, ri / (float)segs);
+                        AddLine(tk - tickSide, tk + tickSide, Colors.White);
+                    }
+                }
+            }
+
             im.SurfaceEnd();
             _faceEditAxisLine3D.Visible = true;
         }
 
         private void BeginFaceEditTransform(FaceEditTransformMode mode, Vector2? startMouseOverride = null)
         {
-            if (!IsFaceEditActive() || _previewCamera == null) return;
+            if (!IsFaceEditActive() || _previewCamera == null)
+            {
+                SyncImportedSculptViewportHud();
+                return;
+            }
             if (GetFaceEditSelectedTriCount() == 0)
             {
+                SyncImportedSculptViewportHud();
                 SetBottomStatus("Select one or more faces first (Lasso / Box / Paint / Island), then press G (Move), S (Scale), or Alt+S (Inflate).", StatusTone.Warning);
                 return;
             }
@@ -253,6 +392,10 @@ namespace DeadlockPlayground.UI
             _faceEditTransformMode = mode;
             _faceEditAxisLock = 0;
             _faceEditTransformMutated = false;
+            _faceEditLastMoveDeltaWorld = Vector3.Zero;
+            _faceEditLastScaleFactor = 1.0f;
+            _faceEditLastInflateMeters = 0.0f;
+            _faceEditLastCursorWorld = _faceEditTransformPivotWorld;
             _faceEditPreTransformSnapshot = CaptureMeshEditHistorySnapshot($"{mode} Faces");
             _faceEditAffectedVerts.Clear();
 
@@ -429,6 +572,11 @@ namespace DeadlockPlayground.UI
             float scaleFactor = Math.Clamp(1f + mouseDx, 0.15f, 3.0f);
             float inflateDist = mouseDx * 0.18f;
 
+            _faceEditLastMoveDeltaWorld = deltaWorld;
+            _faceEditLastScaleFactor = scaleFactor;
+            _faceEditLastInflateMeters = inflateDist;
+            _faceEditLastCursorWorld = curHit;
+
             var dirtyCaches = new HashSet<ImpSculptSurfaceCache>();
             var activeDeltas = GetActiveSculptDeltaDict();
             foreach (var item in _faceEditAffectedVerts)
@@ -470,6 +618,28 @@ namespace DeadlockPlayground.UI
             {
                 ApplyLiveImportedSculptPreview(dirtyCaches);
                 RefreshFaceEditOverlay3D();
+            }
+            UpdateFaceEditAxisGuideVisual();
+
+            string axisTag = _faceEditAxisLock switch { 1 => "X", 2 => "Y", 3 => "Z", _ => "Free" };
+            if (_faceEditTransformMode == FaceEditTransformMode.Move)
+            {
+                SetBottomStatus(
+                    $"Move [{axisTag}]  ΔX {deltaWorld.X * 100f:+0.0;-0.0;0.0}cm  ΔY {deltaWorld.Y * 100f:+0.0;-0.0;0.0}cm  ΔZ {deltaWorld.Z * 100f:+0.0;-0.0;0.0}cm  (|Δ| {deltaWorld.Length() * 100f:F1}cm)  ·  X/Y/Z Lock · O Prop · LMB Apply · RMB Cancel",
+                    StatusTone.Info);
+            }
+            else if (_faceEditTransformMode == FaceEditTransformMode.Scale)
+            {
+                int pct = Mathf.RoundToInt((scaleFactor - 1f) * 100f);
+                SetBottomStatus(
+                    $"Scale [{axisTag}]  {scaleFactor:F2}× ({pct:+0;-0;0}%)  ·  X/Y/Z Lock · O Prop · LMB Apply · RMB Cancel",
+                    StatusTone.Info);
+            }
+            else if (_faceEditTransformMode == FaceEditTransformMode.Inflate)
+            {
+                SetBottomStatus(
+                    $"Inflate  {inflateDist * 100f:+0.0;-0.0;0.0}cm  ·  O Prop · LMB Apply · RMB Cancel",
+                    StatusTone.Info);
             }
         }
 
@@ -573,6 +743,7 @@ namespace DeadlockPlayground.UI
             }
             else
             {
+                SyncImportedSculptViewportHud();
                 SetBottomStatus("Select faces (Lasso/Box/Paint/Island) or pick an open rim (R) first, then press E to extrude.", StatusTone.Warning);
                 return;
             }
@@ -653,6 +824,7 @@ namespace DeadlockPlayground.UI
 
             RefreshImportedSculptPreviewFromCurrentSettings();
             UpdateExtrudeLiveStatusLabel();
+            UpdateFaceEditAxisGuideVisual();
         }
 
         private void ExecuteContextualMeshAction(MeshExpansionOpKind kind)
@@ -768,13 +940,34 @@ namespace DeadlockPlayground.UI
             SetBottomStatus($"Applied {(kind == MeshExpansionOpKind.GraftLoopToHeroBody ? "Graft to Body" : "Fill Hole")} (Ctrl+Z to undo).", StatusTone.Success);
         }
 
+        /// <summary>
+        /// Maps visible (post-cut) triangle indices in <paramref name="visTriCount"/> back to their true
+        /// pristine triangle indices before any previous cuts were filtered out.
+        /// </summary>
+        private static int[] BuildVisibleToOriginalTriMap(int visTriCount, HashSet<int> existingCut)
+        {
+            var map = new int[visTriCount];
+            if (existingCut == null || existingCut.Count == 0)
+            {
+                for (int i = 0; i < visTriCount; i++) map[i] = i;
+                return map;
+            }
+            int orig = 0;
+            for (int v = 0; v < visTriCount; v++)
+            {
+                while (existingCut.Contains(orig)) orig++;
+                map[v] = orig++;
+            }
+            return map;
+        }
+
         private void DeleteSelectedFacesInEditMode()
         {
             if (!IsFaceEditActive()) return;
             int selCount = GetFaceEditSelectedTriCount();
             if (selCount == 0)
             {
-                SetBottomStatus("Select faces first, then press X or Delete to cut them away.", StatusTone.Warning);
+                SetBottomStatus("Select faces first, then press X or click Cut Selected to remove them.", StatusTone.Warning);
                 return;
             }
 
@@ -784,10 +977,25 @@ namespace DeadlockPlayground.UI
             foreach (var (surfKey, triSet) in _faceEditSelectedTris)
             {
                 if (triSet.Count == 0) continue;
+                var cache = FindSculptCacheBySurfaceKey(surfKey);
+                int visTris = (cache?.Indices?.Length ?? 0) / 3;
                 var merged = targetMaskDict.TryGetValue(surfKey, out var existingRle)
                     ? MeshCutEditorCore.DecodeCutMask(existingRle)
                     : new HashSet<int>();
-                merged.UnionWith(triSet);
+
+                if (visTris > 0 && merged.Count > 0)
+                {
+                    var visToOrig = BuildVisibleToOriginalTriMap(visTris, merged);
+                    foreach (int vt in triSet)
+                    {
+                        if ((uint)vt < (uint)visToOrig.Length)
+                            merged.Add(visToOrig[vt]);
+                    }
+                }
+                else
+                {
+                    merged.UnionWith(triSet);
+                }
                 targetMaskDict[surfKey] = MeshCutEditorCore.EncodeCutMask(merged);
             }
 
@@ -797,6 +1005,75 @@ namespace DeadlockPlayground.UI
             UpdateImportedSculptStatusLabel();
             SyncImportedSculptViewportHud();
             SetBottomStatus($"Cut {selCount:N0} face(s) (Ctrl+Z to undo, Ctrl+Y to redo).", StatusTone.Success);
+        }
+
+        private void KeepOnlySelectedFacesInEditMode()
+        {
+            if (!IsFaceEditActive()) return;
+            int selCount = GetFaceEditSelectedTriCount();
+            if (selCount == 0)
+            {
+                SetBottomStatus("Select the faces you want to keep first, then click Keep Only.", StatusTone.Warning);
+                return;
+            }
+
+            var before = CaptureMeshEditHistorySnapshot("Keep Only Selected Faces");
+            var targetMaskDict = _isEditingVanillaTarget ? _originalMeshCutMasks : _importedMeshCutMasks;
+            int cutTotal = 0;
+
+            foreach (var c in _impSculptCaches)
+            {
+                int visTris = (c.Indices?.Length ?? 0) / 3;
+                if (visTris <= 0) continue;
+
+                _faceEditSelectedTris.TryGetValue(c.SurfaceKey, out var keptVisTris);
+                var cutSet = targetMaskDict.TryGetValue(c.SurfaceKey, out var existingRle)
+                    ? MeshCutEditorCore.DecodeCutMask(existingRle)
+                    : new HashSet<int>();
+                var visToOrig = BuildVisibleToOriginalTriMap(visTris, cutSet);
+
+                for (int vt = 0; vt < visTris; vt++)
+                {
+                    if (keptVisTris == null || !keptVisTris.Contains(vt))
+                    {
+                        if (cutSet.Add(visToOrig[vt])) cutTotal++;
+                    }
+                }
+                if (cutSet.Count > 0)
+                    targetMaskDict[c.SurfaceKey] = MeshCutEditorCore.EncodeCutMask(cutSet);
+            }
+
+            _faceEditSelectedTris.Clear();
+            _meshEditHistory.PushBeforeMutation(before, "Keep Only Selected Faces");
+            RefreshImportedSculptPreviewFromCurrentSettings();
+            UpdateImportedSculptStatusLabel();
+            SyncImportedSculptViewportHud();
+            SetBottomStatus($"Kept {selCount:N0} face(s) and cut {cutTotal:N0} unselected face(s) (Ctrl+Z to undo).", StatusTone.Success);
+        }
+
+        private void RestoreCutFacesInEditMode()
+        {
+            var targetMaskDict = _isEditingVanillaTarget ? _originalMeshCutMasks : _importedMeshCutMasks;
+            var keysToClear = _impSculptCaches
+                .Select(c => c.SurfaceKey)
+                .Where(k => targetMaskDict.ContainsKey(k))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (keysToClear.Count == 0)
+            {
+                SetBottomStatus("No cut faces to restore on the current target.", StatusTone.Info);
+                return;
+            }
+
+            var before = CaptureMeshEditHistorySnapshot("Restore Cut Faces");
+            foreach (var k in keysToClear) targetMaskDict.Remove(k);
+
+            _meshEditHistory.PushBeforeMutation(before, "Restore Cut Faces");
+            RefreshImportedSculptPreviewFromCurrentSettings();
+            UpdateImportedSculptStatusLabel();
+            SyncImportedSculptViewportHud();
+            SetBottomStatus($"Restored all cut faces on {keysToClear.Count} surface(s) (Ctrl+Z to undo).", StatusTone.Success);
         }
 
         private int PickBoundaryLoopAtScreenPos(Vector2 mousePos, float maxDistPx = 18f)
@@ -909,26 +1186,50 @@ namespace DeadlockPlayground.UI
                     : Transform3D.Identity;
                 Transform3D heroInv = heroGlobal.AffineInverse();
                 int triCnt = cache.Indices.Length / 3;
+                const float cellSize = 0.035f;
+                const float invCell = 1f / cellSize;
+                float maxDistSq = cellSize * cellSize;
+
                 var triCentersHero = new Vector3[triCnt];
+                var grid = new Dictionary<(int, int, int), List<int>>(triCnt);
                 for (int t = 0; t < triCnt; t++)
                 {
                     int o = t * 3;
                     Vector3 cW = (cache.CurrentWorldVerts[cache.Indices[o]] +
                                   cache.CurrentWorldVerts[cache.Indices[o + 1]] +
                                   cache.CurrentWorldVerts[cache.Indices[o + 2]]) / 3f;
-                    triCentersHero[t] = heroInv * cW;
+                    Vector3 ch = heroInv * cW;
+                    triCentersHero[t] = ch;
+                    var key = (Mathf.FloorToInt(ch.X * invCell), Mathf.FloorToInt(ch.Y * invCell), Mathf.FloorToInt(ch.Z * invCell));
+                    if (!grid.TryGetValue(key, out var bucket))
+                    {
+                        bucket = new List<int>(4);
+                        grid[key] = bucket;
+                    }
+                    bucket.Add(t);
                 }
+
                 var mirrored = new List<int>();
                 foreach (int t in toApply)
                 {
                     if ((uint)t >= (uint)triCnt) continue;
                     Vector3 target = new Vector3(-triCentersHero[t].X, triCentersHero[t].Y, triCentersHero[t].Z);
+                    int gx = Mathf.FloorToInt(target.X * invCell);
+                    int gy = Mathf.FloorToInt(target.Y * invCell);
+                    int gz = Mathf.FloorToInt(target.Z * invCell);
                     int bestT = -1;
-                    float bestDSq = 0.035f * 0.035f;
-                    for (int cand = 0; cand < triCnt; cand++)
+                    float bestDSq = maxDistSq;
+                    for (int dx = -1; dx <= 1; dx++)
+                    for (int dy = -1; dy <= 1; dy++)
+                    for (int dz = -1; dz <= 1; dz++)
                     {
-                        float dSq = triCentersHero[cand].DistanceSquaredTo(target);
-                        if (dSq < bestDSq) { bestDSq = dSq; bestT = cand; }
+                        if (!grid.TryGetValue((gx + dx, gy + dy, gz + dz), out var bucket)) continue;
+                        for (int bi = 0; bi < bucket.Count; bi++)
+                        {
+                            int cand = bucket[bi];
+                            float dSq = triCentersHero[cand].DistanceSquaredTo(target);
+                            if (dSq < bestDSq) { bestDSq = dSq; bestT = cand; }
+                        }
                     }
                     if (bestT >= 0) mirrored.Add(bestT);
                 }
@@ -1236,6 +1537,7 @@ namespace DeadlockPlayground.UI
             float bestT = float.MaxValue;
             foreach (var c in _impSculptCaches)
             {
+                if (!IsSculptCacheVisibleForSelection(c)) continue;
                 int triCnt = c.Indices.Length / 3;
                 for (int t = 0; t < triCnt; t++)
                 {
@@ -1310,12 +1612,24 @@ namespace DeadlockPlayground.UI
             }
         }
 
+        private bool IsSculptCacheVisibleForSelection(ImpSculptSurfaceCache c)
+        {
+            if (c?.DisplayMi == null || !GodotObject.IsInstanceValid(c.DisplayMi) || !c.DisplayMi.Visible)
+                return false;
+            if (_hiddenSurfaceMaterial != null && c.DisplayMi.Mesh != null &&
+                c.SurfaceIndex >= 0 && c.SurfaceIndex < c.DisplayMi.Mesh.GetSurfaceCount() &&
+                ReferenceEquals(c.DisplayMi.GetSurfaceOverrideMaterial(c.SurfaceIndex), _hiddenSurfaceMaterial))
+                return false;
+            return true;
+        }
+
         private void SelectFacesInLassoOrBox(IReadOnlyList<Vector2> poly, Rect2? box, MeshCutSelectOp op)
         {
             if (op == MeshCutSelectOp.Replace) _faceEditSelectedTris.Clear();
             Vector3 camPos = _previewCamera.GlobalPosition;
             foreach (var c in _impSculptCaches)
             {
+                if (!IsSculptCacheVisibleForSelection(c)) continue;
                 var tris = new List<int>();
                 int triCnt = c.Indices.Length / 3;
                 for (int t = 0; t < triCnt; t++)

@@ -197,16 +197,19 @@ namespace DeadlockPlayground.UI
                 : -1;
             RigFamily? rigFamilyOverride = famId >= 0 ? (RigFamily)famId : null;
 
-            // In Accessory workflow, honor BOTH explicit Tab 1 "Hide/Replace" checkboxes AND any vanilla hero meshes
-            // unchecked in Tab 4 ("Keep from Original Hero") so hidden vanilla meshes NEVER come back after Confirm/Export!
+            // In Accessory or Additional Character Slot (e.g. Calico's Cat cat_ / Mo & Krill rider_) workflow,
+            // honor BOTH explicit Tab 1 "Hide/Replace" checkboxes AND any vanilla hero meshes unchecked in Tab 4
+            // ("Keep from Original Hero") so hidden vanilla meshes NEVER come back after Confirm/Export,
+            // and NEVER wipe the main hero (e.g. Calico herself) via FullReplacement!
+            bool isSubCharSlot = _isAdditionalCharacterSlot || !string.IsNullOrEmpty(_targetRigPrefix);
             var effectiveReplacedTargets = new List<string>();
             var effectiveIntent = _workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace
                 ? _accessoryIntent
                 : CustomModelAutoRigger.AccessoryIntent.FullCharacter;
-            if (_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace)
+            if (_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace || isSubCharSlot)
             {
                 var hiddenSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                if (_accessoryIntent == CustomModelAutoRigger.AccessoryIntent.ReplacePart)
+                if (_accessoryIntent == CustomModelAutoRigger.AccessoryIntent.ReplacePart || isSubCharSlot)
                 {
                     foreach (var c in _accReplaceCheckboxes)
                     {
@@ -219,12 +222,41 @@ namespace DeadlockPlayground.UI
                     if (GodotObject.IsInstanceValid(keepChk) && !keepChk.ButtonPressed && keepChk.HasMeta("SubmeshName"))
                         hiddenSet.Add(keepChk.GetMeta("SubmeshName").AsString());
                 }
+
+                // For a secondary sub-rig (e.g. cat_ -> cat_v2, rider_ -> krill/rider), if the user didn't explicitly
+                // check a replacement mesh, automatically replace ONLY the sub-rig's matching vanilla mesh(es)
+                // so the main hero (Calico / Mo) stays 100% visible!
+                if (hiddenSet.Count == 0 && !string.IsNullOrEmpty(_targetRigPrefix))
+                {
+                    string prefixStem = _targetRigPrefix.TrimEnd('_').ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(prefixStem))
+                    {
+                        foreach (var keepChk in _heroKeepCheckboxes)
+                        {
+                            if (!GodotObject.IsInstanceValid(keepChk) || !keepChk.HasMeta("SubmeshName")) continue;
+                            string sName = keepChk.GetMeta("SubmeshName").AsString();
+                            if (sName.Contains(prefixStem, StringComparison.OrdinalIgnoreCase))
+                                hiddenSet.Add(sName);
+                        }
+                    }
+                }
+
                 if (hiddenSet.Count > 0)
                 {
                     effectiveReplacedTargets.AddRange(hiddenSet);
                     effectiveIntent = CustomModelAutoRigger.AccessoryIntent.ReplacePart;
                 }
+                else if (isSubCharSlot)
+                {
+                    effectiveIntent = CustomModelAutoRigger.AccessoryIntent.AddAccessory;
+                }
             }
+
+            var resolvedReplaceMode = isSubCharSlot
+                ? CustomModelAutoRigger.ReplaceMode.PartialAccessory
+                : (_optReplaceMode.Selected >= 0
+                    ? (CustomModelAutoRigger.ReplaceMode)_optReplaceMode.GetItemId(_optReplaceMode.Selected)
+                    : CustomModelAutoRigger.ReplaceMode.FullReplacement);
 
             return new CustomModelAutoRigger.RiggingOptions
             {
@@ -241,8 +273,14 @@ namespace DeadlockPlayground.UI
                 CustomArmForwardDeg = (float)(_sliderArmForward?.Value ?? 0.0),
                 CustomElbowStraightenPct = (float)(_sliderElbowStraight?.Value ?? 0.0),
                 CustomLegSpreadDeg = (float)(_sliderLegSpread?.Value ?? 0.0),
+                CustomReferencePoseRotations = _customReferencePoseRotations.Count > 0
+                    ? new Dictionary<string, Quaternion>(_customReferencePoseRotations, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase),
+                CustomReferencePosePositions = _customReferencePosePositions.Count > 0
+                    ? new Dictionary<string, Vector3>(_customReferencePosePositions, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase),
                 RigidBoneName = rigidBoneStr,
-                Mode = _optReplaceMode.Selected >= 0 ? (CustomModelAutoRigger.ReplaceMode)_optReplaceMode.GetItemId(_optReplaceMode.Selected) : CustomModelAutoRigger.ReplaceMode.FullReplacement,
+                Mode = resolvedReplaceMode,
                 IncludedImportedSubmeshNames = _importedSubmeshCheckboxes
                     .Where(c => c.ButtonPressed && c.HasMeta("SubmeshName"))
                     .Select(c => c.GetMeta("SubmeshName").AsString())
@@ -508,6 +546,17 @@ namespace DeadlockPlayground.UI
             options.AlignedTransform = _previewModelRoot.Transform;
             options.IsPreviewOnly = true;
             options.SuppressClothSubdivision = IsWeightPaintActive();
+
+            if (_workflowIntent == ImportWorkflowIntent.VanillaMeshEdit)
+            {
+                _previewModelRoot.Visible = false;
+                CustomModelAutoRigger.RecomputeHeroDeformations(_previewHeroClone, options);
+                ApplyGhostMaterialToClone(_previewHeroClone);
+                if (IsImportedSculptActive()) ApplyImpSculptIsolationVisibility();
+                if (_previewHeroClone != null) _previewHeroClone.Visible = true;
+                SetBottomStatus("Vanilla hero meshes updated.", StatusTone.Success);
+                return;
+            }
 
             var result = CustomModelAutoRigger.RigAndBind(_previewModelInstance, _previewHeroClone, options);
             if (result.Success)
@@ -1804,6 +1853,9 @@ namespace DeadlockPlayground.UI
             if (_previewHeroSkeleton == null || _previewHeroSkeleton.GetBoneCount() == 0)
                 return true;
 
+            if (IsNonHumanoidExtraModelTarget())
+                return true;
+
             if (_workflowIntent != ImportWorkflowIntent.FullCharacter)
                 return true;
 
@@ -2097,6 +2149,37 @@ namespace DeadlockPlayground.UI
             // CRITICAL: Use local Transform, NEVER GlobalTransform, so scale and rotation are fully preserved!
             options.AlignedTransform = _previewModelRoot.Transform;
             LastRiggingOptions = options;
+
+            // Standalone Vanilla Mesh Edit mode has no external imported model — apply edits directly to the live hero!
+            if (_workflowIntent == ImportWorkflowIntent.VanillaMeshEdit)
+            {
+                options.SlotId = "vanilla_mesh_edits";
+                options.Mode = CustomModelAutoRigger.ReplaceMode.PartialAccessory;
+                string containerName = CustomModelAutoRigger.GetContainerNameForSlot(options.SlotId);
+                var vanillaContainer = _liveHeroNode.GetNodeOrNull<Node3D>(containerName);
+                if (vanillaContainer == null || !GodotObject.IsInstanceValid(vanillaContainer))
+                {
+                    vanillaContainer = new Node3D { Name = containerName };
+                    _liveHeroNode.AddChild(vanillaContainer);
+                }
+                CustomModelAutoRigger.ApplyReplacementMode(_liveHeroNode, new List<MeshInstance3D>(), options, vanillaContainer);
+                CustomModelAutoRigger.RecomputeHeroDeformations(_liveHeroNode);
+
+                Visible = false;
+                Input.MouseMode = Input.MouseModeEnum.Visible;
+                GetViewport()?.GuiReleaseFocus();
+                try
+                {
+                    DeadlockPlayground.Core.SessionCrashGuard.ClearImporterDraft();
+                    EmitSignal(SignalName.RiggingConfirmed);
+                }
+                finally
+                {
+                    CleanupPreviewResources();
+                    QueueFree();
+                }
+                return;
+            }
 
             // Apply rigging and skinning directly to live hero in the main viewport!
             var result = CustomModelAutoRigger.RigAndBind(_liveImportedScene, _liveHeroNode, options);

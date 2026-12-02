@@ -379,6 +379,24 @@ namespace DeadlockPlayground.UI
             _btnMirrorBones.Pressed += OnMirrorBonesPressed;
             actionsFlow.AddChild(_btnMirrorBones);
 
+            var btnRemapMarkPhysics = new Button
+            {
+                Text = "+ Mark Bone as Physics",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(150, 30),
+                TooltipText = "Search and mark any existing source bone (and its child chain) as a live physics/jiggle chain."
+            };
+            SetButtonIcon(btnRemapMarkPhysics, "res://assets/at-icons/bone.svg", 15);
+            btnRemapMarkPhysics.Pressed += () =>
+            {
+                OpenSourceBonePickerPopup(
+                    "Mark Existing Bone (+ Children) as Physics",
+                    _selectedViewportBoneName ?? "",
+                    (pickedBone) => PromoteExistingSourceBoneToPhysicsChain(pickedBone),
+                    allowClear: false);
+            };
+            actionsFlow.AddChild(btnRemapMarkPhysics);
+
             _btnClearUnmatchedBones = new Button
             {
                 Text = "Clear Unmatched",
@@ -565,6 +583,7 @@ namespace DeadlockPlayground.UI
             addClothPopup.AddItem("Skirt Flap (Pelvis)", 4);
             addClothPopup.AddSeparator();
             addClothPopup.AddItem("Custom Chain (Any Bone)...", 5);
+            addClothPopup.AddItem("Mark Existing Model Bone as Physics...", 6);
             addClothPopup.IdPressed += (id) =>
             {
                 switch (id)
@@ -574,6 +593,13 @@ namespace DeadlockPlayground.UI
                     case 2: SpawnSyntheticChainTemplate("hair_side_L", "head", new Vector3(0.14f, 0.04f, 0.02f), new Vector3(0.24f, -0.97f, 0.0f), 0.32f, 0.11f, 3, PhysicsPresetCatalog.MediumHairId); break;
                     case 3: SpawnSyntheticChainTemplate("cape_center", "spine_3", new Vector3(0f, 0.08f, -0.18f), new Vector3(0f, -0.94f, -0.34f), 0.72f, 0.18f, 5, PhysicsPresetCatalog.CapeCloakId); break;
                     case 4: SpawnSyntheticChainTemplate("skirt_back", "pelvis", new Vector3(0f, -0.02f, -0.16f), new Vector3(0f, -0.95f, -0.30f), 0.48f, 0.15f, 4, PhysicsPresetCatalog.HeavySkirtDressId); break;
+                    case 6:
+                        OpenSourceBonePickerPopup(
+                            "Mark Existing Bone (+ Children) as Physics",
+                            _selectedViewportBoneName ?? "",
+                            (pickedBone) => PromoteExistingSourceBoneToPhysicsChain(pickedBone),
+                            allowClear: false);
+                        break;
                     default:
                     {
                         string anchor = (!string.IsNullOrEmpty(_selectedViewportBoneName) && _previewHeroSkeleton != null && _previewHeroSkeleton.FindBone(_selectedViewportBoneName) >= 0)
@@ -585,6 +611,24 @@ namespace DeadlockPlayground.UI
                 }
             };
             bulkPhysRow.AddChild(btnAddClothMenu);
+
+            var btnMarkExistingPhys = new Button
+            {
+                Text = "+ Mark Bone as Physics",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(148, 26),
+                TooltipText = "Pick any existing bone from your imported model (and its child chain) to turn it into a live physics/jiggle chain."
+            };
+            ImporterStyle.ApplyFontSize(btnMarkExistingPhys, ImporterStyle.FontHint);
+            btnMarkExistingPhys.Pressed += () =>
+            {
+                OpenSourceBonePickerPopup(
+                    "Mark Existing Bone (+ Children) as Physics",
+                    _selectedViewportBoneName ?? "",
+                    (pickedBone) => PromoteExistingSourceBoneToPhysicsChain(pickedBone),
+                    allowClear: false);
+            };
+            bulkPhysRow.AddChild(btnMarkExistingPhys);
             chainBody.AddChild(bulkPhysRow);
 
             // Compact Scrollable Chain List (bounded height so inspector stays visible!)
@@ -5277,6 +5321,135 @@ namespace DeadlockPlayground.UI
             {
                 _isUpdatingChainInspector = prev;
             }
+        }
+
+        private void PromoteExistingSourceBoneToPhysicsChain(string rootSourceBoneName)
+        {
+            if (string.IsNullOrWhiteSpace(rootSourceBoneName)) return;
+            var srcSkel = GetValidSourceSkeleton();
+            if (srcSkel == null)
+            {
+                SetBottomStatus("No source skeleton found on imported model.", StatusTone.Warning);
+                return;
+            }
+
+            int rootIdx = srcSkel.FindBone(rootSourceBoneName);
+            if (rootIdx < 0)
+            {
+                SetBottomStatus($"Source bone '{rootSourceBoneName}' was not found in the model skeleton.", StatusTone.Warning);
+                return;
+            }
+
+            string exactRootName = srcSkel.GetBoneName(rootIdx);
+
+            // 1. If this bone already belongs to an existing chain, promote that chain to Simulate Physics directly
+            var existingChain = _boneChains.FirstOrDefault(c =>
+                c != null && !c.IsSynthetic &&
+                (string.Equals(c.RootSourceBone, exactRootName, StringComparison.OrdinalIgnoreCase) ||
+                 (c.SourceBoneNames != null && c.SourceBoneNames.Any(b => string.Equals(b, exactRootName, StringComparison.OrdinalIgnoreCase)))));
+            if (existingChain != null)
+            {
+                existingChain.Policy = ChainPolicy.PreservePhysicsChain;
+                foreach (var bn in existingChain.SourceBoneNames) _disabledSourceBones.Remove(bn);
+                if (_chkEnableCustomPhysics != null && !_chkEnableCustomPhysics.ButtonPressed)
+                    _chkEnableCustomPhysics.SetPressedNoSignal(true);
+                if (_chkPhysicsMasterTab3 != null && !_chkPhysicsMasterTab3.ButtonPressed)
+                    _chkPhysicsMasterTab3.SetPressedNoSignal(true);
+                _selectedChain = existingChain;
+                SetBonesSubView(2);
+                RefreshClothingChainsPanel();
+                MarkRemapStaleAndRefresh();
+                TriggerRealtimeRigUpdate();
+                SetBottomStatus($"Marked existing chain '{existingChain.Name}' ({existingChain.SourceBoneNames.Count} bone(s)) as Physics.", StatusTone.Success);
+                return;
+            }
+
+            // 2. If the selected root bone was mapped to a core hero slot, unmap it so it can simulate freely
+            var mappedToRoot = _userBoneRemap
+                .Where(kv => string.Equals(kv.Value, exactRootName, StringComparison.OrdinalIgnoreCase))
+                .Select(kv => kv.Key)
+                .ToList();
+            foreach (var k in mappedToRoot) _userBoneRemap.Remove(k);
+
+            // Build lookup of currently mapped source bones so we don't accidentally swallow unrelated core limbs
+            var mappedSourceToHero = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (heroKey, srcName) in _userBoneRemap)
+            {
+                if (!string.IsNullOrWhiteSpace(srcName) && !mappedSourceToHero.ContainsKey(srcName))
+                    mappedSourceToHero[srcName] = heroKey;
+            }
+
+            // 3. Walk up from rootIdx to find the nearest mapped ancestor hero bone as anchor
+            string anchorHero = "spine_3";
+            int anc = srcSkel.GetBoneParent(rootIdx);
+            int guard = 0;
+            while (anc >= 0 && guard++ < 64)
+            {
+                string ancName = srcSkel.GetBoneName(anc);
+                if (mappedSourceToHero.TryGetValue(ancName, out var hBone) && !string.IsNullOrWhiteSpace(hBone))
+                {
+                    anchorHero = hBone;
+                    break;
+                }
+                anc = srcSkel.GetBoneParent(anc);
+            }
+
+            // 4. Collect rootIdx + all unmapped descendants in topological BFS order
+            var collected = new List<string> { exactRootName };
+            var queue = new Queue<int>();
+            queue.Enqueue(rootIdx);
+            int bCount = srcSkel.GetBoneCount();
+            while (queue.Count > 0)
+            {
+                int cur = queue.Dequeue();
+                for (int b = 0; b < bCount; b++)
+                {
+                    if (srcSkel.GetBoneParent(b) != cur) continue;
+                    string childName = srcSkel.GetBoneName(b);
+                    if (mappedSourceToHero.ContainsKey(childName)) continue;
+                    collected.Add(childName);
+                    queue.Enqueue(b);
+                }
+            }
+
+            foreach (var bn in collected) _disabledSourceBones.Remove(bn);
+
+            string lowerRoot = exactRootName.ToLowerInvariant();
+            string lowerAnchor = anchorHero.ToLowerInvariant();
+            string presetId = (lowerAnchor.Contains("head") || lowerAnchor.Contains("neck") || lowerRoot.Contains("hair") || lowerRoot.Contains("ear"))
+                ? PhysicsPresetCatalog.MediumHairId
+                : (lowerAnchor.Contains("pelvis") || lowerRoot.Contains("skirt") || lowerRoot.Contains("dress"))
+                    ? PhysicsPresetCatalog.HeavySkirtDressId
+                    : PhysicsPresetCatalog.CapeCloakId;
+
+            string chainId = $"custom_phys_{exactRootName}_{Guid.NewGuid().ToString("N")[..6]}";
+            var newChain = new BoneChainDef
+            {
+                ChainId = chainId,
+                Name = exactRootName,
+                RootSourceBone = exactRootName,
+                AnchorHeroBone = anchorHero,
+                Policy = ChainPolicy.PreservePhysicsChain,
+                IsSynthetic = false,
+                PresetId = presetId,
+                SourceBoneNames = collected
+            };
+            PhysicsPresetCatalog.ApplyPresetToChain(newChain, presetId);
+            _boneChains.Add(newChain);
+
+            if (_chkEnableCustomPhysics != null && !_chkEnableCustomPhysics.ButtonPressed)
+                _chkEnableCustomPhysics.SetPressedNoSignal(true);
+            if (_chkPhysicsMasterTab3 != null && !_chkPhysicsMasterTab3.ButtonPressed)
+                _chkPhysicsMasterTab3.SetPressedNoSignal(true);
+
+            _selectedChain = newChain;
+            SetBonesSubView(2);
+            RefreshClothingChainsPanel();
+            UpdateBoneMappingValidationBadges();
+            RefreshBoneTabDiffSummary();
+            MarkRemapStaleAndRefresh();
+            TriggerRealtimeRigUpdate();
+            SetBottomStatus($"Marked '{exactRootName}' ({collected.Count} bone(s), anchored to '{anchorHero}') as Physics.", StatusTone.Success);
         }
 
         private void SpawnSyntheticChainTemplate(

@@ -459,6 +459,12 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("imported_mesh_expansion_ops")]
         public List<WorkspaceMeshExpansionOpEntry> ImportedMeshExpansionOps { get; set; } = new();
 
+        [JsonPropertyName("custom_reference_pose_rotations")]
+        public Dictionary<string, float[]> CustomReferencePoseRotations { get; set; } = new();
+
+        [JsonPropertyName("custom_reference_pose_positions")]
+        public Dictionary<string, float[]> CustomReferencePosePositions { get; set; } = new();
+
         public static WorkspaceCustomModelEntry FromRiggingOptions(
             string relativeModelPath,
             string originalFileName,
@@ -482,6 +488,12 @@ namespace DeadlockPlayground.Workspace
                 CustomArmForwardDeg = o.CustomArmForwardDeg,
                 CustomElbowStraightenPct = o.CustomElbowStraightenPct,
                 CustomLegSpreadDeg = o.CustomLegSpreadDeg,
+                CustomReferencePoseRotations = o.CustomReferencePoseRotations != null && o.CustomReferencePoseRotations.Count > 0
+                    ? o.CustomReferencePoseRotations.ToDictionary(kv => kv.Key, kv => new[] { kv.Value.X, kv.Value.Y, kv.Value.Z, kv.Value.W })
+                    : new Dictionary<string, float[]>(),
+                CustomReferencePosePositions = o.CustomReferencePosePositions != null && o.CustomReferencePosePositions.Count > 0
+                    ? o.CustomReferencePosePositions.ToDictionary(kv => kv.Key, kv => new[] { kv.Value.X, kv.Value.Y, kv.Value.Z })
+                    : new Dictionary<string, float[]>(),
                 AutoSnapArmsToHero = o.AutoSnapArmsToHero,
                 AutoSnapLegsToHero = o.AutoSnapLegsToHero,
                 AutoSnapHeadToHero = o.AutoSnapHeadToHero,
@@ -858,6 +870,16 @@ namespace DeadlockPlayground.Workspace
                 CustomArmForwardDeg = CustomArmForwardDeg,
                 CustomElbowStraightenPct = CustomElbowStraightenPct,
                 CustomLegSpreadDeg = CustomLegSpreadDeg,
+                CustomReferencePoseRotations = CustomReferencePoseRotations != null && CustomReferencePoseRotations.Count > 0
+                    ? CustomReferencePoseRotations
+                        .Where(kv => kv.Value != null && kv.Value.Length >= 4)
+                        .ToDictionary(kv => kv.Key, kv => new Quaternion(kv.Value[0], kv.Value[1], kv.Value[2], kv.Value[3]), StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase),
+                CustomReferencePosePositions = CustomReferencePosePositions != null && CustomReferencePosePositions.Count > 0
+                    ? CustomReferencePosePositions
+                        .Where(kv => kv.Value != null && kv.Value.Length >= 3)
+                        .ToDictionary(kv => kv.Key, kv => new Vector3(kv.Value[0], kv.Value[1], kv.Value[2]), StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase),
                 AutoSnapArmsToHero = AutoSnapArmsToHero,
                 AutoSnapLegsToHero = AutoSnapLegsToHero,
                 AutoSnapHeadToHero = AutoSnapHeadToHero,
