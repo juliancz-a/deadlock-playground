@@ -2625,7 +2625,7 @@ namespace DeadlockPlayground.Importer
 
         public static StandardMaterial3D CreateHiddenSurfaceMaterial()
         {
-            return new StandardMaterial3D
+            var mat = new StandardMaterial3D
             {
                 Transparency = BaseMaterial3D.TransparencyEnum.Alpha,
                 AlbedoColor = new Color(0f, 0f, 0f, 0f),
@@ -2633,6 +2633,24 @@ namespace DeadlockPlayground.Importer
                 NoDepthTest = false,
                 ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded
             };
+            mat.SetMeta("IsHiddenSurfaceMaterial", true);
+            return mat;
+        }
+
+        public static bool IsHiddenSurfaceMaterial(Material mat)
+        {
+            if (mat == null || !GodotObject.IsInstanceValid(mat)) return false;
+            if (mat.HasMeta("IsHiddenSurfaceMaterial") && mat.GetMeta("IsHiddenSurfaceMaterial").AsBool())
+                return true;
+            if (mat is StandardMaterial3D sm &&
+                sm.Transparency == BaseMaterial3D.TransparencyEnum.Alpha &&
+                sm.ShadingMode == BaseMaterial3D.ShadingModeEnum.Unshaded &&
+                sm.AlbedoColor.A <= 0.001f &&
+                sm.AlbedoTexture == null)
+            {
+                return true;
+            }
+            return false;
         }
 
         public static string GetContainerNameForSlot(string slotId)

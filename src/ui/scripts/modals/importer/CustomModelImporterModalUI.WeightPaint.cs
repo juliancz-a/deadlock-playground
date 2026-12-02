@@ -308,7 +308,9 @@ namespace DeadlockPlayground.UI
                         _previewGizmo.Deselect(_gizmoDummyTarget);
                 }
                 bool hasClothSubdiv = HasAnyClothSubdivisionEnabled();
-                if (hasClothSubdiv || _pinsDirtyNeedsRigRebuild || _previewRiggedContainer == null || !GodotObject.IsInstanceValid(_previewRiggedContainer))
+                bool hasPendingTransformRebuild = _rigUpdatePending ||
+                    (_liveRigDebounceTimer != null && GodotObject.IsInstanceValid(_liveRigDebounceTimer) && _liveRigDebounceTimer.TimeLeft > 0);
+                if (hasClothSubdiv || _pinsDirtyNeedsRigRebuild || hasPendingTransformRebuild || _previewRiggedContainer == null || !GodotObject.IsInstanceValid(_previewRiggedContainer))
                 {
                     ExecuteLiveRigUpdate();
                     SetPreviewPhysicsPausedForWeightPaint(true);
@@ -320,6 +322,15 @@ namespace DeadlockPlayground.UI
             }
             else
             {
+                if ((_isPaintingWeights || _strokeDirty) && _paintSurfaces.Count > 0)
+                {
+                    if (_pendingStrokeSnapshot != null &&
+                        CustomWeightPaintEditor.HasSurfaceWeightDifference(_pendingStrokeSnapshot, _paintSurfaces))
+                    {
+                        PushWeightUndoSnapshot(_pendingStrokeSnapshot);
+                    }
+                    CommitPaintSurfaceOverrides();
+                }
                 _isPaintingWeights = false;
                 _isDraggingGradient = false;
                 _pendingStrokeSnapshot = null;

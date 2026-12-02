@@ -1868,6 +1868,7 @@ namespace DeadlockPlayground.Importer
                     var referencedClothProxyLeafs = preserveVanillaCloth
                         ? ResolveClothProxyDmxLeafs(decompiledVmdlText)
                         : new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var referencedAnimationPaths = ResolveAnimationListDmxPaths(decompiledVmdlText);
 
                     foreach (var (subFileName, subBytes) in extractedSubfiles)
                     {
@@ -1882,13 +1883,24 @@ namespace DeadlockPlayground.Importer
                             lowerLeaf.Contains("cloth_proxy") ||
                             lowerLeaf.Contains("_cloth") ||
                             lowerLeaf.Contains("cloth_"));
-                        bool isWeaponDmx = !lowerLeaf.Contains("_lod") && (
+                        bool isVanillaAnimation = referencedAnimationPaths.TryGetValue(leafName, out string animRelSourcePath);
+                        bool isWeaponDmx = !lowerLeaf.Contains("_lod") && !isVanillaAnimation && (
                             allowedStandaloneDmxLeafs.Contains(leafName) ||
                             (bundle.HasExplicitKeptVanillaFilter
                                 ? (bundle.AllowedKeptVanillaDmxNames.Contains(stem) || bundle.AllowedKeptVanillaDmxNames.Contains(Path.GetFileNameWithoutExtension(leafName)))
                                 : (!customReplacesWeapon && (lowerLeaf.Contains("gun") || lowerLeaf.Contains("weapon")))));
 
-                        if (isPhysicsShape || isClothProxy || isWeaponDmx)
+                        if (isVanillaAnimation)
+                        {
+                            string outAnimPath = !string.IsNullOrWhiteSpace(animRelSourcePath) && !Path.IsPathRooted(animRelSourcePath)
+                                ? Path.Combine(contentAddonRoot, animRelSourcePath.TrimStart('/').Replace('/', Path.DirectorySeparatorChar))
+                                : Path.Combine(contentModelDir, leafName);
+                            string outAnimDir = Path.GetDirectoryName(outAnimPath);
+                            if (!string.IsNullOrEmpty(outAnimDir)) Directory.CreateDirectory(outAnimDir);
+                            File.WriteAllBytes(outAnimPath, subBytes);
+                            writtenSubfileNames.Add(leafName);
+                        }
+                        else if (isPhysicsShape || isClothProxy || isWeaponDmx)
                         {
                             string outSubPath = Path.Combine(contentModelDir, leafName);
                             File.WriteAllBytes(outSubPath, subBytes);
@@ -2420,7 +2432,11 @@ namespace DeadlockPlayground.Importer
                         Type = ModelExtract.ModelExtractType.Default,
                         ReconstructSoftbody = reconstructSoftbody
                     };
-                    extractor.AnimationsToExtract.Clear();
+                    // Preserve embedded vanilla sequences (respawn_countdown_idle, ui_shop, ui_hero_select,
+                    // zipline_attached_loop, etc.) so AnimGraph2 & legacy heroes never fall back to A-pose
+                    // during respawn, hero select, or shop preview. For legacy heroes with 100+ embedded
+                    // sequences, filter down to essential respawn/UI/bind clips so compilation stays fast.
+                    FilterEmbeddedAnimationsToPreserve(extractor.AnimationsToExtract, vmdlCPath);
                     using var contentFile = extractor.ToContentFile();
                     if (contentFile.Data != null && contentFile.Data.Length > 0)
                     {
@@ -2815,6 +2831,145 @@ namespace DeadlockPlayground.Importer
         }
 
         /// <summary>
+        /// Keeps embedded vanilla animations in <see cref="ModelExtract.AnimationsToExtract"/> so
+        /// sequences played directly from the compiled .vmdl_c (such as <c>respawn_countdown_idle</c>,
+        /// <c>ui_shop</c>, <c>ui_hero_select</c>, <c>zipline_attached_loop</c>) never fall back to A-pose.
+        /// Modern AnimGraph 2 heroes have small embedded lists (&lt;= 32) and are preserved in full;
+        /// legacy heroes with hundreds of embedded sequences are filtered to essential respawn/UI/bind clips.
+        /// </summary>
+        private static void FilterEmbeddedAnimationsToPreserve(
+            List<(ValveResourceFormat.ResourceTypes.ModelAnimation.SequenceAnimation Animation, string FileName)> animationsToExtract,
+            string vmdlCPath)
+        {
+            if (animationsToExtract == null || animationsToExtract.Count == 0)
+                return;
+
+            const int FullPreserveThreshold = 32;
+            const int LegacyFilteredCap = 24;
+
+            if (animationsToExtract.Count <= FullPreserveThreshold)
+            {
+                GD.Print($"[CustomModelExporter] Preserving all {animationsToExtract.Count} embedded vanilla animation(s) for '{vmdlCPath}'.");
+                return;
+            }
+
+            static int ClassifyPriority(string name)
+            {
+                if (string.IsNullOrEmpty(name)) return 99;
+                string n = name.ToLowerInvariant();
+                if (n.Contains("respawn") || n.Contains("rebirth"))
+                    return 0;
+                if (n.StartsWith("ui_") || n.Contains("shop") || n.Contains("hero_select") ||
+                    n.Contains("p_select") || n.Contains("loadout") || n.Contains("mvp") ||
+                    n.Contains("overview_sprint") || n.Contains("emote_idle"))
+                    return 1;
+                if (n == "bindpose" || n == "bind_pose" || n == "ref" || n.Contains("zipline_attached"))
+                    return 2;
+                return 99;
+            }
+
+            var kept = animationsToExtract
+                .Select((item, idx) => (item, priority: ClassifyPriority(item.Animation?.Name), idx))
+                .Where(x => x.priority < 99)
+                .OrderBy(x => x.priority)
+                .ThenBy(x => x.idx)
+                .Take(LegacyFilteredCap)
+                .Select(x => x.item)
+                .ToList();
+
+            int originalCount = animationsToExtract.Count;
+            animationsToExtract.Clear();
+            animationsToExtract.AddRange(kept);
+            GD.Print($"[CustomModelExporter] Filtered embedded vanilla animations for '{vmdlCPath}': keeping {kept.Count}/{originalCount} essential respawn/UI/bind sequence(s).");
+        }
+
+        /// <summary>
+        /// Parses every AnimFile <c>source_filename</c> referenced inside the <c>AnimationList</c> block
+        /// of the decompiled vanilla .vmdl and maps its leaf filename to the relative path expected by ModelDoc.
+        /// </summary>
+        private static Dictionary<string, string> ResolveAnimationListDmxPaths(string decompiledVmdlText)
+        {
+            var animMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(decompiledVmdlText)) return animMap;
+
+            var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
+            foreach (var (cls, blockText) in blocks)
+            {
+                if (cls != "AnimationList" || string.IsNullOrEmpty(blockText)) continue;
+                int chIdx = IndexOfChildrenArrayOutsideQuotes(blockText);
+                int ob = chIdx >= 0 ? blockText.IndexOf('[', chIdx) : -1;
+                int cb = ob >= 0 ? FindMatchingBracket(blockText, ob, '[', ']') : -1;
+                if (cb <= ob) continue;
+
+                foreach (var animObj in SplitTopLevelKvObjects(blockText.Substring(ob + 1, cb - ob - 1)))
+                {
+                    string srcFile = ExtractKvStringProperty(animObj, "source_filename");
+                    if (string.IsNullOrEmpty(srcFile)) continue;
+                    string norm = srcFile.Replace('\\', '/').TrimStart('/');
+                    string leaf = Path.GetFileName(norm);
+                    if (!string.IsNullOrEmpty(leaf) && !animMap.ContainsKey(leaf))
+                        animMap[leaf] = norm;
+                }
+            }
+            return animMap;
+        }
+
+        /// <summary>
+        /// Filters a vanilla <c>AnimationList</c> block to keep only <c>AnimBindPose</c> entries and
+        /// <c>AnimFile</c> entries whose staged <c>source_filename</c> exists in <paramref name="availableSubfileNames"/>.
+        /// </summary>
+        private static string FilterAnimationListBlock(
+            string blockText,
+            HashSet<string> availableSubfileNames,
+            out int preservedAnimFileCount)
+        {
+            preservedAnimFileCount = 0;
+            if (string.IsNullOrEmpty(blockText) || availableSubfileNames == null || availableSubfileNames.Count == 0)
+                return null;
+
+            int chIdx = IndexOfChildrenArrayOutsideQuotes(blockText);
+            int ob = chIdx >= 0 ? blockText.IndexOf('[', chIdx) : -1;
+            int cb = ob >= 0 ? FindMatchingBracket(blockText, ob, '[', ']') : -1;
+            if (cb <= ob) return null;
+
+            var keptChildren = new List<string>();
+            foreach (var childObj in SplitTopLevelKvObjects(blockText.Substring(ob + 1, cb - ob - 1)))
+            {
+                string childClass = ExtractKvStringProperty(childObj, "_class");
+                if (string.Equals(childClass, "AnimFile", StringComparison.OrdinalIgnoreCase))
+                {
+                    string srcFile = ExtractKvStringProperty(childObj, "source_filename");
+                    string leaf = !string.IsNullOrEmpty(srcFile) ? Path.GetFileName(srcFile.Replace('\\', '/')) : null;
+                    if (!string.IsNullOrEmpty(leaf) && availableSubfileNames.Contains(leaf))
+                    {
+                        keptChildren.Add(childObj);
+                        preservedAnimFileCount++;
+                    }
+                }
+                else if (string.Equals(childClass, "AnimBindPose", StringComparison.OrdinalIgnoreCase))
+                {
+                    keptChildren.Add(childObj);
+                }
+            }
+
+            if (preservedAnimFileCount == 0)
+                return null;
+
+            var sb = new StringBuilder();
+            sb.AppendLine("\t\t\t{");
+            sb.AppendLine("\t\t\t\t_class = \"AnimationList\"");
+            sb.AppendLine("\t\t\t\tchildren = ");
+            sb.AppendLine("\t\t\t\t[");
+            foreach (string child in keptChildren)
+            {
+                sb.AppendLine("\t\t\t\t\t" + child.Trim() + ",");
+            }
+            sb.AppendLine("\t\t\t\t]");
+            sb.Append("\t\t\t}");
+            return sb.ToString();
+        }
+
+        /// <summary>
         /// Generates the patched ModelDoc .vmdl file by preserving 100% of the vanilla hero's
         /// AttachmentList, NmSkeletonList, AnimGraph2List, AnimConstraintList, WeightListList,
         /// GameDataList, HitboxSetList, Skeleton, and Physics blocks while replacing RenderMeshList,
@@ -3112,7 +3267,15 @@ namespace DeadlockPlayground.Importer
                 {
                     if (cls == "AnimationList")
                     {
-                        outSb.AppendLine(animListBlock + ",");
+                        string preservedAnimBlock = FilterAnimationListBlock(blockText, availableSubfileNames, out int preservedAnimCount);
+                        if (!string.IsNullOrEmpty(preservedAnimBlock) && preservedAnimCount > 0)
+                        {
+                            outSb.AppendLine(preservedAnimBlock + ",");
+                        }
+                        else
+                        {
+                            outSb.AppendLine(animListBlock + ",");
+                        }
                         wroteAnimationList = true;
                         continue;
                     }

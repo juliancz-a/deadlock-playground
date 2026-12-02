@@ -489,14 +489,14 @@ namespace DeadlockPlayground.Importer
                             if (keepSurf)
                             {
                                 Material origMat = mi.HasMeta($"OriginalMaterial_{s}") ? mi.GetMeta($"OriginalMaterial_{s}").As<Material>() : null;
-                                if (origMat != null)
+                                if (origMat != null && !IsHiddenSurfaceMaterial(origMat))
                                     mi.SetSurfaceOverrideMaterial(s, origMat);
-                                else if (curOverride != null && curOverride.HasMeta("IsHiddenSurfaceMaterial"))
+                                else if (IsHiddenSurfaceMaterial(curOverride))
                                     mi.SetSurfaceOverrideMaterial(s, null);
                             }
                             else
                             {
-                                if (!mi.HasMeta($"OriginalMaterial_{s}") && curOverride != null && !curOverride.HasMeta("IsHiddenSurfaceMaterial"))
+                                if (!mi.HasMeta($"OriginalMaterial_{s}") && curOverride != null && !IsHiddenSurfaceMaterial(curOverride))
                                     mi.SetMeta($"OriginalMaterial_{s}", curOverride);
                                 mi.SetSurfaceOverrideMaterial(s, hiddenMat);
                             }
@@ -511,9 +511,9 @@ namespace DeadlockPlayground.Importer
                             {
                                 Material origMat = mi.HasMeta($"OriginalMaterial_{s}") ? mi.GetMeta($"OriginalMaterial_{s}").As<Material>() : null;
                                 var curOverride = mi.GetSurfaceOverrideMaterial(s);
-                                if (origMat != null)
+                                if (origMat != null && !IsHiddenSurfaceMaterial(origMat))
                                     mi.SetSurfaceOverrideMaterial(s, origMat);
-                                else if (curOverride != null && curOverride.HasMeta("IsHiddenSurfaceMaterial"))
+                                else if (IsHiddenSurfaceMaterial(curOverride))
                                     mi.SetSurfaceOverrideMaterial(s, null);
                             }
                         }

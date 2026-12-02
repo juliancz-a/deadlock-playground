@@ -25,21 +25,62 @@ function sanitizeUrl(url: string): string {
   return '#';
 }
 
+function isMeaningfulAlt(alt: string): boolean {
+  const t = alt.trim().toLowerCase();
+  if (!t) return false;
+  if (t === 'alt text' || t === 'image' || t === 'img' || t === 'gif') return false;
+  if (/^(gif|img|image)\s*\d+$/.test(t)) return false;
+  return true;
+}
+
+const STANDALONE_IMAGE_RE = /^!\[([^\]]*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)$/;
+
+function renderImageFigure(rawAlt: string, rawUrl: string): string {
+  const safeUrl = sanitizeUrl(rawUrl);
+  if (safeUrl === '#') {
+    return `<p class="md-p">${escapeHtml(rawAlt || rawUrl)}</p>`;
+  }
+  const safeAlt = escapeHtml(rawAlt.trim());
+  const captionHtml = isMeaningfulAlt(rawAlt)
+    ? `<figcaption class="md-figcaption">${safeAlt}</figcaption>`
+    : '';
+  return `<figure class="md-figure"><a class="md-img-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer" title="Open full size"><img class="md-img" src="${safeUrl}" alt="${safeAlt}" loading="lazy" /></a>${captionHtml}</figure>`;
+}
+
 function formatInline(rawText: string): string {
   // Protect inline code spans before escaping/formatting
-  const codeSpans: string[] = [];
-  let text = rawText.replace(/`([^`]+?)`/g, (_m, code) => {
-    const idx = codeSpans.length;
-    codeSpans.push(`<code class="md-code">${escapeHtml(code)}</code>`);
-    return `\u0000CODE${idx}\u0000`;
-  });
+  const protectedTokens: string[] = [];
+  const stash = (htmlSnippet: string): string => {
+    const idx = protectedTokens.length;
+    protectedTokens.push(htmlSnippet);
+    return `\u0000TOK${idx}\u0000`;
+  };
+
+  let text = rawText.replace(/`([^`]+?)`/g, (_m, code) =>
+    stash(`<code class="md-code">${escapeHtml(code)}</code>`)
+  );
 
   text = escapeHtml(text);
+
+  // Inline images ![alt](url) MUST run before [label](url) links
+  text = text.replace(/!\[([^\]]*)\]\(([^)\s]+)(?:\s+&quot;[^&]*&quot;)?\)/g, (_m, alt, url) => {
+    const safeUrl = sanitizeUrl(url);
+    if (safeUrl === '#') return alt;
+    return stash(
+      `<a class="md-img-link md-img-inline-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer"><img class="md-img md-img-inline" src="${safeUrl}" alt="${alt}" loading="lazy" /></a>`
+    );
+  });
 
   // Links [label](url)
   text = text.replace(/\[([^\]]+?)\]\(([^)]+?)\)/g, (_m, label, url) => {
     const safeUrl = sanitizeUrl(url);
-    return `<a class="md-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+    return stash(`<a class="md-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+  });
+
+  // Bare URLs (https://...)
+  text = text.replace(/(https?:\/\/[^\s<>\[\]()]+)/gi, (url) => {
+    const safeUrl = sanitizeUrl(url);
+    return stash(`<a class="md-link" href="${safeUrl}" target="_blank" rel="noopener noreferrer">${url}</a>`);
   });
 
   // Bold + Italic (***text***)
@@ -56,9 +97,9 @@ function formatInline(rawText: string): string {
   // Strikethrough (~~text~~)
   text = text.replace(/~~(.+?)~~/g, '<del>$1</del>');
 
-  // Restore inline code spans
-  for (let i = 0; i < codeSpans.length; i++) {
-    text = text.replace(`\u0000CODE${i}\u0000`, codeSpans[i]);
+  // Restore protected tokens
+  for (let i = 0; i < protectedTokens.length; i++) {
+    text = text.replace(`\u0000TOK${i}\u0000`, protectedTokens[i]);
   }
 
   return text;
@@ -124,6 +165,15 @@ export function renderMarkdownToHtml(markdown: string): string {
     if (/^(?:-{3,}|={3,}|\*{3,}|_{3,})$/.test(unwrapped)) {
       closeLists();
       html.push('<hr class="md-hr" />');
+      continue;
+    }
+
+    // Standalone image or animated GIF: ![alt](url) (also unwraps accidental "* ![alt](url)")
+    const imgCandidate = trimmed.replace(/^[-*+•]\s+(?=!\[)/, '');
+    const imgMatch = imgCandidate.match(STANDALONE_IMAGE_RE);
+    if (imgMatch) {
+      closeLists();
+      html.push(renderImageFigure(imgMatch[1], imgMatch[2]));
       continue;
     }
 
@@ -221,6 +271,7 @@ export function renderChangelogEntryHtml(entry: { markdown?: string; highlights?
     if (!trimmed) return '';
     if (
       /^#{1,6}\s+/.test(trimmed) ||
+      STANDALONE_IMAGE_RE.test(trimmed) ||
       /^(?:-{3,}|={3,}|\*{3,}|_{3,})$/.test(trimmed) ||
       /^>\s?/.test(trimmed) ||
       /^\d+\.\s+/.test(trimmed) ||

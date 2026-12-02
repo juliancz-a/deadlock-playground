@@ -107,6 +107,12 @@ namespace DeadlockPlayground.UI
         private bool _isEditingVanillaTarget;
         private readonly List<MeshExpansionOp> _vanillaMeshExpansionOps = new();
         private readonly Dictionary<string, Vector3> _vanillaPerMeshScaleXyz = new(StringComparer.OrdinalIgnoreCase);
+
+        // Saved animation state while Mesh Editor locks the skeleton to Rest Pose
+        private int _impSculptSavedAnimIdx = -1;
+        private double _impSculptSavedAnimPos = 0.0;
+        private bool _impSculptSavedAnimWasPlaying = false;
+        private bool _impSculptLockedAnimBar = false;
         private readonly Dictionary<string, float> _vanillaPerMeshBottomFlare = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, float> _vanillaPerMeshTopFlare = new(StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<string, float> _vanillaPerMeshInflateMeters = new(StringComparer.OrdinalIgnoreCase);
@@ -423,6 +429,12 @@ namespace DeadlockPlayground.UI
             _btnHudHeroVisCycle.Pressed += () =>
             {
                 if (_isEditingVanillaTarget || _workflowIntent == ImportWorkflowIntent.VanillaMeshEdit) return;
+                if (_impSculptIsolateTarget)
+                {
+                    _impSculptIsolateTarget = false;
+                    _btnHudSculptIsolate?.SetPressedNoSignal(false);
+                    ApplyHudSubtleToggleVisual(_btnHudSculptIsolate, false);
+                }
                 SetPinEditHeroVisMode((_pinEditHeroVisMode + 1) % 3);
                 ApplyImpSculptIsolationVisibility();
                 SyncImportedSculptViewportHud();
@@ -598,6 +610,10 @@ namespace DeadlockPlayground.UI
             var btnKeepOnlyFaces = CreateHudIconButton("res://assets/at-icons/target.svg", "Keep Only Selected (Crop) — Remove everything except the selected faces (undoable)", size: 32, iconPx: 17);
             btnKeepOnlyFaces.Pressed += KeepOnlySelectedFacesInEditMode;
             _boxHudFaceTools.AddChild(btnKeepOnlyFaces);
+
+            var btnPartialRestoreCuts = CreateHudIconButton("res://assets/at-icons/plus_sign_in_square.svg", "Partial Restore Cut Faces (Ghost) — Show removed faces as a ghost and select only the portion you want to bring back", size: 32, iconPx: 17);
+            btnPartialRestoreCuts.Pressed += OpenPartialCutRestoreGhostMode;
+            _boxHudFaceTools.AddChild(btnPartialRestoreCuts);
 
             var btnRestoreCuts = CreateHudIconButton("res://assets/at-icons/arrow_counterclockwise.svg", "Restore All Cut Faces — Unhide all cut triangles on this target (undoable)", size: 32, iconPx: 17);
             btnRestoreCuts.Pressed += RestoreCutFacesInEditMode;
@@ -1241,6 +1257,12 @@ namespace DeadlockPlayground.UI
                 return;
             }
 
+            // When isolating an accessory/imported mesh, also hide the reference hero body so the accessory is truly isolated!
+            if (_previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+            {
+                _previewHeroClone.Visible = !(_isImpSculptModeActive && _impSculptIsolateTarget) && _pinEditHeroVisMode != 2;
+            }
+
             if (_previewModelInstance == null || !GodotObject.IsInstanceValid(_previewModelInstance)) return;
             var filter = GetActiveImportedSubmeshFilter();
             foreach (var mi in CustomModelAutoRigger.CollectMeshes(_previewModelInstance))
@@ -1253,6 +1275,51 @@ namespace DeadlockPlayground.UI
                 else
                     mi.Visible = true;
             }
+        }
+
+        private void OpenPartialCutRestoreGhostMode()
+        {
+            if (!_isImpSculptModeActive) return;
+
+            string targetKey = _activeImpSculptTargetMesh;
+            bool isVanilla = _isEditingVanillaTarget;
+
+            // If "All Meshes" is selected, pick the first mesh/surface that actually has cut triangles (or the first active cache)
+            if (string.IsNullOrEmpty(targetKey))
+            {
+                var targetMaskDict = isVanilla ? _originalMeshCutMasks : _importedMeshCutMasks;
+                if (targetMaskDict != null && targetMaskDict.Count > 0)
+                {
+                    foreach (var kv in targetMaskDict)
+                    {
+                        if (kv.Value != null && kv.Value.Length > 0)
+                        {
+                            targetKey = isVanilla ? kv.Key : kv.Key.Split(new[] { "::" }, StringSplitOptions.None)[0];
+                            break;
+                        }
+                    }
+                }
+                if (string.IsNullOrEmpty(targetKey) && _impSculptCaches.Count > 0)
+                {
+                    string firstKey = _impSculptCaches[0].SurfaceKey ?? "";
+                    targetKey = isVanilla ? firstKey : firstKey.Split(new[] { "::" }, StringSplitOptions.None)[0];
+                }
+            }
+
+            if (string.IsNullOrEmpty(targetKey))
+            {
+                SetBottomStatus("Select a target mesh first to partially restore cut faces.", StatusTone.Warning);
+                return;
+            }
+
+            ExitImportedSculptMode(bakeToRig: false);
+            if (isVanilla)
+                EnterMeshCutModeForOriginalHero(targetKey, targetKey);
+            else
+                EnterMeshCutModeForImportedMesh(targetKey, targetKey);
+
+            SetMeshCutRestoreMode(true);
+            SetBottomStatus($"Ghost Restore active on '{targetKey}' — paint/lasso the ghosted removed faces and click Restore Selected.", StatusTone.Info);
         }
 
         private void EnterImportedSculptModeForMesh(string meshName, bool isVanillaTarget = false, bool startInFaceEdit = false)
@@ -1275,6 +1342,11 @@ namespace DeadlockPlayground.UI
             _selectedBoundaryLoopIdx = -1;
             _hoveredBoundaryLoopIdx = -1;
             ClearFaceEditSelection(refreshVisual: false);
+
+            // Mesh editing (Sculpt / Edit Faces / Cut) operates in Rest/Bind Pose:
+            // pause any running animation, reset the hero skeleton to Rest Pose, and lock the Animation Bar
+            // so the reference hero and edited mesh never desync!
+            SetMeshEditorAnimationLock(locked: true);
 
             PopulateSculptTargetDropdown();
             SyncShapeScaleControlsFromTarget();
@@ -1339,12 +1411,64 @@ namespace DeadlockPlayground.UI
             _impSculptCaches.Clear();
             SyncPreviewModelMeshVisibility();
 
+            // Unlock Animation Bar and restore prior animation selection/playback
+            SetMeshEditorAnimationLock(locked: false);
+
             if (bakeToRig)
             {
                 ExecuteLiveRigUpdate();
                 ApplyLandmarkPreviewState();
                 RefreshAllMeshSculptCardBadges();
                 SetBottomStatus("Baked mesh edits onto hero rig.", StatusTone.Success);
+            }
+        }
+
+        private void SetMeshEditorAnimationLock(bool locked)
+        {
+            if (locked)
+            {
+                if (!_impSculptLockedAnimBar)
+                {
+                    _impSculptSavedAnimIdx = _optTestAnim != null ? _optTestAnim.Selected : -1;
+                    _impSculptSavedAnimPos = _previewAnimPlayer != null ? _previewAnimPlayer.CurrentAnimationPosition : 0.0;
+                    _impSculptSavedAnimWasPlaying = _previewAnimPlayer != null && _previewAnimPlayer.IsPlaying();
+                    _impSculptLockedAnimBar = true;
+                }
+                _previewAnimPlayer?.Stop();
+                _previewHeroSkeleton?.ResetBonePoses();
+                if (_optTestAnim != null)
+                {
+                    _optTestAnim.Disabled = true;
+                    _optTestAnim.TooltipText = "Animation playback is paused in Rest Pose while Mesh Editor is active. Click Done to resume.";
+                }
+                if (_btnAnimPlayPause != null) _btnAnimPlayPause.Disabled = true;
+                if (_sliderAnimTimeline != null) _sliderAnimTimeline.Editable = false;
+                if (_optAnimSpeed != null) _optAnimSpeed.Disabled = true;
+            }
+            else if (_impSculptLockedAnimBar)
+            {
+                _impSculptLockedAnimBar = false;
+                if (_optTestAnim != null)
+                {
+                    _optTestAnim.Disabled = false;
+                    _optTestAnim.TooltipText = "Preview hero animation to test skinning and cloth deformation";
+                }
+                if (_btnAnimPlayPause != null) _btnAnimPlayPause.Disabled = false;
+                if (_sliderAnimTimeline != null) _sliderAnimTimeline.Editable = true;
+                if (_optAnimSpeed != null) _optAnimSpeed.Disabled = false;
+
+                if (_impSculptSavedAnimIdx > 0 && _optTestAnim != null && _impSculptSavedAnimIdx < _optTestAnim.ItemCount &&
+                    _previewAnimPlayer != null && GodotObject.IsInstanceValid(_previewAnimPlayer))
+                {
+                    string animName = _optTestAnim.GetItemText(_impSculptSavedAnimIdx);
+                    if (!string.IsNullOrEmpty(animName) && _previewAnimPlayer.HasAnimation(animName))
+                    {
+                        _previewAnimPlayer.Play(animName);
+                        _previewAnimPlayer.Seek(_impSculptSavedAnimPos, update: true);
+                        if (!_impSculptSavedAnimWasPlaying) _previewAnimPlayer.Pause();
+                    }
+                }
+                _impSculptSavedAnimIdx = -1;
             }
         }
 

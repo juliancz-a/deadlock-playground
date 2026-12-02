@@ -511,7 +511,7 @@ namespace DeadlockPlayground.Painter
             if (mi.HasMeta($"OriginalMaterial_{surfaceIndex}"))
             {
                 var metaMat = mi.GetMeta($"OriginalMaterial_{surfaceIndex}").As<Material>();
-                if (metaMat != null && !IsToonMaterial(metaMat))
+                if (metaMat != null && !IsToonMaterial(metaMat) && !DeadlockPlayground.Importer.CustomModelAutoRigger.IsHiddenSurfaceMaterial(metaMat))
                 {
                     return metaMat;
                 }

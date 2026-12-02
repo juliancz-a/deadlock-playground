@@ -378,6 +378,21 @@ namespace DeadlockPlayground.UI
 
         public override void _Input(InputEvent @event)
         {
+            // Commit active weight-paint brush strokes even if LMB is released outside the 3D viewport
+            if (Visible && _isPaintingWeights && @event is InputEventMouseButton mbGlobal &&
+                mbGlobal.ButtonIndex == MouseButton.Left && !mbGlobal.Pressed)
+            {
+                _isPaintingWeights = false;
+                if (_strokeDirty && _pendingStrokeSnapshot != null &&
+                    CustomWeightPaintEditor.HasSurfaceWeightDifference(_pendingStrokeSnapshot, _paintSurfaces))
+                {
+                    PushWeightUndoSnapshot(_pendingStrokeSnapshot);
+                }
+                _pendingStrokeSnapshot = null;
+                _strokeDirty = false;
+                CommitPaintSurfaceOverrides();
+            }
+
             if (Visible && @event is InputEventKey key && key.Pressed && !key.Echo)
             {
                 Control focusOwner = GetViewport()?.GuiGetFocusOwner();

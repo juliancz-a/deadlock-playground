@@ -1222,9 +1222,21 @@ namespace DeadlockPlayground.UI
                 var surfOverrides = new Material[surfCount];
                 for (int s = 0; s < surfCount; s++)
                 {
-                    surfOverrides[s] = mi.GetSurfaceOverrideMaterial(s);
+                    Material ovMat = mi.GetSurfaceOverrideMaterial(s);
+                    // Never capture the invisible _hiddenSurfaceMaterial from a loaded .dpp's hidden surface!
+                    // Fall back to OriginalMaterial_{s} (or null so the mesh's native surface material renders)
+                    // so re-enabling the mesh in the modal immediately makes it visible again.
+                    if (CustomModelAutoRigger.IsHiddenSurfaceMaterial(ovMat))
+                    {
+                        Material fallbackMat = mi.HasMeta($"OriginalMaterial_{s}") ? mi.GetMeta($"OriginalMaterial_{s}").As<Material>() : null;
+                        ovMat = CustomModelAutoRigger.IsHiddenSurfaceMaterial(fallbackMat) ? null : fallbackMat;
+                    }
+                    surfOverrides[s] = ovMat;
                 }
-                _previewHeroOriginalMaterials[mi] = (mi.MaterialOverride, surfOverrides);
+                Material baseOverride = mi.MaterialOverride;
+                if (CustomModelAutoRigger.IsHiddenSurfaceMaterial(baseOverride))
+                    baseOverride = null;
+                _previewHeroOriginalMaterials[mi] = (baseOverride, surfOverrides);
             }
         }
 

@@ -5,16 +5,16 @@
 
 [node name="ChangelogModal" type="PanelContainer"]
 visible = false
-custom_minimum_size = Vector2(680, 520)
+custom_minimum_size = Vector2(960, 700)
 anchors_preset = 8
 anchor_left = 0.5
 anchor_top = 0.5
 anchor_right = 0.5
 anchor_bottom = 0.5
-offset_left = -340.0
-offset_top = -260.0
-offset_right = 340.0
-offset_bottom = 260.0
+offset_left = -480.0
+offset_top = -350.0
+offset_right = 480.0
+offset_bottom = 350.0
 grow_horizontal = 2
 grow_vertical = 2
 theme = ExtResource("1_theme")
@@ -22,18 +22,18 @@ script = ExtResource("2_script")
 
 [node name="MarginContainer" type="MarginContainer" parent="."]
 layout_mode = 2
-theme_override_constants/margin_left = 18
-theme_override_constants/margin_top = 14
-theme_override_constants/margin_right = 18
-theme_override_constants/margin_bottom = 16
+theme_override_constants/margin_left = 24
+theme_override_constants/margin_top = 20
+theme_override_constants/margin_right = 24
+theme_override_constants/margin_bottom = 20
 
 [node name="VBoxContainer" type="VBoxContainer" parent="MarginContainer"]
 layout_mode = 2
-theme_override_constants/separation = 12
+theme_override_constants/separation = 14
 
 [node name="HeaderBar" type="HBoxContainer" parent="MarginContainer/VBoxContainer"]
 layout_mode = 2
-theme_override_constants/separation = 8
+theme_override_constants/separation = 12
 
 [node name="Title" type="Label" parent="MarginContainer/VBoxContainer/HeaderBar"]
 layout_mode = 2
@@ -44,22 +44,21 @@ autowrap_mode = 2
 
 [node name="StatusBadge" type="Label" parent="MarginContainer/VBoxContainer/HeaderBar"]
 layout_mode = 2
-theme_override_colors/font_color = Color(0.447059, 0.580392, 0.498039, 1)
+theme_override_colors/font_color = Color(0.57, 0.73, 0.64, 1)
 text = "Connecting..."
 vertical_alignment = 1
 
 [node name="BtnRefresh" type="Button" parent="MarginContainer/VBoxContainer/HeaderBar"]
-custom_minimum_size = Vector2(72, 28)
+custom_minimum_size = Vector2(88, 34)
 layout_mode = 2
 tooltip_text = "Refresh latest news from website"
 text = "Refresh"
-flat = true
 
 [node name="BtnClose" type="Button" parent="MarginContainer/VBoxContainer/HeaderBar"]
-custom_minimum_size = Vector2(32, 28)
+custom_minimum_size = Vector2(36, 34)
 layout_mode = 2
 tooltip_text = "Close"
-text = "X"
+text = "✕"
 flat = true
 
 [node name="HSeparator" type="HSeparator" parent="MarginContainer/VBoxContainer"]
@@ -72,35 +71,34 @@ theme_type_variation = &"CardPanel"
 
 [node name="Margin" type="MarginContainer" parent="MarginContainer/VBoxContainer/ContentCard"]
 layout_mode = 2
-theme_override_constants/margin_left = 14
-theme_override_constants/margin_top = 12
-theme_override_constants/margin_right = 14
-theme_override_constants/margin_bottom = 12
+theme_override_constants/margin_left = 22
+theme_override_constants/margin_top = 18
+theme_override_constants/margin_right = 22
+theme_override_constants/margin_bottom = 18
 
 [node name="ScrollContainer" type="ScrollContainer" parent="MarginContainer/VBoxContainer/ContentCard/Margin"]
 layout_mode = 2
 size_flags_vertical = 3
 horizontal_scroll_mode = 0
 
-[node name="RichTextLabel" type="RichTextLabel" parent="MarginContainer/VBoxContainer/ContentCard/Margin/ScrollContainer"]
+[node name="ContentList" type="VBoxContainer" parent="MarginContainer/VBoxContainer/ContentCard/Margin/ScrollContainer"]
 layout_mode = 2
 size_flags_horizontal = 3
 size_flags_vertical = 3
-bbcode_enabled = true
-fit_content = true
+theme_override_constants/separation = 14
 
 [node name="BottomBar" type="HBoxContainer" parent="MarginContainer/VBoxContainer"]
 layout_mode = 2
-theme_override_constants/separation = 10
+theme_override_constants/separation = 12
 
 [node name="BtnWebsite" type="Button" parent="MarginContainer/VBoxContainer/BottomBar"]
-custom_minimum_size = Vector2(100, 28)
+custom_minimum_size = Vector2(120, 36)
 layout_mode = 2
 tooltip_text = "Open Deadlock Playground website in browser"
 text = "Website"
 
 [node name="BtnDiscord" type="Button" parent="MarginContainer/VBoxContainer/BottomBar"]
-custom_minimum_size = Vector2(120, 28)
+custom_minimum_size = Vector2(132, 36)
 layout_mode = 2
 tooltip_text = "Join the official Deadlock Playground Discord"
 text = "Discord"
@@ -110,6 +108,6 @@ layout_mode = 2
 size_flags_horizontal = 3
 
 [node name="BtnBottomClose" type="Button" parent="MarginContainer/VBoxContainer/BottomBar"]
-custom_minimum_size = Vector2(100, 28)
+custom_minimum_size = Vector2(124, 36)
 layout_mode = 2
 text = "Close"
