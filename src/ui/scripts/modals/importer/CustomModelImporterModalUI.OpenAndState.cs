@@ -27,6 +27,9 @@ namespace DeadlockPlayground.UI
             _liveImportedScene = importedScene;
             _filePath = filePath;
             _workflowIntent = workflowIntent;
+            _openedAsAccessorySlot = workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace;
+            _targetRigPrefix = initialOptions?.TargetRigPrefix ?? "";
+            _isAdditionalCharacterSlot = initialOptions?.IsAdditionalCharacterSlot ?? false;
             _accessorySlotId = !string.IsNullOrWhiteSpace(accessorySlotId)
                 ? accessorySlotId
                 : (initialOptions?.SlotId ?? "");
@@ -51,13 +54,17 @@ namespace DeadlockPlayground.UI
 
             if (_optWorkflowMode != null)
             {
-                _optWorkflowMode.Select(workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace ? 1 : 0);
+                SelectWorkflowModeById(_isAdditionalCharacterSlot
+                    ? 3
+                    : (workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace ? 1 : 0));
             }
             if (_lblTitle != null)
             {
-                _lblTitle.Text = _workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace
-                    ? "ACCESSORY & OUTFIT IMPORTER"
-                    : "CUSTOM 3D MODEL IMPORTER & AUTO-RIGGER";
+                _lblTitle.Text = _isAdditionalCharacterSlot
+                    ? "ADDITIONAL CHARACTER / DUAL-MODEL SLOT"
+                    : (_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace
+                        ? "ACCESSORY & OUTFIT IMPORTER"
+                        : "CUSTOM 3D MODEL IMPORTER & AUTO-RIGGER");
             }
             if (_boxAccessorySetupCard != null)
             {
@@ -122,6 +129,7 @@ namespace DeadlockPlayground.UI
             {
                 _previewHeroSkeleton.ResetBonePoses();
             }
+            RefreshTargetSubRigOptions();
 
             // Pick the primary hero AnimationPlayer (never overwrite with a sub-prop/card AnimationPlayer such as on Wraith)
             _previewAnimPlayer = null;
@@ -284,6 +292,7 @@ namespace DeadlockPlayground.UI
             _importedMeshCutMasks.Clear();
             _userRestoredHeroTargets.Clear();
             ResetImportedSculptStateForModalOpen();
+            ApplyWorkflowTabVisibility();
             _isGizmoUpdatingFromUI = true;
             if (_chkAutoAlignHandOrientation != null) _chkAutoAlignHandOrientation.SetPressedNoSignal(true);
             if (_spinRightHandPitch != null) _spinRightHandPitch.SetValueNoSignal(0.0);
@@ -309,6 +318,29 @@ namespace DeadlockPlayground.UI
                 SyncPartialBodyUiState();
                 UpdateTab2SectionVisibility();
                 SetHeroGhostEnabled(_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace ? false : _showGhost);
+                if (_workflowIntent == ImportWorkflowIntent.VanillaMeshEdit)
+                {
+                    SetHeroGhostEnabled(false);
+                    for (int i = 0; i < _optReplaceMode.ItemCount; i++)
+                    {
+                        if (_optReplaceMode.GetItemId(i) == (int)CustomModelAutoRigger.ReplaceMode.PartialAccessory)
+                        {
+                            _optReplaceMode.Select(i);
+                            SyncReplaceModeUI(i);
+                            break;
+                        }
+                    }
+                    foreach (var chk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(chk)) chk.SetPressedNoSignal(true);
+                    }
+                    UpdatePreviewHeroKeepAndGhostMaterials();
+                    ApplyWorkflowTabVisibility();
+                    SetCameraPreset("3/4");
+                    Callable.From(() => EnterImportedSculptModeForMesh(null, isVanillaTarget: true)).CallDeferred();
+                    return;
+                }
+
                 if (_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace)
                 {
                     SetAccessoryIntent(_accessoryIntent, triggerUpdate: false);
@@ -319,6 +351,11 @@ namespace DeadlockPlayground.UI
             }
             else
             {
+                _manualBonePoseOffsets.Clear();
+                _customMaterialAlbedoOverrides.Clear();
+                _extraTextureSearchDirs.Clear();
+                _showAllMaterialsInTexRecovery = false;
+                _btnToggleAllMaterialAssign?.SetPressedNoSignal(false);
                 _customSkinOverrides.Clear();
                 _baselineSkinOverrides.Clear();
                 _weightUndoStack.Clear();
@@ -337,6 +374,29 @@ namespace DeadlockPlayground.UI
                 _optViewportShading?.Select(0);
                 UpdatePaintOverrideLabel();
                 UpdateWeightHistoryUI();
+
+                if (_workflowIntent == ImportWorkflowIntent.VanillaMeshEdit)
+                {
+                    SetHeroGhostEnabled(false);
+                    for (int i = 0; i < _optReplaceMode.ItemCount; i++)
+                    {
+                        if (_optReplaceMode.GetItemId(i) == (int)CustomModelAutoRigger.ReplaceMode.PartialAccessory)
+                        {
+                            _optReplaceMode.Select(i);
+                            SyncReplaceModeUI(i);
+                            break;
+                        }
+                    }
+                    foreach (var chk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(chk)) chk.SetPressedNoSignal(true);
+                    }
+                    UpdatePreviewHeroKeepAndGhostMaterials();
+                    ApplyWorkflowTabVisibility();
+                    SetCameraPreset("3/4");
+                    Callable.From(() => EnterImportedSculptModeForMesh(null, isVanillaTarget: true)).CallDeferred();
+                    return;
+                }
 
                 if (_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace)
                 {
@@ -376,26 +436,96 @@ namespace DeadlockPlayground.UI
                     if (_rightTabs != null) _rightTabs.CurrentTab = 0;
                     SnapAccessoryToSelectedBone();
                     SelectGizmoTargetById(3);
+                    RefreshMissingTexturesBanner();
                     return;
                 }
 
                 var fullSrcSkeleton = GetValidSourceSkeleton();
-                if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                bool isExtraPropTarget = IsNonHumanoidExtraModelTarget();
+                int targetBoneCount = _previewHeroSkeleton?.GetBoneCount() ?? 0;
+
+                if (isExtraPropTarget)
                 {
-                    SetHeroGhostEnabled(false);
-                    if (_rightTabs != null) _rightTabs.CurrentTab = 1;
+                    // Extra / ability models (e.g. Venator's 3-bone snap trap, turrets, static props) NEVER use the
+                    // 16-pin humanoid full-body Auto-Rig! Use Prop Surface Transfer (multi-bone) or Rigid (0-1 bone)
+                    // and stay on Tab 1 with Ghost Reference ON so the user can align directly over the vanilla prop.
+                    SetHeroGhostEnabled(true);
+                    if (_rightTabs != null) _rightTabs.CurrentTab = 0;
+                    if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                    {
+                        var propMethod = targetBoneCount >= 2
+                            ? CustomModelAutoRigger.RiggingMethod.KnnSurfaceProjection
+                            : CustomModelAutoRigger.RiggingMethod.RigidSingleBone;
+                        SelectRiggingMethodById((int)propMethod);
+                    }
+                    AutoFitToHero();
+                    UpdateTab2SectionVisibility();
+                    SetBottomStatus(
+                        targetBoneCount >= 2
+                            ? $"Prop Auto-Rig active ({targetBoneCount} target bones via Vanilla Surface Transfer) — align over reference, then test animations or refine weights in Tab 2."
+                            : (targetBoneCount == 1
+                                ? "Static / single-bone extra model detected — align over reference and confirm."
+                                : "Static extra model (no skeleton) — align over reference and confirm."),
+                        StatusTone.Info);
                 }
-                // 7. CRITICAL REQUIREMENT 3: Automatic First-Frame World-Space Auto-Fit Height & Camera Frame!
-                AutoFitToHero();
-                if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                else
                 {
-                    StartGuidedOneByOnePinPlacement(clearExisting: true);
+                    if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                    {
+                        SetHeroGhostEnabled(false);
+                        if (_rightTabs != null) _rightTabs.CurrentTab = 1;
+                    }
+                    // 7. CRITICAL REQUIREMENT 3: Automatic First-Frame World-Space Auto-Fit Height & Camera Frame!
+                    AutoFitToHero();
+                    if (fullSrcSkeleton == null || fullSrcSkeleton.GetBoneCount() == 0)
+                    {
+                        StartGuidedOneByOnePinPlacement(clearExisting: true);
+                    }
+                    UpdateTab2SectionVisibility();
                 }
-                UpdateTab2SectionVisibility();
             }
 
+            RefreshManualPoseBoneOptions(_targetRigPrefix);
+            RefreshMissingTexturesBanner();
             RefreshPresetsDropdown();
             UpdateFooterMemoryIndicator();
+        }
+
+        private void ApplyWorkflowTabVisibility()
+        {
+            bool isVanillaOnly = _workflowIntent == ImportWorkflowIntent.VanillaMeshEdit;
+            if (_rightTabs != null && GodotObject.IsInstanceValid(_rightTabs))
+            {
+                int count = _rightTabs.GetTabCount();
+                for (int t = 0; t < count; t++)
+                {
+                    _rightTabs.SetTabHidden(t, isVanillaOnly && t != 3);
+                }
+                if (count > 3)
+                {
+                    _rightTabs.SetTabTitle(3, isVanillaOnly ? "Vanilla Meshes" : "4. Meshes");
+                }
+                if (isVanillaOnly && count > 3)
+                {
+                    _rightTabs.CurrentTab = 3;
+                }
+            }
+
+            if (_boxReplaceModeSection != null)
+                _boxReplaceModeSection.Visible = !isVanillaOnly && _workflowIntent != ImportWorkflowIntent.AccessoryAddOrReplace;
+            if (_boxImportedPartsSection != null)
+                _boxImportedPartsSection.Visible = !isVanillaOnly;
+            if (_boxDonorVanillaSection != null)
+                _boxDonorVanillaSection.Visible = !isVanillaOnly;
+            if (_boxMissingTexturesBanner != null && isVanillaOnly)
+                _boxMissingTexturesBanner.Visible = false;
+            if (_boxHeroKeepSection != null && isVanillaOnly)
+                _boxHeroKeepSection.Visible = true;
+            if (_lblHeroKeepSectionTitle != null)
+                _lblHeroKeepSectionTitle.Text = isVanillaOnly ? "Vanilla Hero Meshes" : "Keep from Original Hero";
+            if (_btnToggleGhost != null) _btnToggleGhost.Visible = !isVanillaOnly;
+            if (_sliderGhostOpacity != null) _sliderGhostOpacity.Visible = !isVanillaOnly;
+            if (isVanillaOnly) SetHeroGhostEnabled(false);
         }
 
         private void RestoreRiggingOptions(CustomModelAutoRigger.RiggingOptions options)
@@ -555,6 +685,19 @@ namespace DeadlockPlayground.UI
                 _sliderLegSpread.Value = options.CustomLegSpreadDeg;
                 if (_lblLegSpreadVal != null) _lblLegSpreadVal.Text = $"{options.CustomLegSpreadDeg:0}°";
             }
+            _customReferencePoseRotations.Clear();
+            _customReferencePosePositions.Clear();
+            if (options.CustomReferencePoseRotations != null)
+            {
+                foreach (var kv in options.CustomReferencePoseRotations)
+                    _customReferencePoseRotations[kv.Key] = kv.Value;
+            }
+            if (options.CustomReferencePosePositions != null)
+            {
+                foreach (var kv in options.CustomReferencePosePositions)
+                    _customReferencePosePositions[kv.Key] = kv.Value;
+            }
+            UpdatePropPoseStatusLabel();
             if (!string.IsNullOrEmpty(options.RigidBoneName) && _optRigidBone != null)
             {
                 for (int i = 0; i < _optRigidBone.ItemCount; i++)
@@ -569,6 +712,7 @@ namespace DeadlockPlayground.UI
             if (_chkAutoAlignArms != null) _chkAutoAlignArms.ButtonPressed = options.AutoSnapArmsToHero;
             if (_chkAutoAlignLegs != null) _chkAutoAlignLegs.ButtonPressed = options.AutoSnapLegsToHero;
             if (_chkAutoAlignHead != null) _chkAutoAlignHead.ButtonPressed = options.AutoSnapHeadToHero;
+            if (_chkAutoAlignTail != null) _chkAutoAlignTail.ButtonPressed = options.AutoSnapTailToHero;
             if (_chkAutoAlignHandOrientation != null)
             {
                 _chkAutoAlignHandOrientation.SetPressedNoSignal(options.AutoAlignHandOrientation);
@@ -755,8 +899,14 @@ namespace DeadlockPlayground.UI
                     foreach (var (canon, srcBone) in options.CustomBoneRemap)
                     {
                         if (string.IsNullOrWhiteSpace(canon) || string.IsNullOrWhiteSpace(srcBone)) continue;
-                        _userBoneRemap[canon] = srcBone;
-                        if (_boneRowsByCanonical.TryGetValue(canon, out var entry) && srcSkel != null)
+                        BoneRowEntryState entry = null;
+                        if (!_boneRowsByCanonical.TryGetValue(canon, out entry) && !string.IsNullOrEmpty(_targetRigPrefix))
+                        {
+                            _boneRowsByCanonical.TryGetValue(_targetRigPrefix + canon, out entry);
+                        }
+                        string effectiveKey = entry?.CanonicalName ?? canon;
+                        _userBoneRemap[effectiveKey] = srcBone;
+                        if (entry != null && srcSkel != null)
                         {
                             SelectBoneDropdownBySourceName(entry.BoneDropdown, srcSkel, srcBone);
                         }
@@ -768,11 +918,71 @@ namespace DeadlockPlayground.UI
                 }
             }
 
+            _targetRigPrefix = options.TargetRigPrefix ?? "";
+            _isAdditionalCharacterSlot = options.IsAdditionalCharacterSlot;
+            RefreshTargetSubRigOptions();
+            if (_isAdditionalCharacterSlot)
+            {
+                SelectWorkflowModeById(3);
+                SelectAccessoryBoneModeByEnum(AccessoryBoneMode.SkinToHero);
+                if (_boxAccessorySetupCard != null) _boxAccessorySetupCard.Visible = true;
+                UpdateToolbarForWorkflowIntent();
+            }
+
+            _manualBonePoseOffsets.Clear();
+            if (options.ManualBonePoseOffsets != null)
+            {
+                foreach (var (bk, bv) in options.ManualBonePoseOffsets)
+                {
+                    if (!string.IsNullOrWhiteSpace(bk) && bv != null && !bv.IsIdentity)
+                        _manualBonePoseOffsets[bk] = bv.Clone();
+                }
+            }
+            RefreshManualPoseBoneOptions(_targetRigPrefix);
+
+            _customMaterialAlbedoOverrides.Clear();
+            if (options.CustomMaterialAlbedoOverrides != null)
+            {
+                foreach (var (mk, mp) in options.CustomMaterialAlbedoOverrides)
+                {
+                    if (!string.IsNullOrWhiteSpace(mk) && !string.IsNullOrWhiteSpace(mp))
+                        _customMaterialAlbedoOverrides[mk] = mp;
+                }
+            }
+            _extraTextureSearchDirs.Clear();
+            if (options.ExtraTextureSearchDirs != null)
+            {
+                foreach (string d in options.ExtraTextureSearchDirs)
+                {
+                    if (!string.IsNullOrWhiteSpace(d)) _extraTextureSearchDirs.Add(d);
+                }
+            }
+            if ((_customMaterialAlbedoOverrides.Count > 0 || _extraTextureSearchDirs.Count > 0) &&
+                _liveImportedScene != null && GodotObject.IsInstanceValid(_liveImportedScene))
+            {
+                CustomModelAutoRigger.SanitizeImportedModelMaterials(
+                    _liveImportedScene,
+                    _submeshIsOutlineShell,
+                    _customMaterialAlbedoOverrides,
+                    _extraTextureSearchDirs,
+                    forceRescanMissing: true);
+                if (_previewModelInstance != null && GodotObject.IsInstanceValid(_previewModelInstance) && !ReferenceEquals(_previewModelInstance, _liveImportedScene))
+                {
+                    CustomModelAutoRigger.SanitizeImportedModelMaterials(
+                        _previewModelInstance,
+                        _submeshIsOutlineShell,
+                        _customMaterialAlbedoOverrides,
+                        _extraTextureSearchDirs,
+                        forceRescanMissing: true);
+                }
+            }
+
             RefreshClothingChainsPanel();
             RefreshBodyCollidersPanel();
             RefreshDisabledBonesList();
             UpdateBoneMappingValidationBadges();
             ApplyBoneMappingFilter();
+            RefreshMissingTexturesBanner();
             RefreshBoneTabDiffSummary();
 
             // 4. Restore Replace Mode
@@ -1012,9 +1222,21 @@ namespace DeadlockPlayground.UI
                 var surfOverrides = new Material[surfCount];
                 for (int s = 0; s < surfCount; s++)
                 {
-                    surfOverrides[s] = mi.GetSurfaceOverrideMaterial(s);
+                    Material ovMat = mi.GetSurfaceOverrideMaterial(s);
+                    // Never capture the invisible _hiddenSurfaceMaterial from a loaded .dpp's hidden surface!
+                    // Fall back to OriginalMaterial_{s} (or null so the mesh's native surface material renders)
+                    // so re-enabling the mesh in the modal immediately makes it visible again.
+                    if (CustomModelAutoRigger.IsHiddenSurfaceMaterial(ovMat))
+                    {
+                        Material fallbackMat = mi.HasMeta($"OriginalMaterial_{s}") ? mi.GetMeta($"OriginalMaterial_{s}").As<Material>() : null;
+                        ovMat = CustomModelAutoRigger.IsHiddenSurfaceMaterial(fallbackMat) ? null : fallbackMat;
+                    }
+                    surfOverrides[s] = ovMat;
                 }
-                _previewHeroOriginalMaterials[mi] = (mi.MaterialOverride, surfOverrides);
+                Material baseOverride = mi.MaterialOverride;
+                if (CustomModelAutoRigger.IsHiddenSurfaceMaterial(baseOverride))
+                    baseOverride = null;
+                _previewHeroOriginalMaterials[mi] = (baseOverride, surfOverrides);
             }
         }
 

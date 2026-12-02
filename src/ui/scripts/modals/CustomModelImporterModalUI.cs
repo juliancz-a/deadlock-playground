@@ -24,7 +24,8 @@ namespace DeadlockPlayground.UI
         public enum ImportWorkflowIntent
         {
             FullCharacter = 0,
-            AccessoryAddOrReplace = 1
+            AccessoryAddOrReplace = 1,
+            VanillaMeshEdit = 2
         }
 
         [Signal] public delegate void RiggingConfirmedEventHandler();
@@ -107,6 +108,8 @@ namespace DeadlockPlayground.UI
         private float _ghostOpacity = 0.35f;
         private bool _showBones = false;
         private bool _showColliders = false;
+        private bool _showClothSpheres = true;
+        private Vector2 _clothSphereClickStartPos;
         private bool _collidersDirty = true;
         private bool _showGhost = true;
         private string _heroCodename = "";
@@ -268,6 +271,7 @@ namespace DeadlockPlayground.UI
         private CheckBox _chkAutoAlignArms;
         private CheckBox _chkAutoAlignLegs;
         private CheckBox _chkAutoAlignHead;
+        private CheckBox _chkAutoAlignTail;
         private CheckBox _chkClampLimbStretching;
         private CheckBox _chkStabilizeNeckFloatingHead;
         private CheckBox _chkAutoCounterTwistWeights;
@@ -312,6 +316,7 @@ namespace DeadlockPlayground.UI
         private Node3D _gizmoDummyTarget;
         private BoneAttachment3D _boneAttachment;
         private OptionButton _optGizmoTarget;
+        private Button _btnViewportManualPose;
         private Button _btnGizmoLocalSpace;
         private Button _btnSnapGripPalm;
         private Button _btnStraightenWeapon;
@@ -373,52 +378,41 @@ namespace DeadlockPlayground.UI
 
         public override void _Input(InputEvent @event)
         {
+            // Commit active weight-paint brush strokes even if LMB is released outside the 3D viewport
+            if (Visible && _isPaintingWeights && @event is InputEventMouseButton mbGlobal &&
+                mbGlobal.ButtonIndex == MouseButton.Left && !mbGlobal.Pressed)
+            {
+                _isPaintingWeights = false;
+                if (_strokeDirty && _pendingStrokeSnapshot != null &&
+                    CustomWeightPaintEditor.HasSurfaceWeightDifference(_pendingStrokeSnapshot, _paintSurfaces))
+                {
+                    PushWeightUndoSnapshot(_pendingStrokeSnapshot);
+                }
+                _pendingStrokeSnapshot = null;
+                _strokeDirty = false;
+                CommitPaintSurfaceOverrides();
+            }
+
             if (Visible && @event is InputEventKey key && key.Pressed && !key.Echo)
             {
                 Control focusOwner = GetViewport()?.GuiGetFocusOwner();
-                bool textFocused = focusOwner is LineEdit || focusOwner is TextEdit;
+                bool isSpinBoxInternalEdit = focusOwner is LineEdit le && le.GetParent() is SpinBox;
+                bool textFocused = (focusOwner is LineEdit && !isSpinBoxInternalEdit) || focusOwner is TextEdit;
 
-                if (!textFocused && IsPinEditActive())
+                // Allow Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z to work seamlessly even if a HUD SpinBox still held focus
+                bool isUndoRedoShortcut = key.CtrlPressed && (key.Keycode == Key.Z || key.Keycode == Key.Y);
+                if (isSpinBoxInternalEdit && (isUndoRedoShortcut || key.Keycode == Key.Escape || key.Keycode == Key.Enter || key.Keycode == Key.KpEnter))
                 {
-                    if (key.CtrlPressed && !key.AltPressed && key.Keycode == Key.A)
+                    GetViewport()?.GuiReleaseFocus();
+                    if (key.Keycode == Key.Enter || key.Keycode == Key.KpEnter)
                     {
-                        ToggleSelectAllPins();
                         GetViewport().SetInputAsHandled();
                         return;
                     }
-                    if (!key.CtrlPressed && key.Keycode == Key.Escape && _selectedPins.Count > 0)
-                    {
-                        ClearPinSelection();
-                        GetViewport().SetInputAsHandled();
-                        return;
-                    }
+                    isSpinBoxInternalEdit = false;
                 }
 
-                if (IsPinEditActive())
-                {
-                    if (key.CtrlPressed && key.Keycode == Key.Z)
-                    {
-                        if (key.ShiftPressed) RedoReferenceRigEdit();
-                        else UndoReferenceRigEdit();
-                        GetViewport().SetInputAsHandled();
-                        return;
-                    }
-                    if (key.CtrlPressed && key.Keycode == Key.Y)
-                    {
-                        RedoReferenceRigEdit();
-                        GetViewport().SetInputAsHandled();
-                        return;
-                    }
-                    if (_isGuidedPinPlacement && _guidedCurrentStepPlaced && (key.Keycode == Key.Enter || key.Keycode == Key.KpEnter))
-                    {
-                        AdvanceGuidedPinStep();
-                        GetViewport().SetInputAsHandled();
-                        return;
-                    }
-                }
-
-                var focusedControl = GetViewport()?.GuiGetFocusOwner();
-                bool isTypingInTextField = focusedControl is LineEdit or TextEdit;
+                bool isTypingInTextField = textFocused || (isSpinBoxInternalEdit && !isUndoRedoShortcut);
 
                 if (IsMeshCutActive() && !isTypingInTextField)
                 {
@@ -474,14 +468,21 @@ namespace DeadlockPlayground.UI
                 }
                 else if (IsImportedSculptActive() && !isTypingInTextField)
                 {
-                    if (IsFaceEditActive() && HandleFaceEditKeyShortcut(key))
+                    if (key.CtrlPressed && key.Keycode == Key.Z)
                     {
+                        if (key.ShiftPressed) OnImportedSculptRedoPressed();
+                        else OnImportedSculptUndoPressed();
                         GetViewport().SetInputAsHandled();
                         return;
                     }
-                    if (key.CtrlPressed && key.Keycode == Key.Z && !key.ShiftPressed)
+                    if (key.CtrlPressed && key.Keycode == Key.Y)
                     {
-                        OnImportedSculptUndoPressed();
+                        OnImportedSculptRedoPressed();
+                        GetViewport().SetInputAsHandled();
+                        return;
+                    }
+                    if (IsFaceEditActive() && HandleFaceEditKeyShortcut(key))
+                    {
                         GetViewport().SetInputAsHandled();
                         return;
                     }
@@ -517,7 +518,7 @@ namespace DeadlockPlayground.UI
                     GetViewport().SetInputAsHandled();
                     return;
                 }
-                else if (IsDeformBrushActive())
+                else if (IsDeformBrushActive() && !isTypingInTextField)
                 {
                     if (key.CtrlPressed && key.Keycode == Key.Z && !key.ShiftPressed)
                     {
@@ -540,6 +541,37 @@ namespace DeadlockPlayground.UI
                 }
                 else if (IsPinEditActive() && !isTypingInTextField)
                 {
+                    if (key.CtrlPressed && !key.AltPressed && key.Keycode == Key.A)
+                    {
+                        ToggleSelectAllPins();
+                        GetViewport().SetInputAsHandled();
+                        return;
+                    }
+                    if (!key.CtrlPressed && key.Keycode == Key.Escape && _selectedPins.Count > 0)
+                    {
+                        ClearPinSelection();
+                        GetViewport().SetInputAsHandled();
+                        return;
+                    }
+                    if (key.CtrlPressed && key.Keycode == Key.Z)
+                    {
+                        if (key.ShiftPressed) RedoReferenceRigEdit();
+                        else UndoReferenceRigEdit();
+                        GetViewport().SetInputAsHandled();
+                        return;
+                    }
+                    if (key.CtrlPressed && key.Keycode == Key.Y)
+                    {
+                        RedoReferenceRigEdit();
+                        GetViewport().SetInputAsHandled();
+                        return;
+                    }
+                    if (_isGuidedPinPlacement && _guidedCurrentStepPlaced && (key.Keycode == Key.Enter || key.Keycode == Key.KpEnter))
+                    {
+                        AdvanceGuidedPinStep();
+                        GetViewport().SetInputAsHandled();
+                        return;
+                    }
                     if (!key.CtrlPressed && !key.AltPressed && key.Keycode == Key.H)
                     {
                         SetPinEditHeroVisMode((_pinEditHeroVisMode + 1) % 3);
@@ -1148,6 +1180,20 @@ namespace DeadlockPlayground.UI
             _btnGizmoLocalSpace.Toggled += (_) => SyncGizmoSpaceButton();
             tbRow1.AddChild(_btnGizmoLocalSpace);
 
+            _btnViewportManualPose = new Button
+            {
+                Text = "Pose Bone",
+                ThemeTypeVariation = "ToolbarButton",
+                ToggleMode = true,
+                ButtonPressed = false,
+                CustomMinimumSize = new Vector2(96, 30),
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                TooltipText = "Direct Manual Bone Pose mode — click any bone in 3D and drag the gizmo to lift/rotate chest, shoulders, spine, or limbs"
+            };
+            SetButtonIcon(_btnViewportManualPose, "res://assets/at-icons/bone.svg", 15);
+            _btnViewportManualPose.Toggled += (on) => ToggleDirectManualPoseMode(on);
+            tbRow1.AddChild(_btnViewportManualPose);
+
             // --- Row 2: Animation Preview Playback ---
             var lblAnim = new Label { Text = "Preview Anim:", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             _secondaryLabels.Add(lblAnim);
@@ -1374,6 +1420,7 @@ namespace DeadlockPlayground.UI
             _chkBoneFilterCore = AddLegendFilterCheck("Core", new Color(0.25f, 0.88f, 0.98f), "Show/hide character core skeleton bones");
             _chkBoneFilterFingers = AddLegendFilterCheck("Fingers", new Color(1.0f, 0.80f, 0.25f), "Show/hide finger phalanx bones");
             _chkBoneFilterPhysics = AddLegendFilterCheck("Clothing/Jiggle", new Color(1.0f, 0.82f, 0.18f), "Show/hide imported clothing, hair, and jiggle physics bones");
+            _chkBoneFilterSubdivided = AddLegendFilterCheck("Subdivided", new Color(0.22f, 0.95f, 0.52f), "Show/hide auto-subdivided cloth grid bones");
             _chkBoneFilterAccessory = AddLegendFilterCheck("Accessory", new Color(0.95f, 0.35f, 0.90f), "Show/hide accessory attachment chain bones");
             _chkBoneFilterDisabled = AddLegendFilterCheck("Disabled", new Color(0.95f, 0.25f, 0.25f), "Show/hide disabled (right-clicked) bones");
             _chkBoneFilterVanilla = new CheckBox { ButtonPressed = false, Visible = false };
@@ -1459,6 +1506,7 @@ namespace DeadlockPlayground.UI
             BuildWeaponSocketViewportHud(viewportPanel);
             BuildReferenceRigViewportHud(viewportPanel);
             BuildSyntheticChainViewportHud(viewportPanel);
+            BuildManualPoseViewportHud(viewportPanel);
             BuildStressTestViewportPopover(viewportPanel);
             BuildViewportCameraPill(viewportPanel);
 
@@ -1735,6 +1783,13 @@ namespace DeadlockPlayground.UI
         {
             _subViewportContainer.GuiInput += (InputEvent @event) =>
             {
+                // Release focus from any HUD SpinBox/LineEdit as soon as user interacts with the 3D viewport
+                // so Ctrl+Z, Ctrl+Y, E, G, S, X, etc. are never swallowed by a stale text focus!
+                if (@event is InputEventMouseButton mbFocus && mbFocus.Pressed)
+                {
+                    GetViewport()?.GuiReleaseFocus();
+                }
+
                 // Forward input to SubViewport for Gizmo3D
                 _subViewport.PushInput(@event);
 
@@ -1744,6 +1799,12 @@ namespace DeadlockPlayground.UI
                 if (HandleHeroDeformBrushInput(@event)) return;
                 if (HandlePinInput(@event)) return;
                 if (TryHandleSyntheticJointLeftClick(@event))
+                {
+                    _isOrbiting = false;
+                    GetViewport().SetInputAsHandled();
+                    return;
+                }
+                if (TryHandleViewportClothSphereLeftClick(@event))
                 {
                     _isOrbiting = false;
                     GetViewport().SetInputAsHandled();
@@ -1777,7 +1838,7 @@ namespace DeadlockPlayground.UI
                     if (mb.ButtonIndex == MouseButton.WheelUp)
                     {
                         _isGuidedCameraLocked = false;
-                        _orbitDist = Mathf.Max(0.25f, _orbitDist * 0.90f);
+                        _orbitDist = Mathf.Max(0.15f, _orbitDist * 0.90f);
                         UpdateCamera();
                         GetViewport().SetInputAsHandled();
                     }
@@ -1863,6 +1924,8 @@ namespace DeadlockPlayground.UI
             );
             _previewCamera.GlobalPosition = camPos;
             _previewCamera.LookAt(_orbitTarget, Vector3.Up);
+            if (_showBones && _bonesOnTop) RedrawBoneWireframeColorCoded();
+            else if (IsManualPoseGizmoActive()) RedrawManualPoseIndicator();
         }
 
         private void RedrawBoneWireframe()

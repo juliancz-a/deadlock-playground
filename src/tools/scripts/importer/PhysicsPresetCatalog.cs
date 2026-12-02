@@ -172,9 +172,9 @@ namespace DeadlockPlayground.Importer
                 ThumbnailPath = "res://assets/thumbnails/physics_preview/heavy_skirt_yamato.png",
                 FallbackIconPath = "res://assets/at-icons/person_body.svg",
                 Simulation = SimulationKind.ProxyCloth,
-                StiffnessRoot = 0.72f,
-                StiffnessTip = 0.04f,
-                GoalTaperPower = 2.60f,
+                StiffnessRoot = 0.84f,
+                StiffnessTip = 0.25f,
+                GoalTaperPower = 1.95f,
                 Damping = 0.08f,
                 Gravity = 3.0f,
                 CollisionRadiusTipInches = 2.0f,
@@ -198,12 +198,12 @@ namespace DeadlockPlayground.Importer
                 ThumbnailPath = "res://assets/thumbnails/physics_preview/dress_lady_geist.png",
                 FallbackIconPath = "res://assets/at-icons/layers.svg",
                 Simulation = SimulationKind.ProxyCloth,
-                StiffnessRoot = 0.92f,
-                StiffnessTip = 0.14f,
-                GoalTaperPower = 0.65f,
+                StiffnessRoot = 0.95f,
+                StiffnessTip = 0.46f,
+                GoalTaperPower = 0.72f,
                 Damping = 0.10f,
                 Gravity = 1.0f,
-                CollisionRadiusTipInches = 2.4f,
+                CollisionRadiusTipInches = 2.2f,
                 Friction = 0.85f,
                 StrayRadiusInches = -1.0f,
                 PlanarizeBackBarrier = false,
@@ -524,7 +524,7 @@ namespace DeadlockPlayground.Importer
                 ch.GoalTaperPower = Mathf.Clamp(preset.GoalTaperPower * (1.0f + delta * 0.35f), 0.35f, 3.80f);
             }
 
-            ch.CollisionRadiusTipInches = Mathf.Clamp(preset.CollisionRadiusTipInches * ch.MacroCollisionScale, 0.1f, 6.0f);
+            ch.CollisionRadiusTipInches = Mathf.Clamp(preset.CollisionRadiusTipInches * ch.MacroCollisionScale, 0.1f, 8.0f);
         }
     }
 }

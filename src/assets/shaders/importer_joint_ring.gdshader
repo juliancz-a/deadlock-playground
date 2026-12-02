@@ -21,21 +21,25 @@ void vertex() {
 void fragment() {
     vec2 p = UV * 2.0 - 1.0;
     float d = length(p);
-    float aa = max(fwidth(d), 0.035);
+    float aa = max(fwidth(d), 0.03);
 
     vec4 base_col = ring_color * COLOR;
 
-    // Dark contrast halo around the main hollow ring so it reads cleanly over light clothes
-    float outer_shadow = smoothstep(0.40 - aa, 0.40 + aa, d) * (1.0 - smoothstep(0.70 - aa, 0.70 + aa, d));
-    // Crisp hollow main ring (transparent center so underlying mesh vertex stays visible!)
-    float main_ring = smoothstep(0.45 - aa, 0.45 + aa, d) * (1.0 - smoothstep(0.65 - aa, 0.65 + aa, d));
-    // Outer selection highlight ring when hovered or selected
+    // Bold dark contrast outline (both inner & outer border) so rings pop clearly on pure white textures
+    float outer_shadow = smoothstep(0.24 - aa, 0.24 + aa, d) * (1.0 - smoothstep(0.84 - aa, 0.84 + aa, d));
+    // Crisp hollow main ring (transparent center so underlying mesh vertex stays visible)
+    float main_ring = smoothstep(0.40 - aa, 0.40 + aa, d) * (1.0 - smoothstep(0.66 - aa, 0.66 + aa, d));
+    // Outer selection highlight ring + dark backing when hovered or selected
+    float sel_shadow = is_selected > 0.5
+        ? smoothstep(0.72 - aa, 0.72 + aa, d) * (1.0 - smoothstep(1.00 - aa, 1.00 + aa, d))
+        : 0.0;
     float sel_ring = is_selected > 0.5
-        ? smoothstep(0.78 - aa, 0.78 + aa, d) * (1.0 - smoothstep(0.95 - aa, 0.95 + aa, d))
+        ? smoothstep(0.78 - aa, 0.78 + aa, d) * (1.0 - smoothstep(0.94 - aa, 0.94 + aa, d))
         : 0.0;
 
-    vec3 col = vec3(0.05, 0.06, 0.07);
-    float alpha = outer_shadow * 0.55 * base_col.a;
+    vec3 dark_outline = vec3(0.02, 0.025, 0.035);
+    vec3 col = dark_outline;
+    float alpha = max(outer_shadow, sel_shadow) * 0.94 * base_col.a;
 
     if (main_ring > 0.001) {
         col = mix(col, base_col.rgb, main_ring);

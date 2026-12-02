@@ -933,11 +933,13 @@ public partial class ExportModDialog : CanvasLayer
         string compilerPath = _txtCompilerPath?.Text.Trim() ?? "";
         string csdkPath = _txtCsdkPath?.Text.Trim() ?? "";
 
+        var activeVpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
         var config = new ModExportConfig
         {
             ModName = modName,
             HeroCodename = _heroCodename,
             HeroDisplayName = _heroDisplayName,
+            TargetModelVmdlPath = activeVpkLoader?.LastLoadedVmdlPath ?? "",
             TargetSubmeshes = selectedSubmeshes,
             Resolution = resolution,
             InstallDirectlyToGame = _chkInstallCitadel?.ButtonPressed == true,

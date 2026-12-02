@@ -30,6 +30,22 @@ namespace DeadlockPlayground.UI
         public event Action<string, string> OnExportHeroModRequested; // heroId, heroDisplayName
         public event Action OnExportModRequested;
 
+        private bool _refreshDeferredPending;
+
+        private void ScheduleRefreshList()
+        {
+            if (_refreshDeferredPending || !IsInsideTree() || IsQueuedForDeletion()) return;
+            _refreshDeferredPending = true;
+            CallDeferred(MethodName.PerformDeferredRefreshList);
+        }
+
+        private void PerformDeferredRefreshList()
+        {
+            _refreshDeferredPending = false;
+            if (!IsInsideTree() || IsQueuedForDeletion()) return;
+            RefreshList();
+        }
+
         public override void _Ready()
         {
             Name = "ModChangesModal";
@@ -43,12 +59,12 @@ namespace DeadlockPlayground.UI
 
             BuildUI();
 
-            ModWorkspaceSession.Instance.OnWorkspaceChanged += RefreshList;
+            ModWorkspaceSession.Instance.OnWorkspaceChanged += ScheduleRefreshList;
         }
 
         public override void _ExitTree()
         {
-            ModWorkspaceSession.Instance.OnWorkspaceChanged -= RefreshList;
+            ModWorkspaceSession.Instance.OnWorkspaceChanged -= ScheduleRefreshList;
         }
 
         private void BuildUI()
@@ -453,12 +469,17 @@ namespace DeadlockPlayground.UI
                     cardVBox.AddChild(cmBox);
                 }
 
-                // 0b. Custom Accessories & Outfit Part Replacements
+                // 0b. Custom Character Slots, Accessories & Outfit Part Replacements
                 if (hero.Accessories != null && hero.Accessories.Count > 0)
                 {
+                    bool anyCharSlot = hero.Accessories.Any(a =>
+                        a != null && (a.ModelConfig?.IsAdditionalCharacterSlot == true ||
+                                      (a.SlotId?.StartsWith("char_", StringComparison.OrdinalIgnoreCase) ?? false)));
                     cardVBox.AddChild(new Label
                     {
-                        Text = $"• Accessories & Outfit Parts ({hero.Accessories.Count}/{DeadlockPlayground.Importer.CustomModelAutoRigger.MaxAccessorySlots})",
+                        Text = anyCharSlot
+                            ? $"• Character Slots & Accessories ({hero.Accessories.Count}/{DeadlockPlayground.Importer.CustomModelAutoRigger.MaxAccessorySlots})"
+                            : $"• Accessories & Outfit Parts ({hero.Accessories.Count}/{DeadlockPlayground.Importer.CustomModelAutoRigger.MaxAccessorySlots})",
                         ThemeTypeVariation = "HeaderLabel"
                     });
 
@@ -469,11 +490,13 @@ namespace DeadlockPlayground.UI
                         accBox.AddThemeConstantOverride("separation", 10);
                         accBox.AddChild(new Control { CustomMinimumSize = new Vector2(16, 0) });
 
+                        bool isCharSlot = acc.ModelConfig?.IsAdditionalCharacterSlot == true ||
+                                          (acc.SlotId?.StartsWith("char_", StringComparison.OrdinalIgnoreCase) ?? false);
                         bool isReplace = acc.ModelConfig?.Intent == (int)DeadlockPlayground.Importer.CustomModelAutoRigger.AccessoryIntent.ReplacePart
                             || (acc.ModelConfig?.ExplicitReplacedTargets?.Count ?? 0) > 0;
                         accBox.AddChild(new Label
                         {
-                            Text = isReplace ? "[REPLACE PART]" : "[ACCESSORY]",
+                            Text = isCharSlot ? "[CHARACTER SLOT]" : (isReplace ? "[REPLACE PART]" : "[ACCESSORY]"),
                             ThemeTypeVariation = "BadgeLabelInfo",
                             SizeFlagsVertical = SizeFlags.ShrinkCenter
                         });
@@ -693,7 +716,7 @@ namespace DeadlockPlayground.UI
             trashBtn.Pressed += () =>
             {
                 ModWorkspaceSession.Instance.RemoveAsset(delHero, delPath);
-                RefreshList();
+                ScheduleRefreshList();
             };
             row.AddChild(trashBtn);
 
@@ -742,7 +765,7 @@ namespace DeadlockPlayground.UI
                     animDiscardBtn.Pressed += () =>
                     {
                         ModWorkspaceSession.Instance.DiscardAnimation(aHeroId, aCleanName);
-                        RefreshList();
+                        ScheduleRefreshList();
                     };
                     animRow.AddChild(animDiscardBtn);
 
@@ -769,7 +792,7 @@ namespace DeadlockPlayground.UI
         private void OnClearAllClicked()
         {
             ModWorkspaceSession.Instance.CleanupTempSession();
-            RefreshList();
+            ScheduleRefreshList();
         }
     }
 }

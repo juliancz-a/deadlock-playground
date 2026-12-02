@@ -198,6 +198,78 @@ namespace DeadlockPlayground.Importer
             return ortho;
         }
 
+        /// <summary>
+        /// Smoothly aligns pelvis-anchored lower-body clothing vertices and bones with target leg-splay
+        /// when <c>AutoSnapLegsToHero</c> widens/shifts a narrow-stance custom model onto a wide-stance
+        /// Deadlock hero skeleton (e.g. Vindicta). Keeps bind-pose skirt clearance intact around splayed
+        /// thighs and calves so <c>FeModel.InitPose</c>, horizontal rods, and <c>planarize_wrap</c>
+        /// collision planes never start buried inside the leg capsules.
+        /// </summary>
+        private static (Vector3 pos, Quaternion rot) EvaluateSkirtLegSplayForBindPose(
+            Vector3 vHero,
+            LegSegmentRegistration leftLeg,
+            LegSegmentRegistration rightLeg,
+            Vector3 pelvisOffset)
+        {
+            Vector3 pPelvis = vHero + pelvisOffset;
+            if (leftLeg == null || rightLeg == null)
+                return (pPelvis, Quaternion.Identity);
+
+            Vector3 hipCenter = (leftLeg.As + rightLeg.As) * 0.5f;
+            Vector3 kneeCenter = (leftLeg.Bs + rightLeg.Bs) * 0.5f;
+            Vector3 thighVec = kneeCenter - hipCenter;
+            float thighLen = thighVec.Length();
+            if (thighLen < 0.10f)
+                return (pPelvis, Quaternion.Identity);
+
+            Vector3 downAxis = thighVec / thighLen;
+            Vector3 latVec = leftLeg.As - rightLeg.As;
+            latVec -= downAxis * latVec.Dot(downAxis);
+            float hipSpan = latVec.Length();
+            if (hipSpan < 0.04f)
+                return (pPelvis, Quaternion.Identity);
+            Vector3 latAxis = latVec / hipSpan;
+            float hipHalfWidth = hipSpan * 0.5f;
+
+            Vector3 rel = vHero - hipCenter;
+            float downFrac = rel.Dot(downAxis) / thighLen;
+            if (downFrac <= -0.04f)
+                return (pPelvis, Quaternion.Identity);
+
+            float SmoothStep(float e0, float e1, float x)
+            {
+                float t = Mathf.Clamp((x - e0) / (e1 - e0), 0f, 1f);
+                return t * t * (3f - 2f * t);
+            }
+
+            float legBlend = SmoothStep(-0.04f, 0.36f, downFrac);
+            if (legBlend <= 1e-4f)
+                return (pPelvis, Quaternion.Identity);
+
+            float shinBlend = SmoothStep(0.70f, 1.15f, downFrac);
+            float latNorm = rel.Dot(latAxis) / hipHalfWidth;
+            float leftShare = SmoothStep(-0.68f, 0.68f, latNorm);
+            float rightShare = 1.0f - leftShare;
+
+            (Vector3 lThighP, Quaternion lThighR) = leftLeg.Evaluate(leftLeg.TargetThighBone, null, vHero);
+            (Vector3 lCalfP, Quaternion lCalfR) = leftLeg.Evaluate(leftLeg.TargetCalfBone, null, vHero);
+            Vector3 leftP = lThighP.Lerp(lCalfP, shinBlend);
+            Quaternion leftR = lThighR.Normalized().Slerp(lCalfR.Normalized(), shinBlend);
+
+            (Vector3 rThighP, Quaternion rThighR) = rightLeg.Evaluate(rightLeg.TargetThighBone, null, vHero);
+            (Vector3 rCalfP, Quaternion rCalfR) = rightLeg.Evaluate(rightLeg.TargetCalfBone, null, vHero);
+            Vector3 rightP = rThighP.Lerp(rCalfP, shinBlend);
+            Quaternion rightR = rThighR.Normalized().Slerp(rCalfR.Normalized(), shinBlend);
+
+            Vector3 legP = leftP * leftShare + rightP * rightShare;
+            Quaternion legR = rightR.Normalized().Slerp(leftR.Normalized(), leftShare);
+
+            // Preserve vertical silhouette height at waist while smoothly adopting leg lateral/forward splay
+            Vector3 finalP = pPelvis.Lerp(legP, legBlend);
+            Quaternion finalR = Quaternion.Identity.Slerp(legR.Normalized(), legBlend);
+            return (finalP, finalR);
+        }
+
         private static void AppendPreservedSourceChainToHeroSkeleton(
             Skeleton3D sourceSkeleton,
             Transform3D skelToHero,
@@ -209,7 +281,11 @@ namespace DeadlockPlayground.Importer
             Dictionary<int, int> srcToAppendedHeroMap,
             ImportReport report,
             HeadSegmentRegistration headSeg = null,
-            Vector3 pelvisOffset = default)
+            Vector3 pelvisOffset = default,
+            LegSegmentRegistration leftLeg = null,
+            LegSegmentRegistration rightLeg = null,
+            ArmSegmentRegistration leftArm = null,
+            ArmSegmentRegistration rightArm = null)
         {
             if (sourceSkeleton == null || targetSkeleton == null || chain == null || chain.SourceBoneNames.Count == 0)
                 return;
@@ -221,9 +297,25 @@ namespace DeadlockPlayground.Importer
             if (anchorIdx < 0) anchorIdx = targetSkeleton.FindBone("pelvis");
             if (anchorIdx < 0) anchorIdx = 0;
 
-            bool snapToHead = headSeg != null && (anchorIdx == headSeg.TargetHeadBone || anchorIdx == headSeg.TargetNeckBone);
+            ArmSegmentRegistration armSnap = null;
+            if (leftArm != null && leftArm.AppliesTo(anchorIdx, targetSkeleton))
+                armSnap = leftArm;
+            else if (rightArm != null && rightArm.AppliesTo(anchorIdx, targetSkeleton))
+                armSnap = rightArm;
+
+            bool snapToHead = armSnap == null && headSeg != null && (anchorIdx == headSeg.TargetHeadBone || anchorIdx == headSeg.TargetNeckBone);
             int pelvisIdx = targetSkeleton.FindBone("pelvis");
-            bool snapToPelvis = pelvisOffset.LengthSquared() > 1e-8f && anchorIdx == pelvisIdx;
+            string resolvedAnchorName = anchorIdx >= 0 && anchorIdx < targetSkeleton.GetBoneCount()
+                ? targetSkeleton.GetBoneName(anchorIdx)
+                : (chain.AnchorHeroBone ?? "");
+            bool isSpineAnchor = resolvedAnchorName.StartsWith("spine_", StringComparison.OrdinalIgnoreCase);
+            bool snapToPelvis = armSnap == null && pelvisOffset.LengthSquared() > 1e-8f && anchorIdx == pelvisIdx;
+            // Include spine_0..spine_3 anchored skirts/dresses/long coats too (many FBX rigs parent skirt bones
+            // under a waist/torso bone that maps to spine_2/spine_3 before ClothMeshSubdivider re-anchors to pelvis).
+            // EvaluateSkirtLegSplayForBindPose is a strict no-op above the hip joint (downFrac <= -0.04), so
+            // upper-torso cloth stays untouched while below-hip skirt/coat bones smoothly follow leg splay.
+            bool snapSkirtToLegs = armSnap == null && !snapToHead && leftLeg != null && rightLeg != null &&
+                                   (anchorIdx == pelvisIdx || isSpineAnchor || ClothProxySkinningUtility.IsLowerBodyGarmentAnchor(resolvedAnchorName));
 
             var localSrcToTgt = new Dictionary<int, int>();
             foreach (string srcName in chain.SourceBoneNames)
@@ -238,9 +330,21 @@ namespace DeadlockPlayground.Importer
                     : anchorIdx;
 
                 Transform3D srcGlobalHero = skelToHero * sourceSkeleton.GetBoneGlobalRest(sIdx);
-                if (snapToHead)
+                if (armSnap != null)
+                {
+                    // Transform arm-anchored cloth/sleeve bones (e.g. hanging sleeve tassels) through the exact
+                    // same ArmSegmentRegistration as the arm/cuff vertices so bone pivots stay locked to the A-pose cuff!
+                    var (sPos, sRot) = armSnap.Evaluate(anchorIdx, targetSkeleton, srcGlobalHero.Origin);
+                    srcGlobalHero = new Transform3D(new Basis(sRot) * srcGlobalHero.Basis, sPos);
+                }
+                else if (snapToHead)
                 {
                     var (sPos, sRot) = headSeg.Evaluate(anchorIdx, targetSkeleton, srcGlobalHero.Origin);
+                    srcGlobalHero = new Transform3D(new Basis(sRot) * srcGlobalHero.Basis, sPos);
+                }
+                else if (snapSkirtToLegs)
+                {
+                    var (sPos, sRot) = EvaluateSkirtLegSplayForBindPose(srcGlobalHero.Origin, leftLeg, rightLeg, snapToPelvis ? pelvisOffset : Vector3.Zero);
                     srcGlobalHero = new Transform3D(new Basis(sRot) * srcGlobalHero.Basis, sPos);
                 }
                 else if (snapToPelvis)
@@ -265,6 +369,20 @@ namespace DeadlockPlayground.Importer
                 targetSkeleton.SetBonePosePosition(newIdx, localRestHero.Origin);
                 targetSkeleton.SetBonePoseRotation(newIdx, localRestHero.Basis.GetRotationQuaternion());
                 targetSkeleton.SetBonePoseScale(newIdx, Vector3.One);
+
+                if (armSnap != null)
+                {
+                    if (anchorIdx == armSnap.TargetUpperBone || (armSnap.UpperTwistBones != null && armSnap.UpperTwistBones.Contains(anchorIdx)))
+                    {
+                        armSnap.UpperClothBones ??= new HashSet<int>();
+                        armSnap.UpperClothBones.Add(newIdx);
+                    }
+                    else if (anchorIdx == armSnap.TargetLowerBone || (armSnap.LowerTwistBones != null && armSnap.LowerTwistBones.Contains(anchorIdx)))
+                    {
+                        armSnap.LowerClothBones ??= new HashSet<int>();
+                        armSnap.LowerClothBones.Add(newIdx);
+                    }
+                }
 
                 if (heroSkin != null) GetOrAddSkinBindIndex(heroSkin, targetSkeleton, newIdx);
 

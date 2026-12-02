@@ -393,41 +393,92 @@ public partial class PlayerTabUI : VBoxContainer
             matchingInfo.Category = DeadlockAnimLoader.ClassifyCategory(matchingInfo.CleanName);
         }
 
-        if (_animPlayer != null)
+        // Cancel any pending auto-stage debounce so a discarded animation cannot be re-staged
+        if (_animStageDebounceTimer != null && GodotObject.IsInstanceValid(_animStageDebounceTimer))
+            _animStageDebounceTimer.Stop();
+        if (!string.IsNullOrEmpty(_pendingStageAnimName) &&
+            (string.Equals(_pendingStageAnimName, cleanName, StringComparison.OrdinalIgnoreCase) ||
+             (matchingInfo != null && string.Equals(_pendingStageAnimName, matchingInfo.RawName, StringComparison.OrdinalIgnoreCase))))
         {
-            var animLib = _animPlayer.HasAnimationLibrary("") ? _animPlayer.GetAnimationLibrary("") : null;
-            if (animLib != null)
+            _pendingStageAnimName = null;
+        }
+
+        bool animPlayerValid = _animPlayer != null && GodotObject.IsInstanceValid(_animPlayer) && !_animPlayer.IsQueuedForDeletion();
+        if (animPlayerValid)
+        {
+            bool wasActive = string.Equals(_activeAnimName, cleanName, StringComparison.OrdinalIgnoreCase) ||
+                             string.Equals(_activeAnimName, $"{cleanName}_underlaid", StringComparison.OrdinalIgnoreCase) ||
+                             (matchingInfo != null &&
+                              (string.Equals(_activeAnimName, matchingInfo.RawName, StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(_activeAnimName, matchingInfo.CleanName, StringComparison.OrdinalIgnoreCase)));
+
+            string curAssigned = _animPlayer.AssignedAnimation.ToString();
+            bool isAssignedToDiscarded =
+                string.Equals(curAssigned, cleanName, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(curAssigned, $"{cleanName}_underlaid", StringComparison.OrdinalIgnoreCase) ||
+                (matchingInfo != null &&
+                 (string.Equals(curAssigned, matchingInfo.RawName, StringComparison.OrdinalIgnoreCase) ||
+                  string.Equals(curAssigned, matchingInfo.CleanName, StringComparison.OrdinalIgnoreCase)));
+
+            // CRITICAL (Godot 4.7.2): Always stop AnimationPlayer, clear AssignedAnimation, and unbind AnimationStudioDock
+            // BEFORE calling AnimationLibrary.RemoveAnimation — removing an actively bound/playing Animation causes
+            // native C++ AnimationMixer 0xc0000005 access violations!
+            if (wasActive || isAssignedToDiscarded)
             {
-                if (animLib.HasAnimation(cleanName))
+                _animPlayer.Stop();
+                _animPlayer.AssignedAnimation = "";
+                _activeAnimName = "";
+                if (_animStudioDock != null && GodotObject.IsInstanceValid(_animStudioDock))
                 {
-                    var a = animLib.GetAnimation(cleanName);
-                    a?.RemoveMeta("is_retargeted");
-                    a?.RemoveMeta("decoded_by_anim_loader");
-                    animLib.RemoveAnimation(cleanName);
-                }
-                if (matchingInfo != null && animLib.HasAnimation(matchingInfo.RawName))
-                {
-                    var a = animLib.GetAnimation(matchingInfo.RawName);
-                    a?.RemoveMeta("is_retargeted");
-                    a?.RemoveMeta("decoded_by_anim_loader");
-                    animLib.RemoveAnimation(matchingInfo.RawName);
+                    _animStudioDock.BindTarget(null, null, null, "", 30f);
                 }
             }
 
-            bool wasActive = string.Equals(_activeAnimName, cleanName, StringComparison.OrdinalIgnoreCase) ||
-                             (matchingInfo != null && string.Equals(_activeAnimName, matchingInfo.RawName, StringComparison.OrdinalIgnoreCase));
-
-            if (wasActive)
+            var animLib = _animPlayer.HasAnimationLibrary("") ? _animPlayer.GetAnimationLibrary("") : null;
+            if (animLib != null)
             {
-                _animPlayer.Stop();
+                var keysToRemove = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+                {
+                    cleanName,
+                    $"{cleanName}_underlaid"
+                };
                 if (matchingInfo != null)
                 {
-                    SelectAnimation(matchingInfo, autoPlay: true);
+                    if (!string.IsNullOrEmpty(matchingInfo.RawName)) keysToRemove.Add(matchingInfo.RawName);
+                    if (!string.IsNullOrEmpty(matchingInfo.CleanName))
+                    {
+                        keysToRemove.Add(matchingInfo.CleanName);
+                        keysToRemove.Add($"{matchingInfo.CleanName}_underlaid");
+                    }
                 }
-                else
+                foreach (var k in keysToRemove)
                 {
-                    AutoSelectDefaultIdle();
+                    if (!string.IsNullOrEmpty(k) && animLib.HasAnimation(k))
+                    {
+                        var a = animLib.GetAnimation(k);
+                        if (a != null && GodotObject.IsInstanceValid(a))
+                        {
+                            if (a.HasMeta("is_retargeted")) a.RemoveMeta("is_retargeted");
+                            if (a.HasMeta("decoded_by_anim_loader")) a.RemoveMeta("decoded_by_anim_loader");
+                        }
+                        animLib.RemoveAnimation(k);
+                    }
                 }
+            }
+
+            if (wasActive || isAssignedToDiscarded)
+            {
+                var capturedInfo = matchingInfo;
+                Callable.From(() =>
+                {
+                    if (!IsInsideTree() || IsQueuedForDeletion()) return;
+                    if (_animPlayer == null || !GodotObject.IsInstanceValid(_animPlayer) || _animPlayer.IsQueuedForDeletion()) return;
+                    if (_skeleton == null || !GodotObject.IsInstanceValid(_skeleton) || _skeleton.IsQueuedForDeletion()) return;
+                    if (capturedInfo != null)
+                        SelectAnimation(capturedInfo, autoPlay: true);
+                    else
+                        AutoSelectDefaultIdle();
+                }).CallDeferred();
             }
         }
 
@@ -444,21 +495,56 @@ public partial class PlayerTabUI : VBoxContainer
 
     private void OnWorkspaceCleared()
     {
+        if (_animStageDebounceTimer != null && GodotObject.IsInstanceValid(_animStageDebounceTimer))
+            _animStageDebounceTimer.Stop();
+        _pendingStageAnimName = null;
+
         DeadlockAnimLoader.KnownRemappedAnimations.Clear();
-        if (_animPlayer != null)
+        bool animPlayerValid = _animPlayer != null && GodotObject.IsInstanceValid(_animPlayer) && !_animPlayer.IsQueuedForDeletion();
+        if (animPlayerValid)
         {
             var animLib = _animPlayer.HasAnimationLibrary("") ? _animPlayer.GetAnimationLibrary("") : null;
             if (animLib != null)
             {
+                var keysToRemove = new List<StringName>();
                 foreach (var aKey in animLib.GetAnimationList())
                 {
                     var anim = animLib.GetAnimation(aKey);
-                    if (anim != null && anim.HasMeta("is_retargeted"))
+                    if (anim != null && GodotObject.IsInstanceValid(anim) && anim.HasMeta("is_retargeted"))
                     {
-                        anim.RemoveMeta("is_retargeted");
-                        anim.RemoveMeta("decoded_by_anim_loader");
+                        keysToRemove.Add(aKey);
+                    }
+                }
+
+                if (keysToRemove.Count > 0)
+                {
+                    // Stop playback & unbind dock BEFORE removing any animation from AnimationLibrary
+                    _animPlayer.Stop();
+                    _animPlayer.AssignedAnimation = "";
+                    _activeAnimName = "";
+                    if (_animStudioDock != null && GodotObject.IsInstanceValid(_animStudioDock))
+                    {
+                        _animStudioDock.BindTarget(null, null, null, "", 30f);
+                    }
+
+                    foreach (var aKey in keysToRemove)
+                    {
+                        var anim = animLib.GetAnimation(aKey);
+                        if (anim != null && GodotObject.IsInstanceValid(anim))
+                        {
+                            if (anim.HasMeta("is_retargeted")) anim.RemoveMeta("is_retargeted");
+                            if (anim.HasMeta("decoded_by_anim_loader")) anim.RemoveMeta("decoded_by_anim_loader");
+                        }
                         animLib.RemoveAnimation(aKey);
                     }
+
+                    Callable.From(() =>
+                    {
+                        if (!IsInsideTree() || IsQueuedForDeletion()) return;
+                        if (_animPlayer == null || !GodotObject.IsInstanceValid(_animPlayer) || _animPlayer.IsQueuedForDeletion()) return;
+                        if (_skeleton == null || !GodotObject.IsInstanceValid(_skeleton) || _skeleton.IsQueuedForDeletion()) return;
+                        AutoSelectDefaultIdle();
+                    }).CallDeferred();
                 }
             }
         }

@@ -69,10 +69,10 @@ namespace DeadlockPlayground.Importer
             new("clavicle_R",  "Right Shoulder",    "arm_upper_R", new Vector3(-1, 0, 0), 0.14f, 0.068f, 0.130f, 0.090f, 0.76f, 0.008f),
             new("arm_upper_L", "Left Upper Arm",    "arm_lower_L", new Vector3(1, 0, 0),  0.26f, 0.052f, 0.105f, 0.070f, 0.72f, 0.004f),
             new("arm_upper_R", "Right Upper Arm",   "arm_lower_R", new Vector3(-1, 0, 0), 0.26f, 0.052f, 0.105f, 0.070f, 0.72f, 0.004f),
-            new("leg_upper_L", "Left Thigh",        "leg_lower_L", Vector3.Down,          0.38f, 0.075f, 0.210f, 0.105f, 0.80f, 0.012f),
-            new("leg_upper_R", "Right Thigh",       "leg_lower_R", Vector3.Down,          0.38f, 0.075f, 0.210f, 0.105f, 0.80f, 0.012f),
-            new("leg_lower_L", "Left Shin / Boot",  "ankle_L",     Vector3.Down,          0.36f, 0.055f, 0.155f, 0.078f, 0.78f, 0.010f),
-            new("leg_lower_R", "Right Shin / Boot", "ankle_R",     Vector3.Down,          0.36f, 0.055f, 0.155f, 0.078f, 0.78f, 0.010f),
+            new("leg_upper_L", "Left Thigh",        "leg_lower_L", Vector3.Down,          0.38f, 0.086f, 0.185f, 0.112f, 0.90f, 0.010f),
+            new("leg_upper_R", "Right Thigh",       "leg_lower_R", Vector3.Down,          0.38f, 0.086f, 0.185f, 0.112f, 0.90f, 0.010f),
+            new("leg_lower_L", "Left Shin / Boot",  "ankle_L",     Vector3.Down,          0.36f, 0.062f, 0.140f, 0.084f, 0.90f, 0.010f),
+            new("leg_lower_R", "Right Shin / Boot", "ankle_R",     Vector3.Down,          0.36f, 0.062f, 0.140f, 0.084f, 0.90f, 0.010f),
         };
 
         /// <summary>
@@ -109,9 +109,23 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            // Collect all skeleton bone indices belonging to active physics/cloth chains so flared
-            // clothing/hair vertices (skirts, capes, coats, hair) never inflate core body colliders.
+            // Collect all skeleton bone indices belonging to active physics/cloth chains (including any
+            // runtime ClothMeshSubdivider *_s##_# bones) so flared skirt/dress vertices never inflate body colliders
+            // when the user clicks "Auto-Fit from Mesh" in Tab 3 after subdivision.
             var clothBoneIndices = new HashSet<int>();
+            if (skeleton.HasMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey))
+            {
+                var subNames = skeleton.GetMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey).AsStringArray();
+                if (subNames != null)
+                {
+                    foreach (string sbn in subNames)
+                    {
+                        if (string.IsNullOrWhiteSpace(sbn)) continue;
+                        int idx = FindBoneCaseInsensitive(skeleton, sbn);
+                        if (idx >= 0) clothBoneIndices.Add(idx);
+                    }
+                }
+            }
             if (physicsChains != null)
             {
                 foreach (var ch in physicsChains)
@@ -215,6 +229,28 @@ namespace DeadlockPlayground.Importer
                             Vector3 u = axis / len;
                             p0Local += u * 0.015f;
                             p1Local = p0Local + u * MathF.Min(len * 0.65f, 0.085f);
+                        }
+                    }
+                    else if (spec.BoneName.Equals("leg_lower_L", StringComparison.OrdinalIgnoreCase) ||
+                             spec.BoneName.Equals("leg_lower_R", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Match Valve Wraith knee overlap: extend shin capsule start 7% above the knee joint
+                        // so 85° knee flexion never opens a collider gap at the knee crease AND knee-height
+                        // planarize_wrap nodes stay beside the cylindrical shaft (horizontal radial normal).
+                        Vector3 axis = p1Local - p0Local;
+                        if (axis.LengthSquared() > 0.01f)
+                        {
+                            p0Local -= axis * 0.07f;
+                        }
+                    }
+                    else if (spec.BoneName.Equals("leg_upper_L", StringComparison.OrdinalIgnoreCase) ||
+                             spec.BoneName.Equals("leg_upper_R", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // Extend lower thigh capsule end 3% past the knee hinge for seamless kneecap coverage.
+                        Vector3 axis = p1Local - p0Local;
+                        if (axis.LengthSquared() > 0.01f)
+                        {
+                            p1Local += axis * 0.03f;
                         }
                     }
                 }
@@ -337,12 +373,21 @@ namespace DeadlockPlayground.Importer
         {
             const float InchesToMeters = 0.0254f;
             var dynamicNodes = new List<(Vector3 PosHero, float NodeColRMeters, string AnchorBone)>();
+            bool hasClosedSkirtPlanarizeWrap = false;
 
             foreach (var ch in physicsChains)
             {
                 if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain ||
                     ch.Simulation == SimulationKind.Jiggle)
                     continue;
+                if (ch.Simulation == SimulationKind.ProxyCloth && !ch.OpenSheet)
+                {
+                    string anc = ch.AnchorHeroBone ?? "";
+                    bool isHeadAnc = anc.Equals("head", StringComparison.OrdinalIgnoreCase) ||
+                                     anc.Equals("neck_0", StringComparison.OrdinalIgnoreCase) ||
+                                     anc.Equals("neck", StringComparison.OrdinalIgnoreCase);
+                    if (!isHeadAnc) hasClosedSkirtPlanarizeWrap = true;
+                }
                 var names = (ch.AppendedHeroBoneNames != null && ch.AppendedHeroBoneNames.Count > 0)
                     ? ch.AppendedHeroBoneNames
                     : ch.SourceBoneNames;
@@ -412,9 +457,17 @@ namespace DeadlockPlayground.Importer
                 bool isHeadOrNeck = cap.BoneName.Equals("head", StringComparison.OrdinalIgnoreCase) ||
                                     cap.BoneName.Equals("neck_0", StringComparison.OrdinalIgnoreCase);
                 bool isArm = cap.BoneName.StartsWith("arm_", StringComparison.OrdinalIgnoreCase);
+                bool isUpperLeg = cap.BoneName.StartsWith("leg_upper_", StringComparison.OrdinalIgnoreCase);
+                bool isLowerLeg = cap.BoneName.StartsWith("leg_lower_", StringComparison.OrdinalIgnoreCase);
+                // Valve Yamato parity: closed 360° skirts collide against legs via one-sided planarize_wrap
+                // FeCollisionPlanes (never 3D leg TaperedCapsuleRigids), which automatically clamp per-node
+                // bind-pose offsets so full anatomical thigh/shin radii NEVER explode on Frame 1 while preventing
+                // thigh clipping during 90° crouch!
+                if (hasClosedSkirtPlanarizeWrap && (isUpperLeg || isLowerLeg))
+                    continue;
                 float specMin = minRadiusByBone.TryGetValue(cap.BoneName, out float sm) ? sm : 0.065f;
-                float floorR0 = isHeadOrNeck ? 0.046f : (isArm ? 0.050f : MathF.Min(specMin, 0.068f));
-                float floorR1 = isHeadOrNeck ? 0.046f : (isArm ? 0.050f : MathF.Min(specMin, 0.068f));
+                float floorR0 = isHeadOrNeck ? 0.046f : (isArm ? 0.050f : (isUpperLeg ? 0.080f : (isLowerLeg ? 0.062f : MathF.Min(specMin, 0.068f))));
+                float floorR1 = floorR0;
 
                 Transform3D boneRest = skeleton.GetBoneGlobalRest(bIdx);
                 Vector3 p0Hero = boneRest * (cap.Point0Local + cap.LocalOffsetMeters);

@@ -1,4 +1,7 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
 using Godot;
 using DeadlockPlayground.Importer;
 using DeadlockPlayground.Theming;
@@ -14,6 +17,13 @@ namespace DeadlockPlayground.UI
         private OptionButton _optAccBoneMode;
         private Button _btnPreviewOriginalPose;
         private bool _showOriginalPoseInTab1 = false;
+        private bool _openedAsAccessorySlot = false;
+        private string _targetRigPrefix = "";
+        private bool _isAdditionalCharacterSlot = false;
+        private VBoxContainer _boxTargetSubRigRow;
+        private OptionButton _optTargetSubRig;
+        private Label _lblTargetSubRigHint;
+        private List<CustomModelAutoRigger.HeroSubRigProfile> _detectedSubRigs = new();
 
         private Control BuildTab1ImportAndPlace()
         {
@@ -46,9 +56,32 @@ namespace DeadlockPlayground.UI
             _optWorkflowMode.AddItem("Full Character Replacement", 0);
             _optWorkflowMode.AddItem("Accessory / Outfit Part (Hat, Cape, Shoes)", 1);
             _optWorkflowMode.AddItem("Weapon / Handheld Prop (Rigid Socket)", 2);
+            _optWorkflowMode.AddItem("Additional Character / Dual-Model Slot", 3);
             _optWorkflowMode.Select(_workflowIntent == ImportWorkflowIntent.AccessoryAddOrReplace ? 1 : 0);
             _optWorkflowMode.ItemSelected += OnWorkflowModeChanged;
             modeBody.AddChild(_optWorkflowMode);
+
+            // Multi-character / embedded sub-rig target selector (auto-shown for Mo & Krill, Calico, etc.)
+            _boxTargetSubRigRow = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, Visible = false };
+            _boxTargetSubRigRow.AddThemeConstantOverride("separation", 4);
+            _boxTargetSubRigRow.AddChild(new Label { Text = "Target Hero Character / Sub-Rig:" });
+            _optTargetSubRig = new OptionButton
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                TooltipText = "Select which embedded character rig inside this hero to target (e.g., Mo vs. Krill, or Calico vs. Ava)."
+            };
+            ConfigureOptionButton(_optTargetSubRig);
+            _optTargetSubRig.ItemSelected += OnTargetSubRigChanged;
+            _boxTargetSubRigRow.AddChild(_optTargetSubRig);
+            _lblTargetSubRigHint = new Label
+            {
+                Text = "Detected multiple character rigs on this hero. Picking a companion rig automatically creates a separate character slot and isolates its meshes.",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            ImporterStyle.ApplyHintStyle(_lblTargetSubRigHint);
+            _secondaryLabels.Add(_lblTargetSubRigHint);
+            _boxTargetSubRigRow.AddChild(_lblTargetSubRigHint);
+            modeBody.AddChild(_boxTargetSubRigRow);
 
             // Accessory Setup Card (shown in Accessory or Weapon mode)
             var (accCard, accBody) = CreateInspectorCard("Accessory & Bone Mode Setup", "Add a standalone accessory (hat, glasses, cape) or swap specific hero parts.");
@@ -298,70 +331,21 @@ namespace DeadlockPlayground.UI
             deformControls.AddChild(hRow);
 
             deformControls.AddChild(new HSeparator());
-            var brushHeader = new Label { Text = "3D Deform Sculpt Brush (Interactive)" };
-            ImporterStyle.ApplyFontSize(brushHeader, ImporterStyle.FontBody);
-            brushHeader.AddThemeColorOverride("font_color", ThemeManager.GetColor(nameof(ThemePaletteData.AccentPrimary)));
-            deformControls.AddChild(brushHeader);
-
-            _btnDeformBrushToggle = new Button
+            // Launch Unified 3D Mesh Editor directly on the Vanilla Hero meshes (replaces duplicate legacy brush UI)
+            var btnOpenVanillaMeshEditor = new Button
             {
-                Text = "Sculpt Hero Mesh in 3D",
-                ToggleMode = true,
-                CustomMinimumSize = new Vector2(0, 30),
+                Text = "Open 3D Mesh Editor (Vanilla Hero)...",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(0, 32),
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                TooltipText = "Enable interactive sculpting directly on the original hero mesh in the 3D viewport.\nLeft-drag to sculpt, [ / ] to resize brush, Ctrl+Z to undo."
+                TooltipText = "Sculpt, Edit Faces, Extrude, Fill Hole, Flip Normals, or Cut any vanilla hero mesh in the unified 3D Mesh Editor."
             };
-            _btnDeformBrushToggle.Toggled += OnDeformBrushToggled;
-            deformControls.AddChild(_btnDeformBrushToggle);
+            SetButtonIcon(btnOpenVanillaMeshEditor, "res://assets/at-icons/brush.svg", 15);
+            ImporterStyle.ApplyFontSize(btnOpenVanillaMeshEditor, ImporterStyle.FontHint);
+            btnOpenVanillaMeshEditor.Pressed += () => EnterImportedSculptModeForMesh(null, isVanillaTarget: true);
+            deformControls.AddChild(btnOpenVanillaMeshEditor);
 
-            var brushModeRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            brushModeRow.AddChild(new Label { Text = "Brush Mode:", CustomMinimumSize = new Vector2(90, 0) });
-            _optDeformBrushMode = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            ConfigureOptionButton(_optDeformBrushMode);
-            _optDeformBrushMode.AddItem("Push Inward (Tuck)", (int)CustomModelAutoRigger.HeroSculptBrushMode.PushIn);
-            _optDeformBrushMode.AddItem("Pull Outward", (int)CustomModelAutoRigger.HeroSculptBrushMode.PullOut);
-            _optDeformBrushMode.AddItem("Flatten to Surface", (int)CustomModelAutoRigger.HeroSculptBrushMode.Flatten);
-            _optDeformBrushMode.AddItem("Smooth", (int)CustomModelAutoRigger.HeroSculptBrushMode.Smooth);
-            _optDeformBrushMode.AddItem("Erase Sculpt", (int)CustomModelAutoRigger.HeroSculptBrushMode.Erase);
-            brushModeRow.AddChild(_optDeformBrushMode);
-            deformControls.AddChild(brushModeRow);
-
-            var brushRadRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            brushRadRow.AddChild(new Label { Text = "Brush Size:", CustomMinimumSize = new Vector2(90, 0) });
-            _sliderDeformBrushRadius = new HSlider { MinValue = 0.02, MaxValue = 0.30, Step = 0.005, Value = 0.08, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
-            _lblDeformBrushRadiusVal = new Label { Text = "0.08m", CustomMinimumSize = new Vector2(44, 0), HorizontalAlignment = HorizontalAlignment.Right };
-            _sliderDeformBrushRadius.ValueChanged += (v) =>
-            {
-                if (_lblDeformBrushRadiusVal != null) _lblDeformBrushRadiusVal.Text = $"{v:F2}m";
-            };
-            brushRadRow.AddChild(_sliderDeformBrushRadius);
-            brushRadRow.AddChild(_lblDeformBrushRadiusVal);
-            deformControls.AddChild(brushRadRow);
-
-            var brushStrRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            brushStrRow.AddChild(new Label { Text = "Brush Power:", CustomMinimumSize = new Vector2(90, 0) });
-            _sliderDeformBrushStrength = new HSlider { MinValue = 0.05, MaxValue = 1.0, Step = 0.01, Value = 0.45, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
-            _lblDeformBrushStrengthVal = new Label { Text = "45%", CustomMinimumSize = new Vector2(44, 0), HorizontalAlignment = HorizontalAlignment.Right };
-            _sliderDeformBrushStrength.ValueChanged += (v) =>
-            {
-                if (_lblDeformBrushStrengthVal != null) _lblDeformBrushStrengthVal.Text = $"{Mathf.RoundToInt((float)v * 100)}%";
-            };
-            brushStrRow.AddChild(_sliderDeformBrushStrength);
-            brushStrRow.AddChild(_lblDeformBrushStrengthVal);
-            deformControls.AddChild(brushStrRow);
-
-            var brushActionRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            _chkDeformBrushMirror = new CheckBox { Text = "Mirror X", ButtonPressed = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            brushActionRow.AddChild(_chkDeformBrushMirror);
-            _btnDeformBrushUndo = new Button { Text = "Undo", Disabled = true, CustomMinimumSize = new Vector2(58, 0) };
-            _btnDeformBrushUndo.Pressed += OnDeformBrushUndoPressed;
-            brushActionRow.AddChild(_btnDeformBrushUndo);
-            _btnDeformBrushClear = new Button { Text = "Clear Sculpt", Disabled = true, CustomMinimumSize = new Vector2(90, 0) };
-            _btnDeformBrushClear.Pressed += OnDeformBrushClearPressed;
-            brushActionRow.AddChild(_btnDeformBrushClear);
-            deformControls.AddChild(brushActionRow);
-
-            _lblDeformBrushStatus = new Label { Text = "No sculpted vertices yet.", AutowrapMode = TextServer.AutowrapMode.WordSmart };
+            _lblDeformBrushStatus = new Label { Text = "No sculpted vanilla vertices yet.", AutowrapMode = TextServer.AutowrapMode.WordSmart };
             ImporterStyle.ApplyHintStyle(_lblDeformBrushStatus);
             _secondaryLabels.Add(_lblDeformBrushStatus);
             deformControls.AddChild(_lblDeformBrushStatus);
@@ -623,13 +607,318 @@ namespace DeadlockPlayground.UI
             return scroll;
         }
 
+        private void RefreshTargetSubRigOptions()
+        {
+            _detectedSubRigs = CustomModelAutoRigger.DetectHeroSubRigs(_previewHeroSkeleton, _heroCodename);
+            if (_optTargetSubRig == null || _boxTargetSubRigRow == null) return;
+
+            _optTargetSubRig.Clear();
+            int selectIdx = 0;
+            for (int i = 0; i < _detectedSubRigs.Count; i++)
+            {
+                var p = _detectedSubRigs[i];
+                string kindTag = p.Kind == CustomModelAutoRigger.HeroSubRigKind.Quadruped
+                    ? "Quadruped"
+                    : (string.IsNullOrEmpty(p.Prefix) ? "Main" : "Rider / Secondary");
+                _optTargetSubRig.AddItem($"{p.DisplayName}  [{kindTag} · {p.BoneCount} bones]", i);
+                _optTargetSubRig.SetItemMetadata(i, p.Prefix ?? "");
+                if (string.Equals(p.Prefix ?? "", _targetRigPrefix ?? "", StringComparison.OrdinalIgnoreCase))
+                {
+                    selectIdx = i;
+                }
+            }
+
+            if (_optTargetSubRig.ItemCount > 0)
+            {
+                _optTargetSubRig.Select(selectIdx);
+            }
+
+            bool hasMultiRigs = _detectedSubRigs.Count > 1;
+            _boxTargetSubRigRow.Visible = hasMultiRigs;
+            if (_lblTargetSubRigHint != null && hasMultiRigs)
+            {
+                string names = string.Join(" + ", _detectedSubRigs.Select(r => r.DisplayName));
+                _lblTargetSubRigHint.Text = $"Detected embedded character rigs: {names}. Select a companion rig to rig & swap it in its own slot without replacing the main hero.";
+            }
+        }
+
+        private void SelectWorkflowModeById(int modeId)
+        {
+            if (_optWorkflowMode == null) return;
+            for (int i = 0; i < _optWorkflowMode.ItemCount; i++)
+            {
+                if (_optWorkflowMode.GetItemId(i) == modeId)
+                {
+                    _optWorkflowMode.Select(i);
+                    return;
+                }
+            }
+        }
+
+        private void SelectAccessoryBoneModeByEnum(AccessoryBoneMode mode)
+        {
+            if (_optAccBoneMode == null) return;
+            for (int i = 0; i < _optAccBoneMode.ItemCount; i++)
+            {
+                if (_optAccBoneMode.GetItemId(i) == (int)mode)
+                {
+                    _optAccBoneMode.Select(i);
+                    return;
+                }
+            }
+        }
+
+        private void OnTargetSubRigChanged(long idx)
+        {
+            if (_optTargetSubRig == null || idx < 0 || idx >= _optTargetSubRig.ItemCount) return;
+            string prefix = _optTargetSubRig.GetItemMetadata((int)idx).AsString() ?? "";
+            _targetRigPrefix = prefix;
+
+            var profile = _detectedSubRigs.FirstOrDefault(p =>
+                string.Equals(p.Prefix ?? "", prefix, StringComparison.OrdinalIgnoreCase));
+
+            if (!string.IsNullOrEmpty(prefix))
+            {
+                _isAdditionalCharacterSlot = true;
+                _workflowIntent = ImportWorkflowIntent.AccessoryAddOrReplace;
+                if (string.IsNullOrWhiteSpace(_accessorySlotId) || !_openedAsAccessorySlot)
+                {
+                    string cleanSlug = prefix.TrimEnd('_').ToLowerInvariant();
+                    _accessorySlotId = $"char_{cleanSlug}";
+                }
+                SelectWorkflowModeById(3);
+                SelectAccessoryBoneModeByEnum(AccessoryBoneMode.SkinToHero);
+                if (_boxAccessorySetupCard != null) _boxAccessorySetupCard.Visible = true;
+                if (_lblTitle != null)
+                    _lblTitle.Text = $"MULTI-CHARACTER SLOT — {(profile?.DisplayName ?? prefix).ToUpperInvariant()}";
+
+                if (_txtAccName != null && (string.IsNullOrWhiteSpace(_txtAccName.Text) || _txtAccName.Text == Path.GetFileNameWithoutExtension(_filePath)))
+                {
+                    string baseName = !string.IsNullOrEmpty(_filePath) ? Path.GetFileNameWithoutExtension(_filePath) : "Custom";
+                    string rigTag = profile != null ? profile.DisplayName.Split(' ')[0] : prefix.TrimEnd('_');
+                    _txtAccName.Text = $"{baseName} ({rigTag})";
+                }
+
+                // Switch away from RigidSingleBone so the companion character gets full skeletal skinning
+                var srcSkel = GetValidSourceSkeleton();
+                bool hasSrcRig = srcSkel != null && srcSkel.GetBoneCount() > 0;
+                if (GetCurrentRiggingMethod() == CustomModelAutoRigger.RiggingMethod.RigidSingleBone)
+                {
+                    SelectRiggingMethodById((int)(hasSrcRig
+                        ? CustomModelAutoRigger.RiggingMethod.PreRiggedSkeletonRemap
+                        : CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig));
+                }
+
+                // For quadruped companions (e.g. Calico's Ava cat_*), enable quadruped Auto-Snap (Front Legs, Back Legs, Spine/Head, Tail)
+                if (profile?.Kind == CustomModelAutoRigger.HeroSubRigKind.Quadruped)
+                {
+                    _chkAutoAlignArms?.SetPressedNoSignal(true);
+                    _chkAutoAlignLegs?.SetPressedNoSignal(true);
+                    _chkAutoAlignHead?.SetPressedNoSignal(true);
+                    _chkAutoAlignTail?.SetPressedNoSignal(true);
+                }
+                UpdateTab2SectionVisibility();
+
+                // Sync Tab 4 Replace Mode to PartialAccessory so the main hero is never wiped out
+                if (_optReplaceMode != null)
+                {
+                    for (int i = 0; i < _optReplaceMode.ItemCount; i++)
+                    {
+                        if (_optReplaceMode.GetItemId(i) == (int)CustomModelAutoRigger.ReplaceMode.PartialAccessory)
+                        {
+                            _optReplaceMode.Select(i);
+                            SyncReplaceModeUI(i);
+                            break;
+                        }
+                    }
+                }
+
+                // Auto-select ONLY the meshes driven by this companion sub-rig for Hide / Replace
+                var subRigMeshKeys = CustomModelAutoRigger.CollectHeroMeshKeysForSubRig(
+                    _previewHeroClone, _previewHeroSkeleton, prefix);
+                var replaceSet = new HashSet<string>(subRigMeshKeys, StringComparer.OrdinalIgnoreCase);
+
+                // Fallback to name-stem match (e.g. "cat_" -> "_cat_v2") if skin-weight scan returned 0 keys
+                if (replaceSet.Count == 0)
+                {
+                    string prefixStem = prefix.TrimEnd('_').ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(prefixStem))
+                    {
+                        foreach (var keepChk in _heroKeepCheckboxes)
+                        {
+                            if (!GodotObject.IsInstanceValid(keepChk) || !keepChk.HasMeta("SubmeshName")) continue;
+                            string key = keepChk.GetMeta("SubmeshName").AsString();
+                            if (key.Contains(prefixStem, StringComparison.OrdinalIgnoreCase))
+                                replaceSet.Add(key);
+                        }
+                    }
+                }
+
+                // ALWAYS keep all non-sub-rig hero meshes (e.g. Calico herself) visible and only replace sub-rig meshes!
+                _isSyncingAccUi = true;
+                try
+                {
+                    foreach (var repChk in _accReplaceCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(repChk) && repChk.HasMeta("SubmeshName"))
+                        {
+                            string key = repChk.GetMeta("SubmeshName").AsString();
+                            repChk.SetPressedNoSignal(replaceSet.Contains(key));
+                        }
+                    }
+                    foreach (var keepChk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(keepChk) && keepChk.HasMeta("SubmeshName"))
+                        {
+                            string key = keepChk.GetMeta("SubmeshName").AsString();
+                            bool keep = !replaceSet.Contains(key);
+                            keepChk.SetPressedNoSignal(keep);
+                            if (_heroKeepCards.TryGetValue(keepChk, out var card) && GodotObject.IsInstanceValid(card))
+                                card.SetActive(keep);
+                        }
+                    }
+                }
+                finally { _isSyncingAccUi = false; }
+
+                SetAccessoryIntent(
+                    replaceSet.Count > 0
+                        ? CustomModelAutoRigger.AccessoryIntent.ReplacePart
+                        : CustomModelAutoRigger.AccessoryIntent.AddAccessory,
+                    triggerUpdate: false);
+                UpdatePreviewHeroKeepAndGhostMaterials();
+
+                SetBottomStatus(
+                    $"Targeting embedded rig '{profile?.DisplayName ?? prefix}' (slot '{_accessorySlotId}', {replaceSet.Count} sub-rig mesh(es) replaced, main hero kept).",
+                    StatusTone.Success);
+            }
+            else
+            {
+                if (!_openedAsAccessorySlot)
+                {
+                    _isAdditionalCharacterSlot = false;
+                    _workflowIntent = ImportWorkflowIntent.FullCharacter;
+                    _accessorySlotId = "";
+                    SelectWorkflowModeById(0);
+                    if (_boxAccessorySetupCard != null) _boxAccessorySetupCard.Visible = false;
+                    if (_lblTitle != null) _lblTitle.Text = "CUSTOM 3D MODEL IMPORTER & AUTO-RIGGER";
+                }
+                SetBottomStatus("Targeting main hero skeleton.", StatusTone.Info);
+            }
+
+            UpdateToolbarForWorkflowIntent();
+            AnalyzeModelRigStatus();
+            RefreshManualPoseBoneOptions(_targetRigPrefix);
+            AutoFitToHero();
+            TriggerRealtimeRigUpdate();
+        }
+
         private void OnWorkflowModeChanged(long idx)
         {
             if (_optWorkflowMode == null) return;
             int mode = _optWorkflowMode.GetItemId((int)idx);
+
+            if (mode == 3) // Additional Character / Dual-Model Slot
+            {
+                _workflowIntent = ImportWorkflowIntent.AccessoryAddOrReplace;
+                _isAdditionalCharacterSlot = true;
+                if (string.IsNullOrWhiteSpace(_accessorySlotId))
+                {
+                    string slug = !string.IsNullOrEmpty(_targetRigPrefix)
+                        ? _targetRigPrefix.TrimEnd('_').ToLowerInvariant()
+                        : Guid.NewGuid().ToString("N")[..6];
+                    _accessorySlotId = $"char_{slug}";
+                }
+                if (_boxAccessorySetupCard != null) _boxAccessorySetupCard.Visible = true;
+                if (_lblTitle != null) _lblTitle.Text = "ADDITIONAL CHARACTER / DUAL-MODEL SLOT";
+                SelectAccessoryBoneModeByEnum(AccessoryBoneMode.SkinToHero);
+
+                var srcSkel = GetValidSourceSkeleton();
+                bool hasSrcRig = srcSkel != null && srcSkel.GetBoneCount() > 0;
+                if (GetCurrentRiggingMethod() == CustomModelAutoRigger.RiggingMethod.RigidSingleBone)
+                {
+                    SelectRiggingMethodById((int)(hasSrcRig
+                        ? CustomModelAutoRigger.RiggingMethod.PreRiggedSkeletonRemap
+                        : CustomModelAutoRigger.RiggingMethod.LandmarkAutoRig));
+                }
+
+                // If all hero keep checkboxes were unchecked from FullCharacter mode, restore them so the main hero stays visible!
+                bool anyHeroKept = _heroKeepCheckboxes.Any(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed);
+                if (!anyHeroKept && _heroKeepCheckboxes.Count > 0)
+                {
+                    SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.AddAccessory, triggerUpdate: false);
+                    foreach (var keepChk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(keepChk) && _heroKeepCards.TryGetValue(keepChk, out var card) && GodotObject.IsInstanceValid(card))
+                            card.SetActive(keepChk.ButtonPressed);
+                    }
+                }
+                if (_optReplaceMode != null)
+                {
+                    for (int i = 0; i < _optReplaceMode.ItemCount; i++)
+                    {
+                        if (_optReplaceMode.GetItemId(i) == (int)CustomModelAutoRigger.ReplaceMode.PartialAccessory)
+                        {
+                            _optReplaceMode.Select(i);
+                            SyncReplaceModeUI(i);
+                            break;
+                        }
+                    }
+                }
+
+                UpdateToolbarForWorkflowIntent();
+                AutoFitToHero();
+                TriggerRealtimeRigUpdate();
+                SetBottomStatus($"Multi-character slot '{_accessorySlotId}' active — keeps your main character slot intact.", StatusTone.Success);
+                return;
+            }
+
+            _isAdditionalCharacterSlot = false;
+            if (!string.IsNullOrEmpty(_targetRigPrefix))
+            {
+                _targetRigPrefix = "";
+                if (_optTargetSubRig != null && _optTargetSubRig.ItemCount > 0)
+                    _optTargetSubRig.Select(0);
+                AnalyzeModelRigStatus();
+                RefreshManualPoseBoneOptions("");
+            }
+
             _workflowIntent = mode == 0 ? ImportWorkflowIntent.FullCharacter : ImportWorkflowIntent.AccessoryAddOrReplace;
+            if (mode == 0)
+            {
+                if (!_openedAsAccessorySlot && (_accessorySlotId?.StartsWith("char_", StringComparison.OrdinalIgnoreCase) == true ||
+                                                _accessorySlotId?.StartsWith("acc_", StringComparison.OrdinalIgnoreCase) == true))
+                {
+                    _accessorySlotId = "";
+                }
+                if (_lblTitle != null) _lblTitle.Text = "CUSTOM 3D MODEL IMPORTER & AUTO-RIGGER";
+            }
+            else
+            {
+                if (string.IsNullOrWhiteSpace(_accessorySlotId))
+                {
+                    _accessorySlotId = $"acc_{Guid.NewGuid().ToString("N")[..6]}";
+                }
+                if (_lblTitle != null) _lblTitle.Text = "ACCESSORY & OUTFIT IMPORTER";
+            }
+
             if (_boxAccessorySetupCard != null)
                 _boxAccessorySetupCard.Visible = mode != 0;
+
+            // When switching from FullCharacter (all hero meshes unchecked) to Accessory/Weapon mode,
+            // restore all hero keep checkboxes so the original hero is kept visible by default!
+            if (mode != 0)
+            {
+                bool anyHeroKept = _heroKeepCheckboxes.Any(c => GodotObject.IsInstanceValid(c) && c.ButtonPressed);
+                if (!anyHeroKept && _heroKeepCheckboxes.Count > 0)
+                {
+                    SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.AddAccessory, triggerUpdate: false);
+                    foreach (var keepChk in _heroKeepCheckboxes)
+                    {
+                        if (GodotObject.IsInstanceValid(keepChk) && _heroKeepCards.TryGetValue(keepChk, out var card) && GodotObject.IsInstanceValid(card))
+                            card.SetActive(keepChk.ButtonPressed);
+                    }
+                }
+            }
 
             if (mode == 2) // Weapon / Handheld Prop
             {

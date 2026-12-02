@@ -440,10 +440,14 @@ namespace DeadlockPlayground.Painter
                 return false;
             }
 
-            // Verify the node is an authentic descendant and not part of an editor/gizmo/custom tree
+            // Verify the node is an authentic descendant and not part of an editor/gizmo/custom tree.
+            // Stop once we exit the 3D model hierarchy into a Viewport/Control/Window container
+            // (e.g. unnamed @SubViewport / @VBoxContainer parents inside modal 3D previews).
             Node parent = mi.GetParent();
             while (parent != null)
             {
+                if (parent is Viewport || parent is Control || parent is Window)
+                    break;
                 string pName = parent.Name.ToString();
                 if (pName.StartsWith("@")) return false;
                 string pLower = pName.ToLowerInvariant();
@@ -507,7 +511,7 @@ namespace DeadlockPlayground.Painter
             if (mi.HasMeta($"OriginalMaterial_{surfaceIndex}"))
             {
                 var metaMat = mi.GetMeta($"OriginalMaterial_{surfaceIndex}").As<Material>();
-                if (metaMat != null && !IsToonMaterial(metaMat))
+                if (metaMat != null && !IsToonMaterial(metaMat) && !DeadlockPlayground.Importer.CustomModelAutoRigger.IsHiddenSurfaceMaterial(metaMat))
                 {
                     return metaMat;
                 }

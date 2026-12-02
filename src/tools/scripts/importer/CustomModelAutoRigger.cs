@@ -84,6 +84,296 @@ namespace DeadlockPlayground.Importer
             Erase = 4
         }
 
+        public enum HeroSubRigKind
+        {
+            Humanoid = 0,
+            Quadruped = 1
+        }
+
+        public sealed class HeroSubRigProfile
+        {
+            public string Prefix { get; set; } = "";
+            public string DisplayName { get; set; } = "Main Body";
+            public HeroSubRigKind Kind { get; set; } = HeroSubRigKind.Humanoid;
+            public string RootBoneName { get; set; } = "pelvis";
+            public int BoneCount { get; set; }
+        }
+
+        public static List<HeroSubRigProfile> DetectHeroSubRigs(Skeleton3D skeleton, string heroCodename = "")
+        {
+            var list = new List<HeroSubRigProfile>();
+            if (skeleton == null || !GodotObject.IsInstanceValid(skeleton) || skeleton.GetBoneCount() == 0)
+            {
+                list.Add(new HeroSubRigProfile { Prefix = "", DisplayName = "Main Body", Kind = HeroSubRigKind.Humanoid });
+                return list;
+            }
+
+            int bCount = skeleton.GetBoneCount();
+            var allNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var prefixCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int b = 0; b < bCount; b++)
+            {
+                string bn = skeleton.GetBoneName(b);
+                allNames.Add(bn);
+                int us = bn.IndexOf('_');
+                if (us > 1 && us < bn.Length - 1)
+                {
+                    string pref = bn[..(us + 1)].ToLowerInvariant();
+                    prefixCounts[pref] = prefixCounts.TryGetValue(pref, out int c) ? c + 1 : 1;
+                }
+            }
+
+            string codenameLower = (heroCodename ?? "").ToLowerInvariant();
+            string mainLabel = codenameLower is "digger" or "mo_and_krill" or "krill"
+                ? "Mo (Main Body)"
+                : (codenameLower is "nano" or "calico" ? "Calico (Main Body)" : "Main Body");
+
+            var detectedExtraPrefixes = new List<HeroSubRigProfile>();
+            string[] ignoredPrefixes = { "arm_", "leg_", "spine_", "neck_", "finger_", "clavicle_", "hand_", "ankle_", "ball_", "weapon_", "attach_", "root_", "ik_", "fx_", "cape_", "coat_", "hair_", "skirt_", "cloth_", "face_", "eye_", "jaw_", "lip_", "brow_", "cheek_", "ear_", "tail_", "wing_", "prop_" };
+
+            foreach (var (pref, count) in prefixCounts.OrderByDescending(kv => kv.Value))
+            {
+                if (count < 6 || ignoredPrefixes.Contains(pref)) continue;
+                bool hasPelvis = allNames.Contains(pref + "pelvis");
+                bool hasHead = allNames.Contains(pref + "head");
+                if (!hasPelvis || !hasHead) continue;
+
+                bool isHumanoid = allNames.Contains(pref + "arm_upper_L") || allNames.Contains(pref + "arm_upper_l") ||
+                                  allNames.Contains(pref + "leg_upper_L") || allNames.Contains(pref + "leg_upper_l");
+                bool isQuadruped = allNames.Contains(pref + "front_leg_upper_L") || allNames.Contains(pref + "front_leg_upper_l") ||
+                                   allNames.Contains(pref + "back_leg_upper_L") || allNames.Contains(pref + "back_leg_upper_l");
+                if (!isHumanoid && !isQuadruped) continue;
+
+                string niceLabel;
+                if (pref == "rider_")
+                    niceLabel = "Krill (Rider)";
+                else if (pref == "cat_")
+                    niceLabel = "Ava (Cat Companion)";
+                else
+                {
+                    string rawStem = pref.TrimEnd('_');
+                    string title = char.ToUpperInvariant(rawStem[0]) + rawStem[1..];
+                    niceLabel = isHumanoid ? $"{title} (Secondary Character)" : $"{title} (Companion)";
+                }
+
+                detectedExtraPrefixes.Add(new HeroSubRigProfile
+                {
+                    Prefix = pref,
+                    DisplayName = niceLabel,
+                    Kind = isHumanoid ? HeroSubRigKind.Humanoid : HeroSubRigKind.Quadruped,
+                    RootBoneName = pref + "pelvis",
+                    BoneCount = count
+                });
+            }
+
+            int extraBoneSum = detectedExtraPrefixes.Sum(p => p.BoneCount);
+            list.Add(new HeroSubRigProfile
+            {
+                Prefix = "",
+                DisplayName = mainLabel,
+                Kind = HeroSubRigKind.Humanoid,
+                RootBoneName = "pelvis",
+                BoneCount = Math.Max(1, bCount - extraBoneSum)
+            });
+            list.AddRange(detectedExtraPrefixes);
+            return list;
+        }
+
+        public static bool IsBoneOwnedBySubRig(string boneName, string targetRigPrefix, IReadOnlyList<HeroSubRigProfile> allSubRigs)
+        {
+            if (string.IsNullOrEmpty(boneName)) return false;
+            if (!string.IsNullOrEmpty(targetRigPrefix))
+                return boneName.StartsWith(targetRigPrefix, StringComparison.OrdinalIgnoreCase);
+
+            if (allSubRigs != null)
+            {
+                foreach (var sr in allSubRigs)
+                {
+                    if (!string.IsNullOrEmpty(sr.Prefix) && boneName.StartsWith(sr.Prefix, StringComparison.OrdinalIgnoreCase))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Computes the world/hero-space bounds of ONLY the vertices weighted to <paramref name="rigPrefix"/>
+        /// (e.g. Krill's seated body on Mo's back for "rider_", or Ava on Calico for "cat_"),
+        /// falling back to bone rest origins if mesh weights aren't present.
+        /// </summary>
+        public static (Vector3 Min, Vector3 Max, bool Valid) ComputeSubRigHeroBounds(
+            Node3D heroNode,
+            Skeleton3D heroSkeleton,
+            string rigPrefix)
+        {
+            if (string.IsNullOrEmpty(rigPrefix))
+                return ComputeAuthenticHeroBounds(heroNode);
+
+            Vector3 min = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+            Vector3 max = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+            int hits = 0;
+
+            if (heroNode != null && heroSkeleton != null)
+            {
+                var boneMatches = new bool[heroSkeleton.GetBoneCount()];
+                for (int b = 0; b < boneMatches.Length; b++)
+                    boneMatches[b] = heroSkeleton.GetBoneName(b).StartsWith(rigPrefix, StringComparison.OrdinalIgnoreCase);
+
+                Skin fallbackSkin = FindSkin(heroNode);
+                foreach (var mi in CollectOriginalHeroMeshes(heroNode))
+                {
+                    if (mi?.Mesh == null) continue;
+                    Transform3D miToHero = ComputeTransformRelativeToRoot(mi, heroNode);
+                    Skin sk = mi.Skin ?? fallbackSkin;
+                    for (int s = 0; s < mi.Mesh.GetSurfaceCount(); s++)
+                    {
+                        var arrays = mi.Mesh.SurfaceGetArrays(s);
+                        if (arrays == null || arrays.Count <= (int)Mesh.ArrayType.Vertex) continue;
+                        var verts = GetVector3Array(arrays[(int)Mesh.ArrayType.Vertex]);
+                        var bones = arrays.Count > (int)Mesh.ArrayType.Bones ? GetInt32Array(arrays[(int)Mesh.ArrayType.Bones]) : null;
+                        var weights = arrays.Count > (int)Mesh.ArrayType.Weights ? GetFloat32Array(arrays[(int)Mesh.ArrayType.Weights]) : null;
+                        if (verts == null || bones == null || weights == null || verts.Length == 0) continue;
+
+                        int stride = (bones.Length >= verts.Length * 8 && weights.Length >= verts.Length * 8) ? 8 : 4;
+                        if (bones.Length < verts.Length * stride) continue;
+
+                        for (int v = 0; v < verts.Length; v++)
+                        {
+                            float subW = 0f;
+                            for (int k = 0; k < stride; k++)
+                            {
+                                float w = weights[v * stride + k];
+                                if (w <= 0.01f) continue;
+                                int bi = bones[v * stride + k];
+                                int skIdx = sk != null ? ResolveSkinBindBone(sk, bi, heroSkeleton) : bi;
+                                if (skIdx >= 0 && skIdx < boneMatches.Length && boneMatches[skIdx])
+                                    subW += w;
+                            }
+                            if (subW < 0.5f) continue;
+                            Vector3 p = miToHero * verts[v];
+                            min = min.Min(p);
+                            max = max.Max(p);
+                            hits++;
+                        }
+                    }
+                }
+            }
+
+            if (hits >= 8)
+                return (min, max, true);
+
+            // Fallback to sub-rig skeleton bone origins
+            if (heroSkeleton != null)
+            {
+                for (int b = 0; b < heroSkeleton.GetBoneCount(); b++)
+                {
+                    if (!heroSkeleton.GetBoneName(b).StartsWith(rigPrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                    Vector3 o = heroSkeleton.GetBoneGlobalRest(b).Origin;
+                    min = min.Min(o);
+                    max = max.Max(o);
+                    hits++;
+                }
+                if (hits >= 2)
+                {
+                    min -= new Vector3(0.08f, 0.08f, 0.08f);
+                    max += new Vector3(0.08f, 0.12f, 0.08f);
+                    return (min, max, true);
+                }
+            }
+
+            return ComputeAuthenticHeroBounds(heroNode);
+        }
+
+        /// <summary>
+        /// Identifies original hero mesh/surface keep keys predominantly weighted to <paramref name="rigPrefix"/>
+        /// so replacing Krill ("rider_") or Ava ("cat_") automatically hides only that sub-rig's vanilla meshes.
+        /// </summary>
+        public static List<string> CollectHeroMeshKeysForSubRig(
+            Node3D heroNode,
+            Skeleton3D heroSkeleton,
+            string rigPrefix)
+        {
+            var keys = new List<string>();
+            if (heroNode == null || heroSkeleton == null || string.IsNullOrEmpty(rigPrefix))
+                return keys;
+
+            var boneMatches = new bool[heroSkeleton.GetBoneCount()];
+            for (int b = 0; b < boneMatches.Length; b++)
+                boneMatches[b] = heroSkeleton.GetBoneName(b).StartsWith(rigPrefix, StringComparison.OrdinalIgnoreCase);
+
+            Skin fallbackSkin = FindSkin(heroNode);
+            foreach (var mi in CollectOriginalHeroMeshes(heroNode))
+            {
+                if (mi?.Mesh == null) continue;
+                string rawName = mi.Name.ToString();
+                int surfCount = mi.Mesh.GetSurfaceCount();
+                Skin sk = mi.Skin ?? fallbackSkin;
+
+                for (int s = 0; s < surfCount; s++)
+                {
+                    var arrays = mi.Mesh.SurfaceGetArrays(s);
+                    var verts = arrays != null && arrays.Count > (int)Mesh.ArrayType.Vertex ? GetVector3Array(arrays[(int)Mesh.ArrayType.Vertex]) : null;
+                    var bones = arrays != null && arrays.Count > (int)Mesh.ArrayType.Bones ? GetInt32Array(arrays[(int)Mesh.ArrayType.Bones]) : null;
+                    var weights = arrays != null && arrays.Count > (int)Mesh.ArrayType.Weights ? GetFloat32Array(arrays[(int)Mesh.ArrayType.Weights]) : null;
+                    if (verts == null || bones == null || weights == null || verts.Length == 0) continue;
+
+                    int stride = (bones.Length >= verts.Length * 8 && weights.Length >= verts.Length * 8) ? 8 : 4;
+                    if (bones.Length < verts.Length * stride) continue;
+
+                    int step = Math.Max(1, verts.Length / 200);
+                    int sampled = 0;
+                    int matched = 0;
+                    for (int v = 0; v < verts.Length; v += step)
+                    {
+                        sampled++;
+                        float subW = 0f;
+                        for (int k = 0; k < stride; k++)
+                        {
+                            float w = weights[v * stride + k];
+                            if (w <= 0.01f) continue;
+                            int bi = bones[v * stride + k];
+                            int skIdx = sk != null ? ResolveSkinBindBone(sk, bi, heroSkeleton) : bi;
+                            if (skIdx >= 0 && skIdx < boneMatches.Length && boneMatches[skIdx])
+                                subW += w;
+                        }
+                        if (subW >= 0.5f) matched++;
+                    }
+
+                    if (sampled > 0 && (float)matched / sampled >= 0.50f)
+                    {
+                        keys.Add(surfCount > 1 ? MakeSurfaceKeepKey(rawName, s) : rawName);
+                    }
+                }
+            }
+            return keys;
+        }
+
+        public sealed class ManualBonePoseOffset
+        {
+            public Vector3 PositionOffset { get; set; } = Vector3.Zero;
+            public Vector3 RotationDeg { get; set; } = Vector3.Zero;
+            public bool PropagateToChildren { get; set; } = true;
+
+            public bool IsIdentity =>
+                PositionOffset.LengthSquared() < 1e-10f &&
+                RotationDeg.LengthSquared() < 1e-6f;
+
+            public ManualBonePoseOffset Clone() => new()
+            {
+                PositionOffset = PositionOffset,
+                RotationDeg = RotationDeg,
+                PropagateToChildren = PropagateToChildren
+            };
+        }
+
+        public class SpineSegmentRegistration
+        {
+            public Dictionary<int, Vector3> BoneOffsets { get; } = new();
+
+            public bool TryGetOffset(int targetBoneIdx, out Vector3 offset) =>
+                BoneOffsets.TryGetValue(targetBoneIdx, out offset);
+        }
+
         public class RiggingOptions
         {
             public string SlotId { get; set; } = "";
@@ -95,6 +385,12 @@ namespace DeadlockPlayground.Importer
             public float CustomArmForwardDeg { get; set; } = 0f;
             public float CustomElbowStraightenPct { get; set; } = 0f;
             public float CustomLegSpreadDeg { get; set; } = 0f;
+            /// <summary>
+            /// Optional captured animation/reference pose bone rotations (e.g. an open bear trap frame) used by
+            /// Prop Auto-Rig to transfer weights in that pose and inverse-bake vertices cleanly back into bind pose.
+            /// </summary>
+            public Dictionary<string, Quaternion> CustomReferencePoseRotations { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+            public Dictionary<string, Vector3> CustomReferencePosePositions { get; set; } = new(StringComparer.OrdinalIgnoreCase);
             public string RigidBoneName { get; set; } = "head";
             public ReplaceMode Mode { get; set; } = ReplaceMode.FullReplacement;
             public List<string> IncludedImportedSubmeshNames { get; set; } = new();
@@ -111,6 +407,8 @@ namespace DeadlockPlayground.Importer
             public bool AutoSnapArmsToHero { get; set; } = true;
             public bool AutoSnapLegsToHero { get; set; } = true;
             public bool AutoSnapHeadToHero { get; set; } = true;
+            /// <summary>Quadruped sub-rigs (e.g. Calico's Ava cat_*): aligns the source tail chain to the target hero rest tail.</summary>
+            public bool AutoSnapTailToHero { get; set; } = true;
             public bool AutoSnapLimbsToHero
             {
                 get => AutoSnapArmsToHero && AutoSnapLegsToHero && AutoSnapHeadToHero;
@@ -122,6 +420,8 @@ namespace DeadlockPlayground.Importer
                 }
             }
             public bool IsPreviewOnly { get; set; } = false;
+            /// <summary>Temporarily bypasses ClothMeshSubdivider during Weight Paint / baseline extraction so painted weights always reference persistent skeleton bones.</summary>
+            public bool SuppressClothSubdivision { get; set; } = false;
             public Dictionary<string, string> CustomBoneRemap { get; set; } = new();
             public Transform3D AlignedTransform { get; set; } = Transform3D.Identity;
             public int SmoothingIterations { get; set; } = 1;
@@ -220,6 +520,22 @@ namespace DeadlockPlayground.Importer
             public Dictionary<string, float> PerMeshTopFlare { get; set; } = null;
             public Dictionary<string, float> PerMeshInflateMeters { get; set; } = null;
             public Dictionary<string, Dictionary<int, Vector3>> ImportedMeshSculptDeltas { get; set; } = null;
+
+            // --- FBX / External Texture Recovery & Manual Albedo Overrides ---
+            public Dictionary<string, string> CustomMaterialAlbedoOverrides { get; set; } = null;
+            public List<string> ExtraTextureSearchDirs { get; set; } = null;
+
+            // --- Phase 1: Vertex-Baked Manual Pre-Bind Bone Posing ---
+            public Dictionary<string, ManualBonePoseOffset> ManualBonePoseOffsets { get; set; } = null;
+
+            // --- Phase 2: Generic Multi-Character Slots & Embedded Sub-Rig Targeting (e.g. "rider_", "cat_") ---
+            public string TargetRigPrefix { get; set; } = "";
+            public bool IsAdditionalCharacterSlot { get; set; } = false;
+
+            // --- Phase 3 & 4: Essential Mesh Expansion & Repair Ops (Extrude Face Region / Loop, Neck Graft, Fill Hole, Flip Normals) ---
+            public List<MeshExpansionOp> ImportedMeshExpansionOps { get; set; } = new();
+            /// <summary>Non-destructive mesh expansion/repair ops applied to kept vanilla Deadlock hero surfaces inside RecomputeHeroDeformations.</summary>
+            public List<MeshExpansionOp> OriginalMeshExpansionOps { get; set; } = new();
         }
 
         public static float ComputeHeroHeight(Skeleton3D heroSkeleton)
@@ -582,13 +898,18 @@ namespace DeadlockPlayground.Importer
             /// <summary>Counter-twist helper bones (e.g. arm_upper_L_TWIST, arm_lower_L_TWIST) that must evaluate with upper/lower arm segments instead of falling through to hand.</summary>
             public HashSet<int> UpperTwistBones { get; set; }
             public HashSet<int> LowerTwistBones { get; set; }
+            /// <summary>Appended cloth/jiggle bones anchored to upper or lower arm (e.g. hanging sleeves/tassels) so they evaluate with their anchor segment instead of falling through to hand.</summary>
+            public HashSet<int> UpperClothBones { get; set; }
+            public HashSet<int> LowerClothBones { get; set; }
 
             public bool AppliesTo(int targetBoneIdx, Skeleton3D targetSkeleton)
             {
                 if (targetBoneIdx == TargetUpperBone || targetBoneIdx == TargetLowerBone || targetBoneIdx == TargetHandBone)
                     return true;
                 if ((UpperTwistBones != null && UpperTwistBones.Contains(targetBoneIdx)) ||
-                    (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)))
+                    (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)) ||
+                    (UpperClothBones != null && UpperClothBones.Contains(targetBoneIdx)) ||
+                    (LowerClothBones != null && LowerClothBones.Contains(targetBoneIdx)))
                     return true;
 
                 if (Fingers != null && Fingers.AppliesTo(targetBoneIdx))
@@ -599,7 +920,7 @@ namespace DeadlockPlayground.Importer
                     int parent = targetSkeleton.GetBoneParent(targetBoneIdx);
                     while (parent >= 0)
                     {
-                        if (parent == TargetHandBone || parent == TargetLowerBone) return true;
+                        if (parent == TargetHandBone || parent == TargetLowerBone || parent == TargetUpperBone) return true;
                         parent = targetSkeleton.GetBoneParent(parent);
                     }
                 }
@@ -608,7 +929,9 @@ namespace DeadlockPlayground.Importer
 
             public (Vector3 pos, Quaternion rot) Evaluate(int targetBoneIdx, Skeleton3D targetSkeleton, Vector3 vHero)
             {
-                if (targetBoneIdx == TargetUpperBone || (UpperTwistBones != null && UpperTwistBones.Contains(targetBoneIdx)))
+                if (targetBoneIdx == TargetUpperBone ||
+                    (UpperTwistBones != null && UpperTwistBones.Contains(targetBoneIdx)) ||
+                    (UpperClothBones != null && UpperClothBones.Contains(targetBoneIdx)))
                 {
                     Vector3 d = vHero - As;
                     float proj = d.Dot(UnitSourceUpper);
@@ -616,7 +939,9 @@ namespace DeadlockPlayground.Importer
                     return (At + RotationUpper * dScaled, RotationUpper);
                 }
 
-                if (targetBoneIdx == TargetLowerBone || (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)))
+                if (targetBoneIdx == TargetLowerBone ||
+                    (LowerTwistBones != null && LowerTwistBones.Contains(targetBoneIdx)) ||
+                    (LowerClothBones != null && LowerClothBones.Contains(targetBoneIdx)))
                 {
                     Vector3 d = vHero - Bs;
                     float proj = d.Dot(UnitSourceLower);
@@ -973,6 +1298,33 @@ namespace DeadlockPlayground.Importer
         public static bool PoseHeroSkeletonForOptions(Skeleton3D skeleton, RiggingOptions options)
         {
             if (skeleton == null || !GodotObject.IsInstanceValid(skeleton) || options == null) return false;
+
+            // Arbitrary captured reference pose (e.g. "Open / Armed" frame on Venator's snap trap) for inverse-pose baking
+            if (options.CustomReferencePoseRotations != null && options.CustomReferencePoseRotations.Count > 0)
+            {
+                bool appliedAny = false;
+                int bCount = skeleton.GetBoneCount();
+                for (int b = 0; b < bCount; b++)
+                {
+                    string bName = skeleton.GetBoneName(b);
+                    if (options.CustomReferencePoseRotations.TryGetValue(bName, out Quaternion rot))
+                    {
+                        skeleton.SetBonePoseRotation(b, rot.Normalized());
+                        appliedAny = true;
+                    }
+                    if (options.CustomReferencePosePositions != null &&
+                        options.CustomReferencePosePositions.TryGetValue(bName, out Vector3 pos))
+                    {
+                        skeleton.SetBonePosePosition(b, pos);
+                        appliedAny = true;
+                    }
+                }
+                if (appliedAny)
+                {
+                    skeleton.ForceUpdateAllBoneTransforms();
+                    return true;
+                }
+            }
 
             bool useTPose = options.Preset == PosePreset.TPose;
             bool hasCustomCalibration = options.Preset == PosePreset.APoseCustomAngle ||
@@ -1331,12 +1683,9 @@ namespace DeadlockPlayground.Importer
             }
 
             var heroSkeleton = FindSkeleton(heroNode);
-            if (heroSkeleton == null)
-            {
-                result.Success = false;
-                result.ErrorMessage = "Target Deadlock Hero has no Skeleton3D.";
-                return result;
-            }
+            bool isStaticHeroTarget = heroSkeleton == null ||
+                                      !GodotObject.IsInstanceValid(heroSkeleton) ||
+                                      heroSkeleton.GetBoneCount() == 0;
 
             // Clean up only the matching slot container (never deleting other accessory slots or full character base)
             string targetContainerName = GetContainerNameForSlot(options?.SlotId);
@@ -1351,48 +1700,60 @@ namespace DeadlockPlayground.Importer
                                    options.Intent == AccessoryIntent.AddAccessory ||
                                    options.Intent == AccessoryIntent.ReplacePart;
 
-            // Clean up any bones previously appended by this slot before re-binding.
-            // CRITICAL: Do NOT re-play AnimationPlayer poses mid-RigAndBind (restoreAnimationPose: false),
-            // otherwise re-binding with any prior appended/synthetic bones poses heroSkeleton into the active
-            // animation before RigPreRiggedModel/RigStaticModel runs, severely scrambling mesh weights!
             string activeSlotKey = string.IsNullOrWhiteSpace(options?.SlotId) ? "__main__" : options.SlotId;
-            RemoveAppendedSlotBonesFromSkeleton(heroNode, heroSkeleton, activeSlotKey, restoreAnimationPose: false);
-            heroSkeleton.ResetBonePoses();
-            if (!heroSkeleton.HasMeta("OriginalHeroBoneCount"))
-            {
-                heroSkeleton.SetMeta("OriginalHeroBoneCount", heroSkeleton.GetBoneCount());
-            }
-
-            // Ensure forearm twist bones exist for full character skeletal rigs when requested
-            if (!isAccessorySlot && options.ExtraTwistBones && options.Method != RiggingMethod.RigidSingleBone)
-            {
-                EnsureForearmTwistBone(heroSkeleton, isLeft: true);
-                EnsureForearmTwistBone(heroSkeleton, isLeft: false);
-            }
-
-            var heroSkin = FindSkin(heroNode);
-            // Create a dedicated Skin instance duplicated from heroSkin (or freshly created)
-            // so we never mutate the vanilla hero model's skin and guarantee every bone in heroSkeleton
-            // has a valid, non-zero InverseBindMatrix entry!
-            Skin customSkin = heroSkin != null ? (Skin)heroSkin.Duplicate() : CreateFullSkeletonSkin(heroSkeleton);
-            for (int b = 0; b < heroSkeleton.GetBoneCount(); b++)
-            {
-                GetOrAddSkinBindIndex(customSkin, heroSkeleton, b);
-            }
-
-            // Stage 1 (Synthetic Clothing Chains): Create synthetic bones on heroSkeleton + customSkin BEFORE
-            // RigPreRiggedModel / RigUnriggedModel / RigRigidBoneModel runs so any user-painted CustomSkinWeightOverrides
-            // referencing synthetic bones resolve to their exact bone indices instead of falling back to bone 0 (root_motion)!
+            Skin customSkin = null;
             List<AddClothingChainTool.PreparedSyntheticChain> preparedSyntheticChains = null;
             int addedSyntheticBoneCount = 0;
-            if (options.BoneChains != null && options.BoneChains.Any(c => c != null && c.IsSynthetic && c.Policy == ChainPolicy.PreservePhysicsChain))
+
+            if (!isStaticHeroTarget)
             {
-                preparedSyntheticChains = AddClothingChainTool.CreateSyntheticChainBones(
-                    heroSkeleton, customSkin, options.BoneChains, out addedSyntheticBoneCount);
+                // Clean up any bones previously appended by this slot before re-binding.
+                // CRITICAL: Do NOT re-play AnimationPlayer poses mid-RigAndBind (restoreAnimationPose: false),
+                // otherwise re-binding with any prior appended/synthetic bones poses heroSkeleton into the active
+                // animation before RigPreRiggedModel/RigStaticModel runs, severely scrambling mesh weights!
+                RemoveAppendedSlotBonesFromSkeleton(heroNode, heroSkeleton, activeSlotKey, restoreAnimationPose: false);
+                heroSkeleton.ResetBonePoses();
+                if (!heroSkeleton.HasMeta("OriginalHeroBoneCount"))
+                {
+                    heroSkeleton.SetMeta("OriginalHeroBoneCount", heroSkeleton.GetBoneCount());
+                }
+
+                // Ensure forearm twist bones exist for full character skeletal rigs when requested
+                if (!isAccessorySlot && options.ExtraTwistBones && options.Method != RiggingMethod.RigidSingleBone)
+                {
+                    EnsureForearmTwistBone(heroSkeleton, isLeft: true);
+                    EnsureForearmTwistBone(heroSkeleton, isLeft: false);
+                }
+
+                var heroSkin = FindSkin(heroNode);
+                // Create a dedicated Skin instance duplicated from heroSkin (or freshly created)
+                // so we never mutate the vanilla hero model's skin and guarantee every bone in heroSkeleton
+                // has a valid, non-zero InverseBindMatrix entry!
+                customSkin = heroSkin != null ? (Skin)heroSkin.Duplicate() : CreateFullSkeletonSkin(heroSkeleton);
+                for (int b = 0; b < heroSkeleton.GetBoneCount(); b++)
+                {
+                    GetOrAddSkinBindIndex(customSkin, heroSkeleton, b);
+                }
+
+                // Stage 1 (Synthetic Clothing Chains): Create synthetic bones on heroSkeleton + customSkin BEFORE
+                // RigPreRiggedModel / RigUnriggedModel / RigRigidBoneModel runs so any user-painted CustomSkinWeightOverrides
+                // referencing synthetic bones resolve to their exact bone indices instead of falling back to bone 0 (root_motion)!
+                if (options.BoneChains != null && options.BoneChains.Any(c => c != null && c.IsSynthetic && c.Policy == ChainPolicy.PreservePhysicsChain))
+                {
+                    preparedSyntheticChains = AddClothingChainTool.CreateSyntheticChainBones(
+                        heroSkeleton, customSkin, options.BoneChains, out addedSyntheticBoneCount);
+                }
             }
 
-            // Ensure unlit/emissive materials and outline shell metadata are sanitized on the imported scene
-            SanitizeImportedModelMaterials(importedScene, options.SubmeshIsOutlineShell);
+            // Ensure unlit/emissive materials, FBX texture recovery/overrides, and outline shell metadata are sanitized on the imported scene
+            bool hasTexRecovery = (options.CustomMaterialAlbedoOverrides != null && options.CustomMaterialAlbedoOverrides.Count > 0) ||
+                                  (options.ExtraTextureSearchDirs != null && options.ExtraTextureSearchDirs.Count > 0);
+            SanitizeImportedModelMaterials(
+                importedScene,
+                options.SubmeshIsOutlineShell,
+                options.CustomMaterialAlbedoOverrides,
+                options.ExtraTextureSearchDirs,
+                forceRescanMissing: hasTexRecovery);
 
             var allImportedMeshes = CollectMeshes(importedScene);
             var importedMeshes = options.IncludedImportedSubmeshNames != null && options.IncludedImportedSubmeshNames.Count > 0
@@ -1425,6 +1786,22 @@ namespace DeadlockPlayground.Importer
                         ? new HashSet<string>(options.IncludedImportedSubmeshNames, StringComparer.OrdinalIgnoreCase)
                         : null,
                     flattenSkinned);
+            }
+
+            Dictionary<string, Dictionary<int, GraftVertexWeightHint>> graftWeightsBySurfaceKey = null;
+            Action restoreExpansion = null;
+            if (options.ImportedMeshExpansionOps != null && options.ImportedMeshExpansionOps.Count > 0)
+            {
+                graftWeightsBySurfaceKey = new Dictionary<string, Dictionary<int, GraftVertexWeightHint>>(StringComparer.OrdinalIgnoreCase);
+                restoreExpansion = MeshExpansionCore.ApplyExpansionOpsToScene(
+                    importedScene,
+                    options.ImportedMeshExpansionOps,
+                    heroNode,
+                    heroSkeleton,
+                    options.AlignedTransform,
+                    options.KeptOriginalSubmeshNames,
+                    options.TargetRigPrefix,
+                    graftWeightsBySurfaceKey);
             }
 
             Action restoreImportedSculpt = ApplyImportedMeshSculptToScene(importedScene, options);
@@ -1472,7 +1849,12 @@ namespace DeadlockPlayground.Importer
                 bool isRigidNonSkin = (options.Method == RiggingMethod.RigidSingleBone || options.Preset == PosePreset.RigidSingleBone) &&
                                       !(isAccessorySlot && options.AccessoryBoneMode == AccessoryBoneMode.SkinToHero);
 
-                if (primaryMeshes.Count == 0 && heroSpaceDonorMeshes != null && heroSpaceDonorMeshes.Count > 0)
+                if (isStaticHeroTarget)
+                {
+                    result = RigStaticTargetModel(importedScene, importedMeshes, heroNode, options);
+                    heroSpaceDonorMeshes = null;
+                }
+                else if (primaryMeshes.Count == 0 && heroSpaceDonorMeshes != null && heroSpaceDonorMeshes.Count > 0)
                 {
                     result = RigUnriggedModel(importedScene, heroSpaceDonorMeshes, heroNode, heroSkeleton, customSkin, options);
                     heroSpaceDonorMeshes = null;
@@ -1630,7 +2012,8 @@ namespace DeadlockPlayground.Importer
                     result.Report.Stats.ElapsedMs = swTotal.Elapsed.TotalMilliseconds;
 
                     // Phase 4: Generate synthetic finger chains if FingerRigMode.GenerateFingerChains is active on non-rigid character rigs
-                    if (options.FingerMode == FingerRigMode.GenerateFingerChains &&
+                    if (!isStaticHeroTarget &&
+                        options.FingerMode == FingerRigMode.GenerateFingerChains &&
                         options.Method != RiggingMethod.RigidSingleBone &&
                         options.FingerLandmarks != null && options.FingerLandmarks.Count > 0)
                     {
@@ -1664,13 +2047,47 @@ namespace DeadlockPlayground.Importer
                         }
                     }
 
+                    // Blend grafted collar vertex weights toward nearest hero body bones so neck seams never tear during animation
+                    if (!isStaticHeroTarget && graftWeightsBySurfaceKey != null && graftWeightsBySurfaceKey.Count > 0 && result.CustomSubmeshes.Count > 0)
+                    {
+                        MeshExpansionCore.ApplyGraftHeroWeightBlends(result.CustomSubmeshes, heroSkeleton, graftWeightsBySurfaceKey);
+                    }
+
                     // Apply non-destructive triangle cut masks to imported / donor submeshes (preserving vertices & skin weights)
                     if (options.ImportedMeshCutMasks != null && options.ImportedMeshCutMasks.Count > 0 && result.CustomSubmeshes.Count > 0)
                     {
                         ApplyImportedMeshCutMasks(result.CustomSubmeshes, options.ImportedMeshCutMasks);
                     }
 
+                    // Expand Cloth Mesh Subdivision BEFORE body collider auto-fitting so un-edited capsules run
+                    // bind-pose clearance against the exact same subdivided nodes in preview as in export (1:1 parity).
+                    if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton))
+                    {
+                        heroSkeleton.SetMeta("CustomPhysicsEnabled", options.EnableCustomPhysics);
+                    }
+                    var jiggleChains = options.EnableCustomPhysics
+                        ? options.BoneChains?
+                            .Where(c => c != null && c.Policy == ChainPolicy.PreservePhysicsChain && c.AppendedHeroBoneNames.Count > 0)
+                            .ToList()
+                        : null;
+                    if (!isStaticHeroTarget && jiggleChains != null && jiggleChains.Count > 0)
+                    {
+                        if (!options.SuppressClothSubdivision)
+                        {
+                            jiggleChains = ClothMeshSubdivider.ApplySubdivisions(
+                                heroSkeleton, customSkin, result.CustomSubmeshes, jiggleChains, activeSlotKey, result.Report.Logs);
+                        }
+                        else if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton) &&
+                                 heroSkeleton.HasMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey))
+                        {
+                            heroSkeleton.RemoveMeta(ClothMeshSubdivider.SubdividedBoneNamesMetaKey);
+                        }
+                    }
+
                     // Fit or preserve mesh-matched body collision capsules (shared by Godot jiggle preview & Source 2 export)
+                    var chainsForColliderFit = (jiggleChains != null && jiggleChains.Count > 0)
+                        ? jiggleChains
+                        : options.BoneChains;
                     List<BodyCollisionCapsuleDef> activeCapsules = options.BodyCollisionCapsules;
                     if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton))
                     {
@@ -1681,7 +2098,7 @@ namespace DeadlockPlayground.Importer
                                 : (result.CustomSubmeshes.Count > 0 ? result.CustomSubmeshes : CollectMeshes(heroNode));
                             activeCapsules = BodyColliderAutoFitter.FitFromRiggedMeshes(
                                 heroSkeleton, capsuleMeshes, options.BodyCollisionCapsules,
-                                physicsChains: options.BoneChains);
+                                physicsChains: chainsForColliderFit);
                             options.BodyCollisionCapsules = activeCapsules;
                             heroSkeleton.SetMeta(BodyColliderAutoFitter.SkeletonMetaKey,
                                 BodyColliderAutoFitter.SerializeToJson(activeCapsules));
@@ -1705,7 +2122,7 @@ namespace DeadlockPlayground.Importer
                             {
                                 var heroMeshes = CollectMeshes(heroNode);
                                 activeCapsules = BodyColliderAutoFitter.FitFromRiggedMeshes(
-                                    heroSkeleton, heroMeshes, physicsChains: options.BoneChains);
+                                    heroSkeleton, heroMeshes, physicsChains: chainsForColliderFit);
                                 if (activeCapsules.Count > 0)
                                 {
                                     heroSkeleton.SetMeta(BodyColliderAutoFitter.SkeletonMetaKey,
@@ -1720,16 +2137,7 @@ namespace DeadlockPlayground.Importer
                     }
 
                     // Register active Jiggle chains with CustomJiggleBoneDriver only when master physics switch is ON
-                    if (heroSkeleton != null && GodotObject.IsInstanceValid(heroSkeleton))
-                    {
-                        heroSkeleton.SetMeta("CustomPhysicsEnabled", options.EnableCustomPhysics);
-                    }
-                    var jiggleChains = options.EnableCustomPhysics
-                        ? options.BoneChains?
-                            .Where(c => c != null && c.Policy == ChainPolicy.PreservePhysicsChain && c.AppendedHeroBoneNames.Count > 0)
-                            .ToList()
-                        : null;
-                    if (jiggleChains != null && jiggleChains.Count > 0)
+                    if (!isStaticHeroTarget && jiggleChains != null && jiggleChains.Count > 0)
                     {
                         var driver = CustomJiggleBoneDriver.GetOrAttach(heroNode, heroSkeleton);
                         driver?.SetSimulationEnabled(true);
@@ -1769,8 +2177,169 @@ namespace DeadlockPlayground.Importer
             finally
             {
                 restoreImportedSculpt?.Invoke();
+                restoreExpansion?.Invoke();
                 restoreFlip?.Invoke();
             }
+        }
+
+        /// <summary>
+        /// Binds imported submeshes directly into hero space when the target Deadlock model has no Skeleton3D
+        /// (e.g. secondary/ability/prop models such as viscous_sphere, viscous_cube, viscous_fist_model, viscous_bg).
+        /// Preserves positions, normals, tangents, UVs, vertex colors, and materials without skinning arrays.
+        /// </summary>
+        private static RiggingResult RigStaticTargetModel(
+            Node3D importedScene,
+            List<MeshInstance3D> importedMeshes,
+            Node3D heroNode,
+            RiggingOptions options)
+        {
+            var result = new RiggingResult { RiggedHeroRoot = heroNode };
+            var container = new Node3D { Name = GetContainerNameForSlot(options?.SlotId) };
+            heroNode.AddChild(container);
+            result.ContainerNode = container;
+
+            int totalVerts = 0;
+            int totalTris = 0;
+
+            foreach (var srcMi in importedMeshes)
+            {
+                if (srcMi?.Mesh == null) continue;
+                Transform3D toHeroSpace = options.AlignedTransform * ComputeTransformRelativeToRoot(srcMi, importedScene);
+                Basis normBasis = toHeroSpace.Basis.Inverse().Transposed();
+                bool flipWinding = toHeroSpace.Basis.Determinant() < 0f;
+
+                int surfCount = srcMi.Mesh.GetSurfaceCount();
+                for (int s = 0; s < surfCount; s++)
+                {
+                    var arrays = srcMi.Mesh.SurfaceGetArrays(s);
+                    if (arrays == null || arrays.Count <= (int)Mesh.ArrayType.Vertex) continue;
+                    var srcVerts = GetVector3Array(arrays[(int)Mesh.ArrayType.Vertex]);
+                    if (srcVerts == null || srcVerts.Length == 0) continue;
+
+                    int vCount = srcVerts.Length;
+                    var outVerts = new Vector3[vCount];
+                    for (int i = 0; i < vCount; i++)
+                        outVerts[i] = toHeroSpace * srcVerts[i];
+
+                    var srcNorms = arrays.Count > (int)Mesh.ArrayType.Normal
+                        ? GetVector3Array(arrays[(int)Mesh.ArrayType.Normal])
+                        : null;
+                    Vector3[] outNorms = null;
+                    if (srcNorms != null && srcNorms.Length == vCount)
+                    {
+                        outNorms = new Vector3[vCount];
+                        for (int i = 0; i < vCount; i++)
+                        {
+                            Vector3 n = normBasis * srcNorms[i];
+                            outNorms[i] = n.LengthSquared() > 1e-10f ? n.Normalized() : Vector3.Up;
+                        }
+                    }
+
+                    var srcTangents = arrays.Count > (int)Mesh.ArrayType.Tangent
+                        ? GetFloat32Array(arrays[(int)Mesh.ArrayType.Tangent])
+                        : null;
+                    float[] outTangents = null;
+                    if (srcTangents != null && srcTangents.Length == vCount * 4)
+                    {
+                        outTangents = new float[vCount * 4];
+                        for (int i = 0; i < vCount; i++)
+                        {
+                            int b = i * 4;
+                            Vector3 t = normBasis * new Vector3(srcTangents[b], srcTangents[b + 1], srcTangents[b + 2]);
+                            if (t.LengthSquared() > 1e-10f) t = t.Normalized();
+                            outTangents[b] = t.X;
+                            outTangents[b + 1] = t.Y;
+                            outTangents[b + 2] = t.Z;
+                            outTangents[b + 3] = flipWinding ? -srcTangents[b + 3] : srcTangents[b + 3];
+                        }
+                    }
+
+                    var outArrays = new Godot.Collections.Array();
+                    outArrays.Resize((int)Mesh.ArrayType.Max);
+                    outArrays[(int)Mesh.ArrayType.Vertex] = outVerts;
+                    if (outNorms != null) outArrays[(int)Mesh.ArrayType.Normal] = outNorms;
+                    if (outTangents != null) outArrays[(int)Mesh.ArrayType.Tangent] = outTangents;
+                    if (arrays.Count > (int)Mesh.ArrayType.TexUV && arrays[(int)Mesh.ArrayType.TexUV].VariantType != Variant.Type.Nil)
+                        outArrays[(int)Mesh.ArrayType.TexUV] = arrays[(int)Mesh.ArrayType.TexUV];
+                    if (arrays.Count > (int)Mesh.ArrayType.TexUV2 && arrays[(int)Mesh.ArrayType.TexUV2].VariantType != Variant.Type.Nil)
+                        outArrays[(int)Mesh.ArrayType.TexUV2] = arrays[(int)Mesh.ArrayType.TexUV2];
+                    if (arrays.Count > (int)Mesh.ArrayType.Color && arrays[(int)Mesh.ArrayType.Color].VariantType != Variant.Type.Nil)
+                        outArrays[(int)Mesh.ArrayType.Color] = arrays[(int)Mesh.ArrayType.Color];
+
+                    int triCount = 0;
+                    if (arrays.Count > (int)Mesh.ArrayType.Index && arrays[(int)Mesh.ArrayType.Index].VariantType != Variant.Type.Nil)
+                    {
+                        var srcIdx = GetInt32Array(arrays[(int)Mesh.ArrayType.Index]);
+                        if (srcIdx != null && srcIdx.Length >= 3)
+                        {
+                            if (flipWinding)
+                            {
+                                var flipped = new int[srcIdx.Length];
+                                for (int t = 0; t + 2 < srcIdx.Length; t += 3)
+                                {
+                                    flipped[t] = srcIdx[t];
+                                    flipped[t + 1] = srcIdx[t + 2];
+                                    flipped[t + 2] = srcIdx[t + 1];
+                                }
+                                outArrays[(int)Mesh.ArrayType.Index] = flipped;
+                            }
+                            else
+                            {
+                                outArrays[(int)Mesh.ArrayType.Index] = srcIdx;
+                            }
+                            triCount = srcIdx.Length / 3;
+                        }
+                    }
+                    else
+                    {
+                        triCount = vCount / 3;
+                    }
+
+                    var newMesh = new ArrayMesh();
+                    newMesh.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, outArrays);
+
+                    Material mat = srcMi.GetActiveMaterial(s) ?? srcMi.Mesh.SurfaceGetMaterial(s);
+                    if (mat != null)
+                        newMesh.SurfaceSetMaterial(0, mat);
+
+                    string miName = surfCount > 1 ? $"{srcMi.Name}_surf{s}" : srcMi.Name.ToString();
+                    var newMi = new MeshInstance3D
+                    {
+                        Name = miName,
+                        Mesh = newMesh,
+                        Layers = 1u // Keep Visual Layer 21 (bit 20) clear for GPU Texture Painter
+                    };
+                    if (mat != null)
+                        newMi.SetSurfaceOverrideMaterial(0, mat);
+
+                    newMi.SetMeta("IsCustomImportedMesh", true);
+                    newMi.SetMeta("SourceMeshName", srcMi.Name.ToString());
+                    newMi.SetMeta("SourceSurfaceIndex", s);
+                    if (!string.IsNullOrWhiteSpace(options?.SlotId))
+                        newMi.SetMeta("AccessorySlotId", options.SlotId);
+
+                    container.AddChild(newMi);
+                    result.CustomSubmeshes.Add(newMi);
+                    totalVerts += vCount;
+                    totalTris += triCount;
+                }
+            }
+
+            result.TotalVertices = totalVerts;
+            result.TotalTriangles = totalTris;
+            result.Success = result.CustomSubmeshes.Count > 0;
+            if (!result.Success)
+            {
+                result.ErrorMessage = "No valid mesh surfaces found to bind to static model.";
+            }
+            else
+            {
+                result.Report ??= new ImportReport();
+                result.Report.MethodName = "StaticPropReplace";
+                result.Report.Logs.Add($"Bound {result.CustomSubmeshes.Count} static submesh(es) ({totalVerts:N0} vertices) to non-rigged target model.");
+            }
+
+            return result;
         }
 
         /// <summary>
@@ -1950,13 +2519,7 @@ namespace DeadlockPlayground.Importer
                     }
 
                     arrays[(int)Mesh.ArrayType.Vertex] = outVerts;
-                    Mesh.ArrayFormat fmt = default;
-                    if (arrays.Count > (int)Mesh.ArrayType.Bones && arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil)
-                    {
-                        var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
-                        if (bArr != null && bArr.Length == outVerts.Length * 8)
-                            fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
-                    }
+                    Mesh.ArrayFormat fmt = SanitizeSurfaceArraysForRebuild(arrays);
                     rebuilt.AddSurfaceFromArrays(Mesh.PrimitiveType.Triangles, arrays, null, null, fmt);
                     if (surfMat != null && rebuilt.GetSurfaceCount() > 0)
                         rebuilt.SurfaceSetMaterial(rebuilt.GetSurfaceCount() - 1, surfMat);
@@ -1978,6 +2541,34 @@ namespace DeadlockPlayground.Importer
                         mi.Mesh = orig;
                 }
             };
+        }
+
+        /// <summary>
+        /// Strips Godot Custom0..Custom3 vertex channels (populated by glTF models with TEXCOORD_2..9)
+        /// that cause ERR_INVALID_PARAMETER ("p_arrays[ai].get_type() != Variant::PACKED_BYTE_ARRAY")
+        /// when rebuilding an ArrayMesh via AddSurfaceFromArrays, and detects FlagUse8BoneWeights.
+        /// </summary>
+        public static Mesh.ArrayFormat SanitizeSurfaceArraysForRebuild(Godot.Collections.Array arrays)
+        {
+            if (arrays == null) return default;
+            int maxIdx = arrays.Count;
+            if (maxIdx > (int)Mesh.ArrayType.Custom0) arrays[(int)Mesh.ArrayType.Custom0] = default;
+            if (maxIdx > (int)Mesh.ArrayType.Custom1) arrays[(int)Mesh.ArrayType.Custom1] = default;
+            if (maxIdx > (int)Mesh.ArrayType.Custom2) arrays[(int)Mesh.ArrayType.Custom2] = default;
+            if (maxIdx > (int)Mesh.ArrayType.Custom3) arrays[(int)Mesh.ArrayType.Custom3] = default;
+
+            Mesh.ArrayFormat fmt = default;
+            if (maxIdx > (int)Mesh.ArrayType.Bones &&
+                arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil &&
+                maxIdx > (int)Mesh.ArrayType.Vertex &&
+                arrays[(int)Mesh.ArrayType.Vertex].VariantType != Variant.Type.Nil)
+            {
+                var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
+                var vArr = arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array();
+                if (bArr != null && vArr != null && vArr.Length > 0 && bArr.Length == vArr.Length * 8)
+                    fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
+            }
+            return fmt;
         }
 
     }

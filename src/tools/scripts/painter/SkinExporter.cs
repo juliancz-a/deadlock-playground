@@ -60,6 +60,7 @@ namespace DeadlockPlayground.Painter
         public string ModName { get; set; } = "CustomSkin";
         public string HeroCodename { get; set; } = "hero";
         public string HeroDisplayName { get; set; } = "Hero";
+        public string TargetModelVmdlPath { get; set; } = "";
         public List<SubmeshNodeInfo> TargetSubmeshes { get; set; } = new();
         public int Resolution { get; set; } = 2048; // 1024, 2048, 4096
         public bool InstallDirectlyToGame { get; set; } = true;
@@ -406,6 +407,7 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                 {
                     skeleton = firstMesh.GetNodeOrNull<Skeleton3D>(firstMesh.Skeleton);
                 }
+                var vpkLoader = firstMesh?.GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
                 if (skeleton == null && firstMesh != null)
                 {
                     Node curr = firstMesh;
@@ -414,16 +416,28 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         if (curr is Skeleton3D s) { skeleton = s; break; }
                         curr = curr.GetParent();
                     }
-                    if (skeleton == null && firstMesh.GetTree()?.Root != null)
+                    if (skeleton == null && vpkLoader?.CurrentHeroNode != null && GodotObject.IsInstanceValid(vpkLoader.CurrentHeroNode))
                     {
-                        skeleton = CustomModelAutoRigger.FindSkeleton(firstMesh.GetTree().Root);
+                        skeleton = CustomModelAutoRigger.FindSkeleton(vpkLoader.CurrentHeroNode);
                     }
                 }
 
-                string resolvedHeroVmdlPath = DeadlockHeroCatalog.ResolveHero(config.HeroCodename)?.VmdlRelativePath;
+                string resolvedHeroVmdlPath = !string.IsNullOrWhiteSpace(config.TargetModelVmdlPath)
+                    ? config.TargetModelVmdlPath.Replace('\\', '/').TrimStart('/')
+                    : (vpkLoader?.LastLoadedVmdlPath?.Replace('\\', '/').TrimStart('/') ?? "");
+                if (string.IsNullOrEmpty(resolvedHeroVmdlPath))
+                {
+                    resolvedHeroVmdlPath = DeadlockHeroCatalog.ResolveHero(config.HeroCodename)?.VmdlRelativePath;
+                }
                 if (string.IsNullOrEmpty(resolvedHeroVmdlPath))
                 {
                     resolvedHeroVmdlPath = $"models/heroes/{config.HeroCodename}/{config.HeroCodename}.vmdl_c";
+                }
+                if (!resolvedHeroVmdlPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase))
+                {
+                    resolvedHeroVmdlPath = resolvedHeroVmdlPath.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase)
+                        ? resolvedHeroVmdlPath + "_c"
+                        : resolvedHeroVmdlPath + ".vmdl_c";
                 }
 
                 // Resolve active custom physics/jiggle chains from the hero's CustomJiggleBoneDriver (or skeleton metadata)
@@ -483,11 +497,13 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         if (!allSurfsKept) continue;
 
                         bool isParentDeformed = parentMi.HasMeta("IsDeformedOriginalMesh") && parentMi.GetMeta("IsDeformedOriginalMesh").AsBool();
+                        // Preserve the authentic vanilla .dmx whenever all surfaces of a composite mesh are visible,
+                        // selected, and undeformed! Painted vanilla textures are exported separately as .vtex_c
+                        // overrides and do NOT require re-baking geometry into a clothless .smd (which destroys
+                        // native CLOTH_ENABLE / $cloth physics on heroes like Warden!).
                         bool allSelectedAndVisible = grp.Count() >= totalSurfs && grp.All(sm =>
                             sm.Mesh.Visible &&
                             (!anySelectedFlag || sm.IsSelected) &&
-                            (_layerManager == null || !_layerManager.HasPaintStrokes(_layerManager.GetMaterialKey(sm.Mesh, sm.SurfaceIndex) ?? sm.MaterialName)) &&
-                            !sm.IsDirty &&
                             !(sm.Mesh.HasMeta("IsDeformedOriginalMesh") && sm.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool()));
 
                         if (allSelectedAndVisible && !isParentDeformed)

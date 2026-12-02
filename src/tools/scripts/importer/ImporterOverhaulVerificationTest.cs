@@ -777,8 +777,8 @@ namespace DeadlockPlayground.Tests
                                 new List<string> { "mat" },
                                 new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "haze_cloth_proxy.dmx" },
                                 includeAnimGraph2Nodes: false);
-                            Check(patchedWithDmx.Contains("ClothProxyMeshList") && patchedWithDmx.Contains("back_solve_joints = true") && patchedWithDmx.Contains("Softbody"),
-                                "GeneratePatchedVmdl emits ClothProxyMeshList (back_solve_joints = true) + Softbody ClothParams");
+                            Check(patchedWithDmx.Contains("ClothProxyMeshList") && patchedWithDmx.Contains("add_bones_to_render_mesh = true") && patchedWithDmx.Contains("back_solve_joints = false") && patchedWithDmx.Contains("Softbody"),
+                                "GeneratePatchedVmdl emits ClothProxyMeshList (add_bones_to_render_mesh = true, back_solve_joints = false) + Softbody ClothParams");
 
                             string vmdlFile = Path.Combine(tmpAddonSrc, "haze.vmdl");
                             File.WriteAllText(vmdlFile, patchedWithDmx);

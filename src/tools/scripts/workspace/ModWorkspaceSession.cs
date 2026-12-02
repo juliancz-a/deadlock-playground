@@ -103,6 +103,51 @@ namespace DeadlockPlayground.Workspace
         public float Scale { get; set; } = 1.0f;
     }
 
+    public class WorkspaceManualBonePoseEntry
+    {
+        [JsonPropertyName("pos")]
+        public float[] Pos { get; set; } = new[] { 0f, 0f, 0f };
+
+        [JsonPropertyName("rot")]
+        public float[] Rot { get; set; } = new[] { 0f, 0f, 0f };
+
+        [JsonPropertyName("propagate")]
+        public bool Propagate { get; set; } = true;
+    }
+
+    public class WorkspaceMeshExpansionOpEntry
+    {
+        [JsonPropertyName("kind")]
+        public int Kind { get; set; } = 0;
+
+        [JsonPropertyName("surface_key")]
+        public string SurfaceKey { get; set; } = "";
+
+        [JsonPropertyName("loop_index")]
+        public int LoopIndex { get; set; } = 0;
+
+        [JsonPropertyName("seed")]
+        public float[] Seed { get; set; }
+
+        [JsonPropertyName("dir")]
+        public float[] Dir { get; set; }
+
+        [JsonPropertyName("length")]
+        public float Length { get; set; } = 0.08f;
+
+        [JsonPropertyName("segments")]
+        public int Segments { get; set; } = 2;
+
+        [JsonPropertyName("taper")]
+        public float Taper { get; set; } = 1.0f;
+
+        [JsonPropertyName("graft_tuck")]
+        public float GraftTuck { get; set; } = 0.006f;
+
+        [JsonPropertyName("copy_weights")]
+        public bool CopyWeights { get; set; } = true;
+    }
+
     public class WorkspaceCustomModelEntry
     {
         [JsonPropertyName("relative_model_path")]
@@ -396,6 +441,30 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("imported_mesh_sculpt_deltas")]
         public Dictionary<string, WorkspaceHeroSculptEntry> ImportedMeshSculptDeltas { get; set; } = new();
 
+        [JsonPropertyName("custom_material_albedo_overrides")]
+        public Dictionary<string, string> CustomMaterialAlbedoOverrides { get; set; } = new();
+
+        [JsonPropertyName("extra_texture_search_dirs")]
+        public List<string> ExtraTextureSearchDirs { get; set; } = new();
+
+        [JsonPropertyName("manual_bone_pose_offsets")]
+        public Dictionary<string, WorkspaceManualBonePoseEntry> ManualBonePoseOffsets { get; set; } = new();
+
+        [JsonPropertyName("target_rig_prefix")]
+        public string TargetRigPrefix { get; set; } = "";
+
+        [JsonPropertyName("is_additional_character_slot")]
+        public bool IsAdditionalCharacterSlot { get; set; } = false;
+
+        [JsonPropertyName("imported_mesh_expansion_ops")]
+        public List<WorkspaceMeshExpansionOpEntry> ImportedMeshExpansionOps { get; set; } = new();
+
+        [JsonPropertyName("custom_reference_pose_rotations")]
+        public Dictionary<string, float[]> CustomReferencePoseRotations { get; set; } = new();
+
+        [JsonPropertyName("custom_reference_pose_positions")]
+        public Dictionary<string, float[]> CustomReferencePosePositions { get; set; } = new();
+
         public static WorkspaceCustomModelEntry FromRiggingOptions(
             string relativeModelPath,
             string originalFileName,
@@ -419,6 +488,12 @@ namespace DeadlockPlayground.Workspace
                 CustomArmForwardDeg = o.CustomArmForwardDeg,
                 CustomElbowStraightenPct = o.CustomElbowStraightenPct,
                 CustomLegSpreadDeg = o.CustomLegSpreadDeg,
+                CustomReferencePoseRotations = o.CustomReferencePoseRotations != null && o.CustomReferencePoseRotations.Count > 0
+                    ? o.CustomReferencePoseRotations.ToDictionary(kv => kv.Key, kv => new[] { kv.Value.X, kv.Value.Y, kv.Value.Z, kv.Value.W })
+                    : new Dictionary<string, float[]>(),
+                CustomReferencePosePositions = o.CustomReferencePosePositions != null && o.CustomReferencePosePositions.Count > 0
+                    ? o.CustomReferencePosePositions.ToDictionary(kv => kv.Key, kv => new[] { kv.Value.X, kv.Value.Y, kv.Value.Z })
+                    : new Dictionary<string, float[]>(),
                 AutoSnapArmsToHero = o.AutoSnapArmsToHero,
                 AutoSnapLegsToHero = o.AutoSnapLegsToHero,
                 AutoSnapHeadToHero = o.AutoSnapHeadToHero,
@@ -496,7 +571,42 @@ namespace DeadlockPlayground.Workspace
                     : new(),
                 PerMeshBottomFlare = o.PerMeshBottomFlare != null ? new Dictionary<string, float>(o.PerMeshBottomFlare) : new(),
                 PerMeshTopFlare = o.PerMeshTopFlare != null ? new Dictionary<string, float>(o.PerMeshTopFlare) : new(),
-                PerMeshInflateMeters = o.PerMeshInflateMeters != null ? new Dictionary<string, float>(o.PerMeshInflateMeters) : new()
+                PerMeshInflateMeters = o.PerMeshInflateMeters != null ? new Dictionary<string, float>(o.PerMeshInflateMeters) : new(),
+                CustomMaterialAlbedoOverrides = o.CustomMaterialAlbedoOverrides != null ? new Dictionary<string, string>(o.CustomMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase) : new(),
+                ExtraTextureSearchDirs = o.ExtraTextureSearchDirs != null ? new List<string>(o.ExtraTextureSearchDirs) : new(),
+                TargetRigPrefix = o.TargetRigPrefix ?? "",
+                IsAdditionalCharacterSlot = o.IsAdditionalCharacterSlot,
+                ImportedMeshExpansionOps = o.ImportedMeshExpansionOps != null
+                    ? o.ImportedMeshExpansionOps
+                        .Where(op => op != null && !string.IsNullOrWhiteSpace(op.TargetSurfaceKey))
+                        .Select(op => new WorkspaceMeshExpansionOpEntry
+                        {
+                            Kind = (int)op.Kind,
+                            SurfaceKey = op.TargetSurfaceKey,
+                            LoopIndex = op.LoopIndex,
+                            Seed = op.HasSeedCentroid ? new[] { op.SeedCentroidLocal.X, op.SeedCentroidLocal.Y, op.SeedCentroidLocal.Z } : null,
+                            Dir = op.Direction.LengthSquared() > 1e-8f ? new[] { op.Direction.X, op.Direction.Y, op.Direction.Z } : null,
+                            Length = op.LengthMeters,
+                            Segments = op.Segments,
+                            Taper = op.TaperScale,
+                            GraftTuck = op.GraftTuckMeters,
+                            CopyWeights = op.CopyTargetBoneWeights
+                        })
+                        .ToList()
+                    : new(),
+                ManualBonePoseOffsets = o.ManualBonePoseOffsets != null
+                    ? o.ManualBonePoseOffsets
+                        .Where(kv => !string.IsNullOrWhiteSpace(kv.Key) && kv.Value != null && !kv.Value.IsIdentity)
+                        .ToDictionary(
+                            kv => kv.Key,
+                            kv => new WorkspaceManualBonePoseEntry
+                            {
+                                Pos = new[] { kv.Value.PositionOffset.X, kv.Value.PositionOffset.Y, kv.Value.PositionOffset.Z },
+                                Rot = new[] { kv.Value.RotationDeg.X, kv.Value.RotationDeg.Y, kv.Value.RotationDeg.Z },
+                                Propagate = kv.Value.PropagateToChildren
+                            },
+                            StringComparer.OrdinalIgnoreCase)
+                    : new()
             };
 
             if (o.ImportedMeshSculptDeltas != null && o.ImportedMeshSculptDeltas.Count > 0)
@@ -555,6 +665,7 @@ namespace DeadlockPlayground.Workspace
                         FloorCollision = c.FloorCollision,
                         AnchorFreeRotate = c.AnchorFreeRotate,
                         OpenSheet = c.OpenSheet,
+                        ClothSubdivisionLevel = c.ClothSubdivisionLevel > 1 ? c.ClothSubdivisionLevel : null,
                         Friction = c.Friction,
                         EnableRibbonExtrude = c.EnableRibbonExtrude,
                         ExtrudeRadiusInches = c.ExtrudeRadiusInches,
@@ -759,6 +870,16 @@ namespace DeadlockPlayground.Workspace
                 CustomArmForwardDeg = CustomArmForwardDeg,
                 CustomElbowStraightenPct = CustomElbowStraightenPct,
                 CustomLegSpreadDeg = CustomLegSpreadDeg,
+                CustomReferencePoseRotations = CustomReferencePoseRotations != null && CustomReferencePoseRotations.Count > 0
+                    ? CustomReferencePoseRotations
+                        .Where(kv => kv.Value != null && kv.Value.Length >= 4)
+                        .ToDictionary(kv => kv.Key, kv => new Quaternion(kv.Value[0], kv.Value[1], kv.Value[2], kv.Value[3]), StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, Quaternion>(StringComparer.OrdinalIgnoreCase),
+                CustomReferencePosePositions = CustomReferencePosePositions != null && CustomReferencePosePositions.Count > 0
+                    ? CustomReferencePosePositions
+                        .Where(kv => kv.Value != null && kv.Value.Length >= 3)
+                        .ToDictionary(kv => kv.Key, kv => new Vector3(kv.Value[0], kv.Value[1], kv.Value[2]), StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, Vector3>(StringComparer.OrdinalIgnoreCase),
                 AutoSnapArmsToHero = AutoSnapArmsToHero,
                 AutoSnapLegsToHero = AutoSnapLegsToHero,
                 AutoSnapHeadToHero = AutoSnapHeadToHero,
@@ -997,6 +1118,7 @@ namespace DeadlockPlayground.Workspace
                         FloorCollision = ce.FloorCollision ?? false,
                         AnchorFreeRotate = ce.AnchorFreeRotate ?? false,
                         OpenSheet = ce.OpenSheet ?? true,
+                        ClothSubdivisionLevel = Math.Clamp(ce.ClothSubdivisionLevel ?? 1, 1, 3),
                         Friction = ce.Friction ?? 0.15f,
                         EnableRibbonExtrude = ce.EnableRibbonExtrude ?? false,
                         ExtrudeRadiusInches = ce.ExtrudeRadiusInches ?? 1.0f,
@@ -1085,6 +1207,57 @@ namespace DeadlockPlayground.Workspace
                     o.ImportedMeshSculptDeltas[kv.Key] = map;
                 }
             }
+            if (CustomMaterialAlbedoOverrides != null && CustomMaterialAlbedoOverrides.Count > 0)
+            {
+                o.CustomMaterialAlbedoOverrides = new Dictionary<string, string>(CustomMaterialAlbedoOverrides, StringComparer.OrdinalIgnoreCase);
+            }
+            if (ExtraTextureSearchDirs != null && ExtraTextureSearchDirs.Count > 0)
+            {
+                o.ExtraTextureSearchDirs = new List<string>(ExtraTextureSearchDirs);
+            }
+            o.TargetRigPrefix = TargetRigPrefix ?? "";
+            o.IsAdditionalCharacterSlot = IsAdditionalCharacterSlot;
+            if (ImportedMeshExpansionOps != null && ImportedMeshExpansionOps.Count > 0)
+            {
+                o.ImportedMeshExpansionOps = new List<DeadlockPlayground.Importer.MeshExpansionOp>();
+                foreach (var entryOp in ImportedMeshExpansionOps)
+                {
+                    if (entryOp == null || string.IsNullOrWhiteSpace(entryOp.SurfaceKey)) continue;
+                    o.ImportedMeshExpansionOps.Add(new DeadlockPlayground.Importer.MeshExpansionOp
+                    {
+                        Kind = (DeadlockPlayground.Importer.MeshExpansionOpKind)entryOp.Kind,
+                        TargetSurfaceKey = entryOp.SurfaceKey,
+                        LoopIndex = entryOp.LoopIndex,
+                        HasSeedCentroid = entryOp.Seed is { Length: >= 3 },
+                        SeedCentroidLocal = entryOp.Seed is { Length: >= 3 }
+                            ? new Vector3(entryOp.Seed[0], entryOp.Seed[1], entryOp.Seed[2])
+                            : Vector3.Zero,
+                        Direction = entryOp.Dir is { Length: >= 3 }
+                            ? new Vector3(entryOp.Dir[0], entryOp.Dir[1], entryOp.Dir[2])
+                            : Vector3.Zero,
+                        LengthMeters = entryOp.Length > 0.001f ? entryOp.Length : 0.08f,
+                        Segments = Math.Clamp(entryOp.Segments, 1, 6),
+                        TaperScale = entryOp.Taper > 0.05f ? entryOp.Taper : 1.0f,
+                        GraftTuckMeters = entryOp.GraftTuck,
+                        CopyTargetBoneWeights = entryOp.CopyWeights
+                    });
+                }
+            }
+            if (ManualBonePoseOffsets != null && ManualBonePoseOffsets.Count > 0)
+            {
+                o.ManualBonePoseOffsets = new Dictionary<string, DeadlockPlayground.Importer.CustomModelAutoRigger.ManualBonePoseOffset>(StringComparer.OrdinalIgnoreCase);
+                foreach (var (bk, bv) in ManualBonePoseOffsets)
+                {
+                    if (string.IsNullOrWhiteSpace(bk) || bv == null) continue;
+                    var off = new DeadlockPlayground.Importer.CustomModelAutoRigger.ManualBonePoseOffset
+                    {
+                        PositionOffset = bv.Pos is { Length: >= 3 } ? new Vector3(bv.Pos[0], bv.Pos[1], bv.Pos[2]) : Vector3.Zero,
+                        RotationDeg = bv.Rot is { Length: >= 3 } ? new Vector3(bv.Rot[0], bv.Rot[1], bv.Rot[2]) : Vector3.Zero,
+                        PropagateToChildren = bv.Propagate
+                    };
+                    if (!off.IsIdentity) o.ManualBonePoseOffsets[bk] = off;
+                }
+            }
             if (BodyCollisionCapsules != null)
             {
                 foreach (var cap in BodyCollisionCapsules)
@@ -1142,6 +1315,7 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("floor_collision")] public bool? FloorCollision { get; set; }
         [JsonPropertyName("anchor_free_rotate")] public bool? AnchorFreeRotate { get; set; }
         [JsonPropertyName("open_sheet")] public bool? OpenSheet { get; set; }
+        [JsonPropertyName("cloth_subdivision")] public int? ClothSubdivisionLevel { get; set; }
         [JsonPropertyName("friction")] public float? Friction { get; set; }
         [JsonPropertyName("enable_ribbon_extrude")] public bool? EnableRibbonExtrude { get; set; }
         [JsonPropertyName("extrude_radius")] public float? ExtrudeRadiusInches { get; set; }
@@ -2638,8 +2812,10 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                         try { File.Delete(fullPath); } catch { }
                     }
                 }
-                if (asset.Animations != null)
+                List<string> discardedAnims = null;
+                if (asset.Animations != null && asset.Animations.Count > 0)
                 {
+                    discardedAnims = new List<string>(asset.Animations.Count);
                     foreach (var anim in asset.Animations)
                     {
                         if (!string.IsNullOrEmpty(anim.RelativeJsonPath))
@@ -2652,11 +2828,30 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                             string full = Path.Combine(SessionDir, anim.RelativeVnmclipPath);
                             if (File.Exists(full)) { try { File.Delete(full); } catch { } }
                         }
-                        OnAnimationDiscarded?.Invoke(heroId, anim.CleanName);
+                        if (!string.IsNullOrEmpty(anim.CleanName))
+                            discardedAnims.Add(anim.CleanName);
                     }
                     asset.Animations.Clear();
                 }
                 hero.Assets.Remove(asset);
+
+                if (hero.Assets.Count == 0 && hero.CustomModel == null && (hero.Accessories == null || hero.Accessories.Count == 0))
+                {
+                    Manifest.Heroes.Remove(heroId);
+                }
+
+                SaveManifest();
+                HasUnsavedChanges = true;
+                try { OnWorkspaceChanged?.Invoke(); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnWorkspaceChanged error: {ex.Message}"); }
+                if (discardedAnims != null)
+                {
+                    foreach (var animClean in discardedAnims)
+                    {
+                        try { OnAnimationDiscarded?.Invoke(heroId, animClean); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnAnimationDiscarded error: {ex.Message}"); }
+                    }
+                }
+                try { OnAssetDiscarded?.Invoke(heroId, vpkPath); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnAssetDiscarded error: {ex.Message}"); }
+                return;
             }
 
             if (hero.Assets.Count == 0 && hero.CustomModel == null && (hero.Accessories == null || hero.Accessories.Count == 0))
@@ -2666,8 +2861,8 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
 
             SaveManifest();
             HasUnsavedChanges = true;
-            OnWorkspaceChanged?.Invoke();
-            OnAssetDiscarded?.Invoke(heroId, vpkPath);
+            try { OnWorkspaceChanged?.Invoke(); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnWorkspaceChanged error: {ex.Message}"); }
+            try { OnAssetDiscarded?.Invoke(heroId, vpkPath); } catch (Exception ex) { GD.PrintErr($"[ModWorkspaceSession] OnAssetDiscarded error: {ex.Message}"); }
         }
 
         /// <summary>
@@ -2689,62 +2884,156 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
             catch { return false; }
         }
 
-        private static void StageModelFileWithDependencies(string sourceModelFilePath, string destDir, string stagedFileName)
+        public static Dictionary<string, string> StageModelFileWithDependencies(
+            string sourceModelFilePath,
+            string destDir,
+            string stagedFileName,
+            DeadlockPlayground.Importer.CustomModelAutoRigger.RiggingOptions options = null)
         {
             Directory.CreateDirectory(destDir);
             string destDiskPath = Path.Combine(destDir, stagedFileName);
+            var stagedAlbedoOverrides = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             if (!string.Equals(Path.GetFullPath(sourceModelFilePath), Path.GetFullPath(destDiskPath), StringComparison.OrdinalIgnoreCase))
             {
                 File.Copy(sourceModelFilePath, destDiskPath, overwrite: true);
             }
 
+            // Stage user-assigned per-material albedo overrides into destDir/assigned_textures/ for portable .dpp archives
+            if (options?.CustomMaterialAlbedoOverrides != null && options.CustomMaterialAlbedoOverrides.Count > 0)
+            {
+                string srcBase = Path.GetDirectoryName(sourceModelFilePath) ?? "";
+                string assignedDir = Path.Combine(destDir, "assigned_textures");
+                int idx = 0;
+                foreach (var (matKey, rawPath) in options.CustomMaterialAlbedoOverrides)
+                {
+                    if (string.IsNullOrWhiteSpace(matKey) || string.IsNullOrWhiteSpace(rawPath)) continue;
+                    string resolved = rawPath;
+                    if (!File.Exists(resolved) && !Path.IsPathRooted(resolved) && !string.IsNullOrEmpty(srcBase))
+                        resolved = Path.Combine(srcBase, resolved.Replace('/', Path.DirectorySeparatorChar));
+                    if (!File.Exists(resolved))
+                    {
+                        stagedAlbedoOverrides[matKey] = rawPath;
+                        continue;
+                    }
+                    try
+                    {
+                        Directory.CreateDirectory(assignedDir);
+                        string safeKey = new string(matKey.Select(c => char.IsLetterOrDigit(c) ? c : '_').ToArray());
+                        if (safeKey.Length > 32) safeKey = safeKey[..32];
+                        string outName = $"{idx++}_{safeKey}_{Path.GetFileName(resolved)}";
+                        string target = Path.Combine(assignedDir, outName);
+                        if (!string.Equals(Path.GetFullPath(resolved), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                            File.Copy(resolved, target, overwrite: true);
+                        stagedAlbedoOverrides[matKey] = $"assigned_textures/{outName}";
+                    }
+                    catch
+                    {
+                        stagedAlbedoOverrides[matKey] = rawPath;
+                    }
+                }
+            }
+
             bool isGltf = sourceModelFilePath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase) && !IsBinaryGlbFile(sourceModelFilePath);
             bool isFbx = sourceModelFilePath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
             if (!isGltf && !isFbx)
-                return;
+                return stagedAlbedoOverrides;
 
             string srcDir = Path.GetDirectoryName(sourceModelFilePath);
             if (string.IsNullOrEmpty(srcDir) || !Directory.Exists(srcDir))
-                return;
+                return stagedAlbedoOverrides;
 
             if (isFbx)
             {
-                // Bundle external FBX texture sidecars (<model>.fbm, textures/, Textures/, and sibling image files)
-                // so saved .dpp projects remain 100% self-contained and never turn white on reload.
+                // Bundle external FBX texture sidecars recursively (<model>.fbm, any *.fbm, textures/tex/maps/materials/images,
+                // parent ../textures, sibling image files, and user-picked ExtraTextureSearchDirs) so saved .dpp projects
+                // remain 100% self-contained and never turn white on reload.
                 try
                 {
                     var imgExts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-                        { ".png", ".tga", ".jpg", ".jpeg", ".webp", ".bmp", ".dds" };
+                        { ".png", ".tga", ".jpg", ".jpeg", ".webp", ".bmp", ".dds", ".ktx", ".exr" };
 
-                    void CopyImageDir(string srcSubDir, string destSubDir, int maxFiles)
+                    void CopyImageTree(string srcSubDir, string destSubDir, int maxDepth, ref int budget)
                     {
-                        if (!Directory.Exists(srcSubDir)) return;
-                        int copied = 0;
-                        foreach (string file in Directory.EnumerateFiles(srcSubDir))
+                        if (budget <= 0 || !Directory.Exists(srcSubDir)) return;
+                        try
                         {
-                            if (copied >= maxFiles) break;
-                            if (!imgExts.Contains(Path.GetExtension(file))) continue;
-                            Directory.CreateDirectory(destSubDir);
-                            string target = Path.Combine(destSubDir, Path.GetFileName(file));
-                            if (!string.Equals(Path.GetFullPath(file), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
-                                File.Copy(file, target, overwrite: true);
-                            copied++;
+                            foreach (string file in Directory.EnumerateFiles(srcSubDir))
+                            {
+                                if (budget <= 0) return;
+                                if (!imgExts.Contains(Path.GetExtension(file))) continue;
+                                Directory.CreateDirectory(destSubDir);
+                                string target = Path.Combine(destSubDir, Path.GetFileName(file));
+                                if (!string.Equals(Path.GetFullPath(file), Path.GetFullPath(target), StringComparison.OrdinalIgnoreCase))
+                                    File.Copy(file, target, overwrite: true);
+                                budget--;
+                            }
+                            if (maxDepth > 0 && budget > 0)
+                            {
+                                foreach (string sub in Directory.EnumerateDirectories(srcSubDir))
+                                {
+                                    if (budget <= 0) return;
+                                    CopyImageTree(sub, Path.Combine(destSubDir, Path.GetFileName(sub)), maxDepth - 1, ref budget);
+                                }
+                            }
                         }
+                        catch { }
                     }
 
                     string srcStem = Path.GetFileNameWithoutExtension(sourceModelFilePath);
                     string stagedStem = Path.GetFileNameWithoutExtension(stagedFileName);
-                    CopyImageDir(Path.Combine(srcDir, srcStem + ".fbm"), Path.Combine(destDir, stagedStem + ".fbm"), 48);
-                    CopyImageDir(Path.Combine(srcDir, "textures"), Path.Combine(destDir, "textures"), 48);
-                    CopyImageDir(Path.Combine(srcDir, "Textures"), Path.Combine(destDir, "Textures"), 48);
-                    CopyImageDir(srcDir, destDir, 32);
+                    string stagedFbmDir = Path.Combine(destDir, stagedStem + ".fbm");
+                    string stagedTexDir = Path.Combine(destDir, "textures");
+
+                    int fbmBudget = 96;
+                    CopyImageTree(Path.Combine(srcDir, srcStem + ".fbm"), stagedFbmDir, maxDepth: 3, ref fbmBudget);
+                    foreach (string sub in Directory.EnumerateDirectories(srcDir))
+                    {
+                        string subName = Path.GetFileName(sub);
+                        if (subName.EndsWith(".fbm", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(subName, srcStem + ".fbm", StringComparison.OrdinalIgnoreCase))
+                        {
+                            CopyImageTree(sub, stagedFbmDir, maxDepth: 3, ref fbmBudget);
+                        }
+                    }
+
+                    int texBudget = 128;
+                    string[] commonSubNames = { "textures", "tex", "maps", "materials", "images", "img", "skin", "skins", "texture" };
+                    foreach (string sub in Directory.EnumerateDirectories(srcDir))
+                    {
+                        if (commonSubNames.Contains(Path.GetFileName(sub).ToLowerInvariant()))
+                            CopyImageTree(sub, stagedTexDir, maxDepth: 3, ref texBudget);
+                    }
+
+                    string parentDir = Path.GetDirectoryName(srcDir);
+                    if (!string.IsNullOrEmpty(parentDir) && Directory.Exists(parentDir))
+                    {
+                        string[] parentSubNames = { "textures", "tex", "maps", "materials", "images" };
+                        foreach (string sub in Directory.EnumerateDirectories(parentDir))
+                        {
+                            if (parentSubNames.Contains(Path.GetFileName(sub).ToLowerInvariant()))
+                                CopyImageTree(sub, stagedTexDir, maxDepth: 2, ref texBudget);
+                        }
+                    }
+
+                    if (options?.ExtraTextureSearchDirs != null)
+                    {
+                        int extraIdx = 0;
+                        foreach (string extraDir in options.ExtraTextureSearchDirs)
+                        {
+                            if (!string.IsNullOrWhiteSpace(extraDir) && Directory.Exists(extraDir))
+                                CopyImageTree(extraDir, Path.Combine(stagedTexDir, $"extra_{extraIdx++}"), maxDepth: 3, ref texBudget);
+                        }
+                    }
+
+                    int flatBudget = 48;
+                    CopyImageTree(srcDir, destDir, maxDepth: 0, ref flatBudget);
                 }
                 catch (Exception ex)
                 {
                     GD.PrintErr($"[ModWorkspaceSession] Warning copying external .fbx textures for '{sourceModelFilePath}': {ex.Message}");
                 }
-                return;
+                return stagedAlbedoOverrides;
             }
 
             try
@@ -2792,6 +3081,7 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
             {
                 GD.PrintErr($"[ModWorkspaceSession] Warning copying external .gltf dependencies for '{sourceModelFilePath}': {ex.Message}");
             }
+            return stagedAlbedoOverrides;
         }
 
         /// <summary>
@@ -2866,15 +3156,17 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                     cleanLeaf = cleanLeaf[(safeHero.Length + 1)..];
                 string stagedFileName = $"{safeHero}_{cleanLeaf}";
 
-                // Multi-file .gltf and .fbx scenes get a dedicated per-hero subfolder so external scene.bin / textures never collide.
+                // Multi-file .gltf, .fbx, or models with user-assigned texture overrides get a dedicated per-hero subfolder so external files never collide.
+                bool hasAssignedOverrides = options?.CustomMaterialAlbedoOverrides != null && options.CustomMaterialAlbedoOverrides.Count > 0;
                 bool needsSubfolder = sourceModelFilePath.EndsWith(".gltf", StringComparison.OrdinalIgnoreCase) ||
-                                      sourceModelFilePath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase);
+                                      sourceModelFilePath.EndsWith(".fbx", StringComparison.OrdinalIgnoreCase) ||
+                                      hasAssignedOverrides;
                 string destDir = needsSubfolder ? Path.Combine(CustomModelsDir, $"{safeHero}_model") : CustomModelsDir;
                 string relPath = needsSubfolder
                     ? Path.Combine("custom_models", $"{safeHero}_model", stagedFileName).Replace('\\', '/')
                     : Path.Combine("custom_models", stagedFileName).Replace('\\', '/');
 
-                StageModelFileWithDependencies(sourceModelFilePath, destDir, stagedFileName);
+                var stagedOverrides = StageModelFileWithDependencies(sourceModelFilePath, destDir, stagedFileName, options);
 
                 if (!Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry == null)
                 {
@@ -2887,6 +3179,8 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 }
 
                 heroEntry.CustomModel = WorkspaceCustomModelEntry.FromRiggingOptions(relPath, cleanLeaf, options);
+                if (stagedOverrides != null && stagedOverrides.Count > 0)
+                    heroEntry.CustomModel.CustomMaterialAlbedoOverrides = stagedOverrides;
                 heroEntry.CustomModel.SlotId = "";
                 Manifest.LastActiveHeroId = heroId;
                 Manifest.LastActiveAssetType = "CustomModel";
@@ -2927,7 +3221,7 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 string stagedFileName = $"{safeHero}_{origFileName}";
                 string relPath = Path.Combine("custom_models", "accessories", slotId, stagedFileName).Replace('\\', '/');
 
-                StageModelFileWithDependencies(sourceModelFilePath, accDir, stagedFileName);
+                var stagedAccOverrides = StageModelFileWithDependencies(sourceModelFilePath, accDir, stagedFileName, options);
 
                 if (!Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry == null)
                 {
@@ -2941,6 +3235,8 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
 
                 heroEntry.Accessories ??= new List<WorkspaceAccessoryEntry>();
                 var modelCfg = WorkspaceCustomModelEntry.FromRiggingOptions(relPath, origFileName, options);
+                if (stagedAccOverrides != null && stagedAccOverrides.Count > 0)
+                    modelCfg.CustomMaterialAlbedoOverrides = stagedAccOverrides;
                 modelCfg.SlotId = slotId;
                 modelCfg.AccessoryName = accessoryDisplayName ?? Path.GetFileNameWithoutExtension(origFileName);
 

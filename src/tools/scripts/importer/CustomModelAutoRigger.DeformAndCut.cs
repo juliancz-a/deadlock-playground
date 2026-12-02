@@ -217,7 +217,7 @@ namespace DeadlockPlayground.Importer
             };
         }
 
-        private static void ApplyReplacementMode(Node3D heroNode, List<MeshInstance3D> customMeshes, RiggingOptions options, Node3D slotContainer = null)
+        public static void ApplyReplacementMode(Node3D heroNode, List<MeshInstance3D> customMeshes, RiggingOptions options, Node3D slotContainer = null)
         {
             // In preview mode inside modal, NEVER hide ghost reference mannequin meshes!
             if (options.IsPreviewOnly) return;
@@ -344,6 +344,15 @@ namespace DeadlockPlayground.Importer
                 else if (slotContainer.HasMeta("SlotOriginalCutMasks"))
                 {
                     slotContainer.RemoveMeta("SlotOriginalCutMasks");
+                }
+
+                if (options.OriginalMeshExpansionOps != null && options.OriginalMeshExpansionOps.Count > 0)
+                {
+                    slotContainer.SetMeta("SlotOriginalExpansionOps", SerializeExpansionOpsToGodotArray(options.OriginalMeshExpansionOps));
+                }
+                else if (slotContainer.HasMeta("SlotOriginalExpansionOps"))
+                {
+                    slotContainer.RemoveMeta("SlotOriginalExpansionOps");
                 }
             }
 
@@ -480,14 +489,14 @@ namespace DeadlockPlayground.Importer
                             if (keepSurf)
                             {
                                 Material origMat = mi.HasMeta($"OriginalMaterial_{s}") ? mi.GetMeta($"OriginalMaterial_{s}").As<Material>() : null;
-                                if (origMat != null)
+                                if (origMat != null && !IsHiddenSurfaceMaterial(origMat))
                                     mi.SetSurfaceOverrideMaterial(s, origMat);
-                                else if (curOverride != null && curOverride.HasMeta("IsHiddenSurfaceMaterial"))
+                                else if (IsHiddenSurfaceMaterial(curOverride))
                                     mi.SetSurfaceOverrideMaterial(s, null);
                             }
                             else
                             {
-                                if (!mi.HasMeta($"OriginalMaterial_{s}") && curOverride != null && !curOverride.HasMeta("IsHiddenSurfaceMaterial"))
+                                if (!mi.HasMeta($"OriginalMaterial_{s}") && curOverride != null && !IsHiddenSurfaceMaterial(curOverride))
                                     mi.SetMeta($"OriginalMaterial_{s}", curOverride);
                                 mi.SetSurfaceOverrideMaterial(s, hiddenMat);
                             }
@@ -502,9 +511,9 @@ namespace DeadlockPlayground.Importer
                             {
                                 Material origMat = mi.HasMeta($"OriginalMaterial_{s}") ? mi.GetMeta($"OriginalMaterial_{s}").As<Material>() : null;
                                 var curOverride = mi.GetSurfaceOverrideMaterial(s);
-                                if (origMat != null)
+                                if (origMat != null && !IsHiddenSurfaceMaterial(origMat))
                                     mi.SetSurfaceOverrideMaterial(s, origMat);
-                                else if (curOverride != null && curOverride.HasMeta("IsHiddenSurfaceMaterial"))
+                                else if (IsHiddenSurfaceMaterial(curOverride))
                                     mi.SetSurfaceOverrideMaterial(s, null);
                             }
                         }
@@ -605,6 +614,61 @@ namespace DeadlockPlayground.Importer
                 }
             }
             return MakeSurfaceKeepKey(mi.Name.ToString(), surfIdx);
+        }
+
+        private static Godot.Collections.Array SerializeExpansionOpsToGodotArray(IReadOnlyList<MeshExpansionOp> ops)
+        {
+            var arr = new Godot.Collections.Array();
+            if (ops == null) return arr;
+            foreach (var op in ops)
+            {
+                if (op == null || string.IsNullOrWhiteSpace(op.TargetSurfaceKey)) continue;
+                var d = new Godot.Collections.Dictionary<string, Variant>
+                {
+                    ["kind"] = (int)op.Kind,
+                    ["key"] = op.TargetSurfaceKey,
+                    ["loop"] = op.LoopIndex,
+                    ["seed"] = op.SeedCentroidLocal,
+                    ["hasSeed"] = op.HasSeedCentroid,
+                    ["dir"] = op.Direction,
+                    ["len"] = op.LengthMeters,
+                    ["segs"] = op.Segments,
+                    ["taper"] = op.TaperScale,
+                    ["tuck"] = op.GraftTuckMeters,
+                    ["copyW"] = op.CopyTargetBoneWeights
+                };
+                if (op.SelectedFaceIndices != null && op.SelectedFaceIndices.Length > 0)
+                    d["faces"] = op.SelectedFaceIndices;
+                arr.Add(d);
+            }
+            return arr;
+        }
+
+        private static void MergeSerializedExpansionOps(Godot.Collections.Array arr, List<MeshExpansionOp> target)
+        {
+            if (arr == null || target == null) return;
+            foreach (var item in arr)
+            {
+                if (item.VariantType != Variant.Type.Dictionary) continue;
+                var d = item.AsGodotDictionary();
+                if (!d.ContainsKey("key")) continue;
+                var op = new MeshExpansionOp
+                {
+                    Kind = d.ContainsKey("kind") ? (MeshExpansionOpKind)d["kind"].AsInt32() : MeshExpansionOpKind.ExtrudeBoundaryLoop,
+                    TargetSurfaceKey = d["key"].AsString(),
+                    LoopIndex = d.ContainsKey("loop") ? d["loop"].AsInt32() : 0,
+                    SeedCentroidLocal = d.ContainsKey("seed") ? d["seed"].AsVector3() : Vector3.Zero,
+                    HasSeedCentroid = d.ContainsKey("hasSeed") && d["hasSeed"].AsBool(),
+                    Direction = d.ContainsKey("dir") ? d["dir"].AsVector3() : Vector3.Zero,
+                    LengthMeters = d.ContainsKey("len") ? (float)d["len"].AsDouble() : 0.08f,
+                    Segments = d.ContainsKey("segs") ? d["segs"].AsInt32() : 2,
+                    TaperScale = d.ContainsKey("taper") ? (float)d["taper"].AsDouble() : 1.0f,
+                    GraftTuckMeters = d.ContainsKey("tuck") ? (float)d["tuck"].AsDouble() : 0.006f,
+                    CopyTargetBoneWeights = !d.ContainsKey("copyW") || d["copyW"].AsBool(),
+                    SelectedFaceIndices = d.ContainsKey("faces") ? d["faces"].AsInt32Array() : null
+                };
+                target.Add(op);
+            }
         }
 
         private static Godot.Collections.Dictionary<string, Variant> SerializeSculptsToGodotDict(
@@ -762,11 +826,12 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            // 2. Gather active parametric deform specs, sculpted vertex deltas, kept-hero-part transforms & triangle cut masks
+            // 2. Gather active parametric deform specs, sculpted vertex deltas, kept-hero-part transforms, triangle cut masks & vanilla expansion ops
             var specs = new List<ActiveHeroDeformSpec>();
             var sculptDeltasByKey = new Dictionary<string, Dictionary<int, Vector3>>(StringComparer.OrdinalIgnoreCase);
             var keptPartTransforms = new Dictionary<string, KeptHeroPartTransform>(StringComparer.OrdinalIgnoreCase);
             var cutMasksByKey = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
+            var vanillaExpansionOps = new List<MeshExpansionOp>();
 
             // Always union specs, sculpts, kept-part transforms & cut masks from all OTHER visible sibling containers
             // so opening a second accessory in preview still displays existing cuts & deforms from earlier accessories!
@@ -794,6 +859,11 @@ namespace DeadlockPlayground.Importer
                 if (container.HasMeta("SlotOriginalCutMasks") && container.GetMeta("SlotOriginalCutMasks").VariantType == Variant.Type.Dictionary)
                 {
                     MergeSerializedCutMasks(container.GetMeta("SlotOriginalCutMasks").AsGodotDictionary<string, Variant>(), cutMasksByKey);
+                }
+
+                if (container.HasMeta("SlotOriginalExpansionOps") && container.GetMeta("SlotOriginalExpansionOps").VariantType == Variant.Type.Array)
+                {
+                    MergeSerializedExpansionOps(container.GetMeta("SlotOriginalExpansionOps").AsGodotArray(), vanillaExpansionOps);
                 }
 
                 if (!container.HasMeta("SlotDeformEnabled") || !container.GetMeta("SlotDeformEnabled").AsBool())
@@ -869,9 +939,17 @@ namespace DeadlockPlayground.Importer
                         }
                     }
                 }
+                if (previewDeformOverride.OriginalMeshExpansionOps != null)
+                {
+                    foreach (var op in previewDeformOverride.OriginalMeshExpansionOps)
+                    {
+                        if (op != null && !string.IsNullOrWhiteSpace(op.TargetSurfaceKey))
+                            vanillaExpansionOps.Add(op.Clone());
+                    }
+                }
             }
 
-            if (specs.Count == 0 && sculptDeltasByKey.Count == 0 && keptPartTransforms.Count == 0 && cutMasksByKey.Count == 0) return;
+            if (specs.Count == 0 && sculptDeltasByKey.Count == 0 && keptPartTransforms.Count == 0 && cutMasksByKey.Count == 0 && vanillaExpansionOps.Count == 0) return;
 
             Skeleton3D heroSkeleton = FindSkeleton(heroNode);
             Transform3D skelToHero = heroSkeleton != null
@@ -901,12 +979,22 @@ namespace DeadlockPlayground.Importer
                 int surfCount = srcMesh.GetSurfaceCount();
                 if (surfCount == 0) continue;
 
-                // Determine if any surface on this MeshInstance3D matches any deform spec, sculpt delta, kept-part transform, or cut mask
+                // Determine if any surface on this MeshInstance3D matches any deform spec, sculpt delta, kept-part transform, cut mask, or vanilla expansion op
                 bool anySurfaceMatched = false;
+                bool hasExpansionOps = false;
                 for (int s = 0; s < surfCount; s++)
                 {
                     string surfDeformKey = MakeOriginalSurfaceDeformKey(mi, s);
                     string surfOwnKey = MakeSurfaceKeepKey(mi.Name.ToString(), s);
+                    if (vanillaExpansionOps.Any(o =>
+                            string.Equals(o.TargetSurfaceKey, surfDeformKey, StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(o.TargetSurfaceKey, surfOwnKey, StringComparison.OrdinalIgnoreCase) ||
+                            (s == 0 && string.Equals(o.TargetSurfaceKey, mi.Name.ToString(), StringComparison.OrdinalIgnoreCase))))
+                    {
+                        hasExpansionOps = true;
+                        anySurfaceMatched = true;
+                        break;
+                    }
                     if (sculptDeltasByKey.ContainsKey(surfDeformKey) ||
                         sculptDeltasByKey.ContainsKey(surfOwnKey) ||
                         TryResolveKeptPartTransform(keptPartTransforms, mi, s, surfCount, out _) ||
@@ -932,11 +1020,26 @@ namespace DeadlockPlayground.Importer
                     mi.SetMeta("OriginalPreDeformMesh", srcMesh);
                 }
 
+                bool meshActuallyModified = false;
+                if (hasExpansionOps)
+                {
+                    var expandedMesh = MeshExpansionCore.ApplyExpansionOpsToSingleMesh(
+                        srcMesh,
+                        mi.Name.ToString(),
+                        vanillaExpansionOps,
+                        sIdx => MakeOriginalSurfaceDeformKey(mi, sIdx));
+                    if (expandedMesh != null)
+                    {
+                        srcMesh = expandedMesh;
+                        surfCount = srcMesh.GetSurfaceCount();
+                        meshActuallyModified = true;
+                    }
+                }
+
                 Transform3D miToHero = ComputeTransformRelativeToRoot(mi, heroNode);
                 Transform3D heroToMi = miToHero.AffineInverse();
 
                 var deformedMesh = new ArrayMesh();
-                bool meshActuallyModified = false;
 
                 for (int s = 0; s < surfCount; s++)
                 {
@@ -1411,17 +1514,11 @@ namespace DeadlockPlayground.Importer
                 {
                     var arrays = pristineMesh.SurfaceGetArrays(s);
                     Material surfMat = pristineMesh.SurfaceGetMaterial(s);
-                    Mesh.ArrayFormat fmt = default;
                     if (arrays == null || arrays.Count <= (int)Mesh.ArrayType.Vertex) continue;
                     var verts = GetVector3Array(arrays[(int)Mesh.ArrayType.Vertex]);
                     if (verts == null || verts.Length == 0) continue;
 
-                    if (arrays.Count > (int)Mesh.ArrayType.Bones && arrays[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil)
-                    {
-                        var bArr = arrays[(int)Mesh.ArrayType.Bones].AsInt32Array();
-                        if (bArr != null && bArr.Length == verts.Length * 8)
-                            fmt |= Mesh.ArrayFormat.FlagUse8BoneWeights;
-                    }
+                    Mesh.ArrayFormat fmt = SanitizeSurfaceArraysForRebuild(arrays);
 
                     if (surfMasks[s] != null && surfMasks[s].Count > 0)
                     {

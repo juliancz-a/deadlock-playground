@@ -45,17 +45,19 @@ namespace DeadlockPlayground.UI
         private StandardMaterial3D _meshCutGhostMat;
         private StandardMaterial3D _meshCutXRayTargetMat;
 
-        // Floating Viewport Cut HUD controls
+        // Floating Viewport Cut HUD controls (unified 3-zone Blender-clean layout matching Sculpt & Edit)
         private PanelContainer _meshCutViewportHud;
+        private PanelContainer _meshCutLeftRailHud;
+        private PanelContainer _meshCutBottomPillHud;
         private Label _lblCutTargetTitle;
         private Label _lblCutStats;
         private readonly Button[] _cutToolButtons = new Button[5];
         private Button _btnCutModeCut;
         private Button _btnCutModeRestore;
-        private CheckBox _chkCutThrough;
-        private CheckBox _chkCutXRay;
-        private CheckBox _chkCutMirrorX;
-        private CheckBox _chkCutShowGhost;
+        private Button _chkCutThrough;
+        private Button _chkCutXRay;
+        private Button _chkCutMirrorX;
+        private Button _chkCutShowGhost;
         private Button _btnCutShowOthers;
         private Button _btnCutGhostOthers;
         private HBoxContainer _boxCutBrushRow;
@@ -79,6 +81,20 @@ namespace DeadlockPlayground.UI
 
         private bool IsMeshCutActive() => _isMeshCutModeActive && _activeCutSession != null;
 
+        private void SwitchFromMeshCutToSculptOrEdit(bool faceEdit)
+        {
+            if (!IsMeshCutActive()) return;
+            bool isVanilla = _activeCutSession.IsOriginalHeroMesh;
+            string targetKey = _activeCutSession.SurfaceKey ?? "";
+            if (!isVanilla)
+            {
+                int sep = targetKey.IndexOf(CustomModelAutoRigger.SurfaceKeepSeparator, StringComparison.Ordinal);
+                if (sep > 0) targetKey = targetKey[..sep];
+            }
+            ExitMeshCutMode();
+            EnterImportedSculptModeForMesh(targetKey, isVanillaTarget: isVanilla, startInFaceEdit: faceEdit);
+        }
+
         private static Dictionary<string, int[]> CloneCutMasks(Dictionary<string, int[]> src)
         {
             if (src == null || src.Count == 0) return null;
@@ -91,6 +107,13 @@ namespace DeadlockPlayground.UI
             return copy.Count > 0 ? copy : null;
         }
 
+        private void SetMeshCutHudVisible(bool visible)
+        {
+            if (_meshCutViewportHud != null) _meshCutViewportHud.Visible = visible;
+            if (_meshCutLeftRailHud != null) _meshCutLeftRailHud.Visible = visible;
+            if (_meshCutBottomPillHud != null) _meshCutBottomPillHud.Visible = visible;
+        }
+
         private void BuildMeshCutViewportHud(Control viewportPanel)
         {
             if (viewportPanel == null) return;
@@ -99,184 +122,83 @@ namespace DeadlockPlayground.UI
             _meshCutOverlay2D = new MeshCutOverlay2D { Name = "MeshCutOverlay2D" };
             viewportPanel.AddChild(_meshCutOverlay2D);
 
-            var overlayMargin = new MarginContainer
+            // =====================================================================
+            // ZONE 1: SLIM SINGLE-ROW TOP HEADER BAR (matches Sculpt & Edit pixel-for-pixel)
+            // [ Target ] | [Sculpt] [Edit] [Cut] | [Mirror] [Others] [Ghost] | [Undo][Redo] [Reset] [Done]
+            // =====================================================================
+            var topMargin = new MarginContainer
             {
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 SizeFlagsVertical = Control.SizeFlags.ExpandFill,
                 MouseFilter = Control.MouseFilterEnum.Ignore
             };
-            overlayMargin.AddThemeConstantOverride("margin_left", 10);
-            overlayMargin.AddThemeConstantOverride("margin_right", 10);
-            overlayMargin.AddThemeConstantOverride("margin_top", 10);
-            overlayMargin.AddThemeConstantOverride("margin_bottom", 10);
-            viewportPanel.AddChild(overlayMargin);
+            topMargin.AddThemeConstantOverride("margin_left", 10);
+            topMargin.AddThemeConstantOverride("margin_right", 10);
+            topMargin.AddThemeConstantOverride("margin_top", 10);
+            viewportPanel.AddChild(topMargin);
 
-            var hud = new PanelContainer
+            var topPanel = new PanelContainer
             {
                 Visible = false,
-                ThemeTypeVariation = "InspectorSectionPanel",
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
                 SizeFlagsVertical = Control.SizeFlags.ShrinkBegin,
                 MouseFilter = Control.MouseFilterEnum.Stop
             };
-            overlayMargin.AddChild(hud);
-            _meshCutViewportHud = hud;
+            topPanel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            topMargin.AddChild(topPanel);
+            _meshCutViewportHud = topPanel;
 
-            var pad = new MarginContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            pad.AddThemeConstantOverride("margin_left", 8);
-            pad.AddThemeConstantOverride("margin_right", 8);
-            pad.AddThemeConstantOverride("margin_top", 6);
-            pad.AddThemeConstantOverride("margin_bottom", 6);
-            hud.AddChild(pad);
+            var topPad = new MarginContainer();
+            topPad.AddThemeConstantOverride("margin_left", 8);
+            topPad.AddThemeConstantOverride("margin_right", 8);
+            topPad.AddThemeConstantOverride("margin_top", 5);
+            topPad.AddThemeConstantOverride("margin_bottom", 5);
+            topPanel.AddChild(topPad);
 
-            var root = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            root.AddThemeConstantOverride("separation", 5);
-            pad.AddChild(root);
-
-            // Row 1: Title, live triangle counts, Undo/Redo, Reset, Done
-            var row1 = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            row1.AddThemeConstantOverride("separation", 6);
+            var topRow = new HBoxContainer();
+            topRow.AddThemeConstantOverride("separation", 5);
+            topPad.AddChild(topRow);
 
             _lblCutTargetTitle = new Label
             {
-                Text = "Mesh Cut Mode",
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                Text = "Cut Mesh",
+                CustomMinimumSize = new Vector2(110, 0),
                 ClipText = true,
-                TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis
+                TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
             };
-            ImporterStyle.ApplyFontSize(_lblCutTargetTitle, ImporterStyle.FontBody);
+            ImporterStyle.ApplyFontSize(_lblCutTargetTitle, ImporterStyle.FontHint);
             _accentLabels.Add(_lblCutTargetTitle);
-            row1.AddChild(_lblCutTargetTitle);
+            topRow.AddChild(_lblCutTargetTitle);
 
-            _lblCutStats = new Label { Text = "0 / 0 tris" };
-            ImporterStyle.ApplyHintStyle(_lblCutStats, wrap: false);
-            _secondaryLabels.Add(_lblCutStats);
-            row1.AddChild(_lblCutStats);
+            topRow.AddChild(CreateViewportHudSeparator());
 
-            _btnCutUndo = new Button
-            {
-                Text = "Undo",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(54, 26),
-                Disabled = true,
-                TooltipText = "Undo last cut or selection change (Ctrl+Z)"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutUndo, ImporterStyle.FontHint);
-            _btnCutUndo.Pressed += OnMeshCutUndoPressed;
-            row1.AddChild(_btnCutUndo);
+            var btnCutToSculpt = CreateHudIconButton("res://assets/at-icons/brush.svg", "Switch to Sculpt Mode on this mesh", toggle: true, pressed: false, size: 68, iconPx: 14, text: "Sculpt");
+            btnCutToSculpt.Pressed += () => SwitchFromMeshCutToSculptOrEdit(faceEdit: false);
+            topRow.AddChild(btnCutToSculpt);
 
-            _btnCutRedo = new Button
-            {
-                Text = "Redo",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(54, 26),
-                Disabled = true,
-                TooltipText = "Redo last undone action (Ctrl+Y / Ctrl+Shift+Z)"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutRedo, ImporterStyle.FontHint);
-            _btnCutRedo.Pressed += OnMeshCutRedoPressed;
-            row1.AddChild(_btnCutRedo);
+            var btnCutToEdit = CreateHudIconButton("res://assets/at-icons/face.svg", "Switch to Edit Mode (Faces, Extrude, Fill, Flip) on this mesh", toggle: true, pressed: false, size: 58, iconPx: 14, text: "Edit");
+            btnCutToEdit.Pressed += () => SwitchFromMeshCutToSculptOrEdit(faceEdit: true);
+            topRow.AddChild(btnCutToEdit);
 
-            _btnCutResetMesh = new Button
-            {
-                Text = "Reset Mesh",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(82, 26),
-                Disabled = true,
-                TooltipText = "Restore all cut triangles on this mesh back to original (undoable)"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutResetMesh, ImporterStyle.FontHint);
-            _btnCutResetMesh.Pressed += OnMeshCutResetPressed;
-            row1.AddChild(_btnCutResetMesh);
+            var btnCutActiveTab = CreateHudIconButton("res://assets/at-icons/scissors.svg", "Active: Cut Mode", toggle: true, pressed: true, size: 56, iconPx: 14, text: "Cut");
+            ApplyHudSubtleToggleVisual(btnCutActiveTab, true);
+            topRow.AddChild(btnCutActiveTab);
 
-            var btnDone = new Button
-            {
-                Text = "Done",
-                ThemeTypeVariation = "ImporterPrimaryButton",
-                CustomMinimumSize = new Vector2(68, 26),
-                TooltipText = "Exit Mesh Cut Mode and keep your changes (Esc)"
-            };
-            ImporterStyle.ApplyFontSize(btnDone, ImporterStyle.FontHint);
-            btnDone.Pressed += ExitMeshCutMode;
-            row1.AddChild(btnDone);
-            root.AddChild(row1);
+            topRow.AddChild(CreateViewportHudSeparator());
 
-            // Row 2: Tool selector + Select/Restore mode + Reference overlay mode
-            var row2 = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            row2.AddThemeConstantOverride("h_separation", 6);
-            row2.AddThemeConstantOverride("v_separation", 4);
+            _chkCutMirrorX = CreateHudIconButton("res://assets/at-icons/mirror_horizontally.svg", "Mirror X (M) — symmetrically mirror selections across left/right", toggle: true, pressed: _cutMirrorX);
+            _chkCutMirrorX.Toggled += (on) => { _cutMirrorX = on; ApplyHudSubtleToggleVisual(_chkCutMirrorX, on); };
+            topRow.AddChild(_chkCutMirrorX);
 
-            (string Label, string Tip, string Icon, MeshCutTool Tool)[] toolDefs =
-            {
-                ("Lasso (L)", "Draw a freehand 2D lasso polygon to select triangles (Shift: +Add, Alt: -Sub)", "res://assets/at-icons/lasso.svg", MeshCutTool.Lasso),
-                ("Box (B)", "Drag a 2D marquee box to select triangles (Shift: +Add, Alt: -Sub)", "res://assets/at-icons/selection_square.svg", MeshCutTool.Box),
-                ("Brush (P)", "Paint-select triangles directly in 3D ([ / ] to resize, Alt to erase selection)", "res://assets/at-icons/mesh_select.svg", MeshCutTool.Brush),
-                ("Island (I)", "Click any triangle to select its entire connected mesh island", "res://assets/at-icons/mesh_polygon.svg", MeshCutTool.Island),
-                ("Bone (K)", "Select all triangles weighted to a skeleton bone (great for isolating hands/limbs!)", "res://assets/at-icons/person_body.svg", MeshCutTool.BoneRegion)
-            };
-
-            for (int i = 0; i < toolDefs.Length; i++)
-            {
-                var def = toolDefs[i];
-                var tb = new Button
-                {
-                    Text = def.Label,
-                    ToggleMode = true,
-                    ButtonPressed = def.Tool == _activeCutTool,
-                    ThemeTypeVariation = "ToolbarButton",
-                    CustomMinimumSize = new Vector2(72, 26),
-                    TooltipText = def.Tip
-                };
-                SetButtonIcon(tb, def.Icon, 14);
-                ImporterStyle.ApplyFontSize(tb, ImporterStyle.FontHint);
-                MeshCutTool capturedTool = def.Tool;
-                tb.Pressed += () => SetActiveMeshCutTool(capturedTool);
-                _cutToolButtons[i] = tb;
-                row2.AddChild(tb);
-            }
-
-            _btnCutModeCut = new Button
-            {
-                Text = "Cut Mode",
-                ToggleMode = true,
-                ButtonPressed = true,
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(74, 26),
-                TooltipText = "Select visible triangles to cut away or isolate"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutModeCut, ImporterStyle.FontHint);
-            _btnCutModeCut.Pressed += () => SetMeshCutRestoreMode(false);
-            row2.AddChild(_btnCutModeCut);
-
-            _btnCutModeRestore = new Button
-            {
-                Text = "Restore",
-                ToggleMode = true,
-                ButtonPressed = false,
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(68, 26),
-                TooltipText = "Select previously cut (red ghost) triangles to restore them"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutModeRestore, ImporterStyle.FontHint);
-            _btnCutModeRestore.Pressed += () => SetMeshCutRestoreMode(true);
-            row2.AddChild(_btnCutModeRestore);
-
-            _btnCutShowOthers = new Button
-            {
-                Text = "Show Other Meshes",
-                ToggleMode = true,
-                ButtonPressed = false,
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(126, 26),
-                TooltipText = "Show/hide all other hero & accessory meshes (hidden by default for unobstructed cutting)"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutShowOthers, ImporterStyle.FontHint);
+            _btnCutShowOthers = CreateHudIconButton("res://assets/at-icons/eye.svg", "Show/hide other hero & accessory meshes (hidden by default for unobstructed cutting)", toggle: true, pressed: false);
             _btnCutShowOthers.Toggled += (showOthers) =>
             {
                 if (!showOthers)
                 {
                     _activeCutRefMode = MeshCutReferenceMode.IsolateTarget;
                     _btnCutGhostOthers?.SetPressedNoSignal(false);
+                    ApplyHudSubtleToggleVisual(_btnCutGhostOthers, false);
                 }
                 else
                 {
@@ -285,47 +207,179 @@ namespace DeadlockPlayground.UI
                         : MeshCutReferenceMode.FitCheck;
                 }
                 if (_btnCutGhostOthers != null) _btnCutGhostOthers.Disabled = !showOthers;
+                ApplyHudSubtleToggleVisual(_btnCutShowOthers, showOthers);
                 ApplyMeshCutReferenceContext();
             };
-            row2.AddChild(_btnCutShowOthers);
+            topRow.AddChild(_btnCutShowOthers);
 
-            _btnCutGhostOthers = new Button
-            {
-                Text = "Ghost Others",
-                ToggleMode = true,
-                ButtonPressed = false,
-                Disabled = true,
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(92, 26),
-                TooltipText = "Render other meshes semi-transparent so you can check accessory fit without blocking clicks"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutGhostOthers, ImporterStyle.FontHint);
+            _btnCutGhostOthers = CreateHudIconButton("res://assets/at-icons/ghost.svg", "Ghost other meshes semi-transparent (requires Show Other Meshes)", toggle: true, pressed: false);
+            _btnCutGhostOthers.Disabled = true;
             _btnCutGhostOthers.Toggled += (ghost) =>
             {
                 if (!(_btnCutShowOthers?.ButtonPressed ?? false)) return;
                 _activeCutRefMode = ghost ? MeshCutReferenceMode.GhostOthers : MeshCutReferenceMode.FitCheck;
+                ApplyHudSubtleToggleVisual(_btnCutGhostOthers, ghost);
                 ApplyMeshCutReferenceContext();
             };
-            row2.AddChild(_btnCutGhostOthers);
-            root.AddChild(row2);
+            topRow.AddChild(_btnCutGhostOthers);
 
-            // Row 3: Tool-specific Brush / Bone options (shown conditionally)
-            _boxCutBrushRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, Visible = false };
-            _boxCutBrushRow.AddThemeConstantOverride("separation", 8);
-            var lblBR = new Label { Text = "Brush Radius:" };
+            topRow.AddChild(CreateViewportHudSeparator());
+
+            _btnCutUndo = CreateHudIconButton("res://assets/at-icons/undo.svg", "Undo last cut or selection change (Ctrl+Z)");
+            _btnCutUndo.Disabled = true;
+            _btnCutUndo.Pressed += OnMeshCutUndoPressed;
+            topRow.AddChild(_btnCutUndo);
+
+            _btnCutRedo = CreateHudIconButton("res://assets/at-icons/redo.svg", "Redo last undone action (Ctrl+Y / Ctrl+Shift+Z)");
+            _btnCutRedo.Disabled = true;
+            _btnCutRedo.Pressed += OnMeshCutRedoPressed;
+            topRow.AddChild(_btnCutRedo);
+
+            _btnCutResetMesh = CreateHudIconButton("res://assets/at-icons/arrow_counterclockwise.svg", "Restore all cut triangles on this mesh back to original (undoable)");
+            _btnCutResetMesh.Disabled = true;
+            _btnCutResetMesh.Pressed += OnMeshCutResetPressed;
+            topRow.AddChild(_btnCutResetMesh);
+
+            var btnDone = CreateHudIconButton("res://assets/at-icons/checkmark.svg", "Exit Mesh Cut Mode and keep your changes (Esc)", size: 66, iconPx: 14, text: "Done", variation: "ImporterPrimaryButton");
+            btnDone.Pressed += ExitMeshCutMode;
+            topRow.AddChild(btnDone);
+
+            // =====================================================================
+            // ZONE 2: LEFT VERTICAL BLENDER-STYLE ICON TOOL RAIL
+            // =====================================================================
+            var leftMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Ignore
+            };
+            leftMargin.AddThemeConstantOverride("margin_left", 10);
+            leftMargin.AddThemeConstantOverride("margin_top", 52);
+            leftMargin.AddThemeConstantOverride("margin_bottom", 56);
+            viewportPanel.AddChild(leftMargin);
+
+            var railPanel = new PanelContainer
+            {
+                Visible = false,
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkBegin,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                MouseFilter = Control.MouseFilterEnum.Stop
+            };
+            railPanel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            leftMargin.AddChild(railPanel);
+            _meshCutLeftRailHud = railPanel;
+
+            var railPad = new MarginContainer();
+            railPad.AddThemeConstantOverride("margin_left", 5);
+            railPad.AddThemeConstantOverride("margin_right", 5);
+            railPad.AddThemeConstantOverride("margin_top", 6);
+            railPad.AddThemeConstantOverride("margin_bottom", 6);
+            railPanel.AddChild(railPad);
+
+            var railRoot = new VBoxContainer();
+            railRoot.AddThemeConstantOverride("separation", 4);
+            railPad.AddChild(railRoot);
+
+            (string Tip, string Icon, MeshCutTool Tool)[] toolDefs =
+            {
+                ("Lasso Select (L) — freehand 2D polygon (Shift: +Add, Alt: -Sub)", "res://assets/at-icons/lasso.svg", MeshCutTool.Lasso),
+                ("Box Select (B) — drag 2D marquee box (Shift: +Add, Alt: -Sub)", "res://assets/at-icons/selection_square.svg", MeshCutTool.Box),
+                ("Brush Select (P) — paint-select triangles in 3D ([ / ] resizes, Alt: -Sub)", "res://assets/at-icons/selection_circle.svg", MeshCutTool.Brush),
+                ("Island Select (I) — click any triangle to select its connected island", "res://assets/at-icons/mesh_polygon.svg", MeshCutTool.Island),
+                ("Bone Region Select (K) — select triangles weighted to a skeleton bone", "res://assets/at-icons/bone.svg", MeshCutTool.BoneRegion)
+            };
+
+            for (int i = 0; i < toolDefs.Length; i++)
+            {
+                var def = toolDefs[i];
+                var tb = CreateHudIconButton(def.Icon, def.Tip, toggle: true, pressed: def.Tool == _activeCutTool, size: 32, iconPx: 17);
+                MeshCutTool capturedTool = def.Tool;
+                tb.Pressed += () => SetActiveMeshCutTool(capturedTool);
+                _cutToolButtons[i] = tb;
+                railRoot.AddChild(tb);
+            }
+
+            railRoot.AddChild(new HSeparator());
+
+            _btnCutModeCut = CreateHudIconButton("res://assets/at-icons/scissors.svg", "Cut Mode — select visible triangles to cut away or isolate", toggle: true, pressed: true, size: 32, iconPx: 17);
+            _btnCutModeCut.Pressed += () => SetMeshCutRestoreMode(false);
+            railRoot.AddChild(_btnCutModeCut);
+
+            _btnCutModeRestore = CreateHudIconButton("res://assets/at-icons/arrow_counterclockwise.svg", "Restore Mode — select previously cut (red ghost) triangles to bring them back", toggle: true, pressed: false, size: 32, iconPx: 17);
+            _btnCutModeRestore.Pressed += () => SetMeshCutRestoreMode(true);
+            railRoot.AddChild(_btnCutModeRestore);
+
+            railRoot.AddChild(new HSeparator());
+
+            _btnCutSelected = CreateHudIconButton("res://assets/at-icons/trash_can.svg", "Cut Selected Triangles (Del / X) — non-destructive, undoable", size: 32, iconPx: 17);
+            _btnCutSelected.Disabled = true;
+            _btnCutSelected.AddThemeColorOverride("icon_normal_color", new Color(1.0f, 0.48f, 0.46f));
+            _btnCutSelected.Pressed += OnMeshCutDeleteSelectedPressed;
+            railRoot.AddChild(_btnCutSelected);
+
+            _btnCutKeepOnly = CreateHudIconButton("res://assets/at-icons/checkmark.svg", "Keep Only Selected (Shift+X) — cut everything else away", size: 32, iconPx: 17);
+            _btnCutKeepOnly.Disabled = true;
+            _btnCutKeepOnly.AddThemeColorOverride("icon_normal_color", new Color(0.42f, 0.92f, 0.60f));
+            _btnCutKeepOnly.Pressed += OnMeshCutKeepOnlySelectedPressed;
+            railRoot.AddChild(_btnCutKeepOnly);
+
+            _btnCutRestoreSelected = CreateHudIconButton("res://assets/at-icons/plus_sign_in_square.svg", "Restore Selected Cut Triangles (Del / Enter)", size: 32, iconPx: 17);
+            _btnCutRestoreSelected.Visible = false;
+            _btnCutRestoreSelected.Disabled = true;
+            _btnCutRestoreSelected.AddThemeColorOverride("icon_normal_color", new Color(0.32f, 0.90f, 0.98f));
+            _btnCutRestoreSelected.Pressed += OnMeshCutRestoreSelectedPressed;
+            railRoot.AddChild(_btnCutRestoreSelected);
+
+            // =====================================================================
+            // ZONE 3: SINGLE-LINE CONTEXTUAL BOTTOM OPTIONS PILL
+            // =====================================================================
+            var bottomMargin = new MarginContainer
+            {
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                SizeFlagsVertical = Control.SizeFlags.ExpandFill,
+                MouseFilter = Control.MouseFilterEnum.Ignore
+            };
+            bottomMargin.AddThemeConstantOverride("margin_left", 10);
+            bottomMargin.AddThemeConstantOverride("margin_right", 10);
+            bottomMargin.AddThemeConstantOverride("margin_bottom", 12);
+            viewportPanel.AddChild(bottomMargin);
+
+            var bottomPanel = new PanelContainer
+            {
+                Visible = false,
+                SizeFlagsHorizontal = Control.SizeFlags.ShrinkCenter,
+                SizeFlagsVertical = Control.SizeFlags.ShrinkEnd,
+                MouseFilter = Control.MouseFilterEnum.Stop
+            };
+            bottomPanel.AddThemeStyleboxOverride("panel", GetHudFloatingPanelStyle());
+            bottomMargin.AddChild(bottomPanel);
+            _meshCutBottomPillHud = bottomPanel;
+
+            var bottomPad = new MarginContainer();
+            bottomPad.AddThemeConstantOverride("margin_left", 10);
+            bottomPad.AddThemeConstantOverride("margin_right", 10);
+            bottomPad.AddThemeConstantOverride("margin_top", 5);
+            bottomPad.AddThemeConstantOverride("margin_bottom", 5);
+            bottomPanel.AddChild(bottomPad);
+
+            var bottomStack = new VBoxContainer();
+            bottomStack.AddThemeConstantOverride("separation", 5);
+            bottomPad.AddChild(bottomStack);
+
+            // Tool-specific conditional Brush / Bone rows (appear above main pill only when Brush or Bone is active)
+            _boxCutBrushRow = new HBoxContainer { Visible = false };
+            _boxCutBrushRow.AddThemeConstantOverride("separation", 6);
+            var lblBR = new Label { Text = "Brush Size", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(lblBR, wrap: false);
             _boxCutBrushRow.AddChild(lblBR);
             _sliderCutBrushRadius = new HSlider
             {
-                MinValue = 0.01,
-                MaxValue = 0.25,
-                Step = 0.005,
-                Value = _cutBrushRadius,
-                CustomMinimumSize = new Vector2(140, 20),
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter
+                MinValue = 0.01, MaxValue = 0.25, Step = 0.005, Value = _cutBrushRadius,
+                CustomMinimumSize = new Vector2(130, 20),
+                SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                FocusMode = Control.FocusModeEnum.None
             };
-            _lblCutBrushRadiusVal = new Label { Text = $"{_cutBrushRadius:F2}m", CustomMinimumSize = new Vector2(46, 0) };
+            _lblCutBrushRadiusVal = new Label { Text = $"{_cutBrushRadius:F2}m", CustomMinimumSize = new Vector2(44, 0), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(_lblCutBrushRadiusVal, wrap: false);
             _sliderCutBrushRadius.ValueChanged += (v) =>
             {
@@ -334,173 +388,79 @@ namespace DeadlockPlayground.UI
             };
             _boxCutBrushRow.AddChild(_sliderCutBrushRadius);
             _boxCutBrushRow.AddChild(_lblCutBrushRadiusVal);
-            root.AddChild(_boxCutBrushRow);
+            bottomStack.AddChild(_boxCutBrushRow);
 
-            _boxCutBoneRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, Visible = false };
+            _boxCutBoneRow = new HBoxContainer { Visible = false };
             _boxCutBoneRow.AddThemeConstantOverride("separation", 6);
-            var lblBone = new Label { Text = "Bone:" };
+            var lblBone = new Label { Text = "Bone", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
             ImporterStyle.ApplyHintStyle(lblBone, wrap: false);
             _boxCutBoneRow.AddChild(lblBone);
             _optCutBonePicker = new OptionButton
             {
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 CustomMinimumSize = new Vector2(150, 26),
+                FocusMode = Control.FocusModeEnum.None,
                 TooltipText = "Pick a bone to select all triangles influenced by it (or click directly on the mesh in 3D)"
             };
-            ConfigureOptionButton(_optCutBonePicker);
+            ConfigureOptionButton(_optCutBonePicker, 150);
             _boxCutBoneRow.AddChild(_optCutBonePicker);
 
             _chkCutBoneChildren = new CheckBox
             {
-                Text = "Include Child Bones",
+                Text = "+Children",
                 ButtonPressed = _cutBoneIncludeChildren,
-                TooltipText = "Also include all descendant bones (e.g. picking hand_L selects all 5 fingers too!)"
+                FocusMode = Control.FocusModeEnum.None,
+                TooltipText = "Also include all descendant bones (e.g. picking hand_L selects all 5 fingers too)"
             };
             ImporterStyle.ApplyFontSize(_chkCutBoneChildren, ImporterStyle.FontHint);
             _chkCutBoneChildren.Toggled += (on) => _cutBoneIncludeChildren = on;
             _boxCutBoneRow.AddChild(_chkCutBoneChildren);
 
-            _btnCutSelectBoneApply = new Button
-            {
-                Text = "Select Bone Region",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(128, 26),
-                TooltipText = "Select all triangles weighted to the chosen bone (Shift+Click to add, Alt+Click to subtract)"
-            };
-            ImporterStyle.ApplyFontSize(_btnCutSelectBoneApply, ImporterStyle.FontHint);
+            _btnCutSelectBoneApply = CreateViewportHudButton("Select", 56, 24, tip: "Select all triangles weighted to the chosen bone");
             _btnCutSelectBoneApply.Pressed += OnMeshCutSelectChosenBonePressed;
             _boxCutBoneRow.AddChild(_btnCutSelectBoneApply);
-            root.AddChild(_boxCutBoneRow);
+            bottomStack.AddChild(_boxCutBoneRow);
 
-            // Row 4: Modifiers + Selection helpers + Cut / Keep Only / Restore actions
-            var row4 = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            row4.AddThemeConstantOverride("h_separation", 6);
-            row4.AddThemeConstantOverride("v_separation", 4);
+            // Main single-line bottom pill: modifiers + selection helpers + live tri stats
+            var mainPillRow = new HBoxContainer();
+            mainPillRow.AddThemeConstantOverride("separation", 5);
+            bottomStack.AddChild(mainPillRow);
 
-            _chkCutThrough = new CheckBox
-            {
-                Text = "Cut Through (T)",
-                ButtonPressed = _cutThroughEnabled,
-                TooltipText = "Select & cut all the way through front, interior, and back faces simultaneously (uncheck for Front Surface Only)"
-            };
-            ImporterStyle.ApplyFontSize(_chkCutThrough, ImporterStyle.FontHint);
-            _chkCutThrough.Toggled += (on) =>
-            {
-                _cutThroughEnabled = on;
-                RefreshMeshCutOverlays3D();
-            };
-            row4.AddChild(_chkCutThrough);
+            _chkCutThrough = CreateHudIconButton("res://assets/at-icons/box_wireframe.svg", "Cut Through (T) — select front & back faces simultaneously", toggle: true, pressed: _cutThroughEnabled, size: 28, iconPx: 15);
+            _chkCutThrough.Toggled += (on) => { _cutThroughEnabled = on; ApplyHudSubtleToggleVisual(_chkCutThrough, on); RefreshMeshCutOverlays3D(); };
+            mainPillRow.AddChild(_chkCutThrough);
 
-            _chkCutXRay = new CheckBox
-            {
-                Text = "X-Ray View (Z)",
-                ButtonPressed = _cutXRayEnabled,
-                TooltipText = "Make the mesh semi-transparent with see-through highlights so you can inspect back/interior faces"
-            };
-            ImporterStyle.ApplyFontSize(_chkCutXRay, ImporterStyle.FontHint);
-            _chkCutXRay.Toggled += (on) =>
-            {
-                _cutXRayEnabled = on;
-                ApplyMeshCutReferenceContext();
-                RefreshMeshCutOverlays3D();
-            };
-            row4.AddChild(_chkCutXRay);
+            _chkCutXRay = CreateHudIconButton("res://assets/at-icons/eye.svg", "X-Ray View (Z) — semi-transparent mesh with see-through highlights", toggle: true, pressed: _cutXRayEnabled, size: 28, iconPx: 15);
+            _chkCutXRay.Toggled += (on) => { _cutXRayEnabled = on; ApplyHudSubtleToggleVisual(_chkCutXRay, on); ApplyMeshCutReferenceContext(); RefreshMeshCutOverlays3D(); };
+            mainPillRow.AddChild(_chkCutXRay);
 
-            _chkCutMirrorX = new CheckBox
-            {
-                Text = "Mirror X (M)",
-                ButtonPressed = _cutMirrorX,
-                TooltipText = "Symmetrically mirror selections across left/right (works for Lasso, Box, Brush, Island, and Bone!)"
-            };
-            ImporterStyle.ApplyFontSize(_chkCutMirrorX, ImporterStyle.FontHint);
-            _chkCutMirrorX.Toggled += (on) => _cutMirrorX = on;
-            row4.AddChild(_chkCutMirrorX);
+            _chkCutShowGhost = CreateHudIconButton("res://assets/at-icons/ghost.svg", "Show Cut Ghost — display already-cut triangles as a faint red ghost", toggle: true, pressed: _cutShowGhost, size: 28, iconPx: 15);
+            _chkCutShowGhost.Toggled += (on) => { _cutShowGhost = on; ApplyHudSubtleToggleVisual(_chkCutShowGhost, on); RefreshMeshCutOverlays3D(); };
+            mainPillRow.AddChild(_chkCutShowGhost);
 
-            _chkCutShowGhost = new CheckBox
-            {
-                Text = "Show Cut Ghost",
-                ButtonPressed = _cutShowGhost,
-                TooltipText = "Show already-cut triangles as a faint red translucent ghost"
-            };
-            ImporterStyle.ApplyFontSize(_chkCutShowGhost, ImporterStyle.FontHint);
-            _chkCutShowGhost.Toggled += (on) =>
-            {
-                _cutShowGhost = on;
-                RefreshMeshCutOverlays3D();
-            };
-            row4.AddChild(_chkCutShowGhost);
+            mainPillRow.AddChild(CreateViewportHudSeparator());
 
-            _btnCutGrow = new Button { Text = "Grow +", ThemeTypeVariation = "ToolbarButton", CustomMinimumSize = new Vector2(58, 26), TooltipText = "Expand selection by 1 face ring (+)" };
-            ImporterStyle.ApplyFontSize(_btnCutGrow, ImporterStyle.FontHint);
+            _btnCutGrow = CreateHudIconButton("res://assets/at-icons/plus_sign_in_square.svg", "Grow selection (+)", size: 28, iconPx: 15);
             _btnCutGrow.Pressed += OnMeshCutGrowPressed;
-            row4.AddChild(_btnCutGrow);
+            mainPillRow.AddChild(_btnCutGrow);
 
-            _btnCutShrink = new Button { Text = "Shrink -", ThemeTypeVariation = "ToolbarButton", CustomMinimumSize = new Vector2(62, 26), TooltipText = "Shrink selection by 1 face ring (-)" };
-            ImporterStyle.ApplyFontSize(_btnCutShrink, ImporterStyle.FontHint);
+            _btnCutShrink = CreateHudIconButton("res://assets/at-icons/dash_in_square.svg", "Shrink selection (-)", size: 28, iconPx: 15);
             _btnCutShrink.Pressed += OnMeshCutShrinkPressed;
-            row4.AddChild(_btnCutShrink);
+            mainPillRow.AddChild(_btnCutShrink);
 
-            _btnCutInvert = new Button { Text = "Invert", ThemeTypeVariation = "ToolbarButton", CustomMinimumSize = new Vector2(52, 26), TooltipText = "Invert current selection (Ctrl+I)" };
-            ImporterStyle.ApplyFontSize(_btnCutInvert, ImporterStyle.FontHint);
+            _btnCutInvert = CreateHudIconButton("res://assets/at-icons/reverse.svg", "Invert selection (Ctrl+I)", size: 28, iconPx: 15);
             _btnCutInvert.Pressed += OnMeshCutInvertPressed;
-            row4.AddChild(_btnCutInvert);
+            mainPillRow.AddChild(_btnCutInvert);
 
-            _btnCutClearSel = new Button { Text = "Clear", ThemeTypeVariation = "ToolbarButton", CustomMinimumSize = new Vector2(48, 26), TooltipText = "Clear current selection (Ctrl+D)" };
-            ImporterStyle.ApplyFontSize(_btnCutClearSel, ImporterStyle.FontHint);
+            _btnCutClearSel = CreateHudIconButton("res://assets/at-icons/cross.svg", "Clear selection (Ctrl+D)", size: 28, iconPx: 14);
             _btnCutClearSel.Pressed += OnMeshCutClearSelectionPressed;
-            row4.AddChild(_btnCutClearSel);
+            mainPillRow.AddChild(_btnCutClearSel);
 
-            _btnCutSelected = new Button
-            {
-                Text = "Cut Selected (Del)",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(118, 26),
-                Disabled = true,
-                TooltipText = "Remove all currently selected triangles (non-destructive, undoable)"
-            };
-            _btnCutSelected.AddThemeColorOverride("font_color", new Color(1.0f, 0.48f, 0.46f));
-            ImporterStyle.ApplyFontSize(_btnCutSelected, ImporterStyle.FontHint);
-            _btnCutSelected.Pressed += OnMeshCutDeleteSelectedPressed;
-            row4.AddChild(_btnCutSelected);
+            mainPillRow.AddChild(CreateViewportHudSeparator());
 
-            _btnCutKeepOnly = new Button
-            {
-                Text = "Keep Only Selected",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(126, 26),
-                Disabled = true,
-                TooltipText = "Keep ONLY the selected triangles and cut everything else away (Shift+X)"
-            };
-            _btnCutKeepOnly.AddThemeColorOverride("font_color", new Color(0.42f, 0.92f, 0.60f));
-            ImporterStyle.ApplyFontSize(_btnCutKeepOnly, ImporterStyle.FontHint);
-            _btnCutKeepOnly.Pressed += OnMeshCutKeepOnlySelectedPressed;
-            row4.AddChild(_btnCutKeepOnly);
-
-            _btnCutRestoreSelected = new Button
-            {
-                Text = "Restore Selected",
-                ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(114, 26),
-                Visible = false,
-                Disabled = true,
-                TooltipText = "Bring back the selected cut triangles (Del / Enter)"
-            };
-            _btnCutRestoreSelected.AddThemeColorOverride("font_color", new Color(0.32f, 0.90f, 0.98f));
-            ImporterStyle.ApplyFontSize(_btnCutRestoreSelected, ImporterStyle.FontHint);
-            _btnCutRestoreSelected.Pressed += OnMeshCutRestoreSelectedPressed;
-            row4.AddChild(_btnCutRestoreSelected);
-            root.AddChild(row4);
-
-            // Row 5: Compact ergonomics hint
-            var lblHint = new Label
-            {
-                Text = "LMB: Select · Shift: +Add · Alt: -Sub · RMB / MMB: Orbit (Shift: Pan) · Wheel: Zoom",
-                ClipText = true,
-                TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis
-            };
-            ImporterStyle.ApplyHintStyle(lblHint, wrap: false);
-            _secondaryLabels.Add(lblHint);
-            root.AddChild(lblHint);
+            _lblCutStats = new Label { Text = "0 / 0 tris", SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+            ImporterStyle.ApplyHintStyle(_lblCutStats, wrap: false);
+            _secondaryLabels.Add(_lblCutStats);
+            mainPillRow.AddChild(_lblCutStats);
         }
 
         // =========================================================================
@@ -707,7 +667,7 @@ namespace DeadlockPlayground.UI
             ApplyMeshCutReferenceContext();
             RefreshMeshCutOverlays3D();
 
-            if (_meshCutViewportHud != null) _meshCutViewportHud.Visible = true;
+            SetMeshCutHudVisible(true);
             SetBottomStatus($"Mesh Cut Mode: '{displayName}' ({session.TriCount:N0} tris). Drag to select, Delete to cut, or use Bone + Keep Only.", StatusTone.Info);
         }
 
@@ -723,7 +683,7 @@ namespace DeadlockPlayground.UI
             UpdateBrushRingVisual(Vector3.Zero, Vector3.Up, 0.05f, false);
 
             DestroyMeshCutOverlays3D();
-            if (_meshCutViewportHud != null) _meshCutViewportHud.Visible = false;
+            SetMeshCutHudVisible(false);
 
             _activeCutSession = null;
             _meshCutHistory.Clear();
@@ -1022,14 +982,24 @@ namespace DeadlockPlayground.UI
                 _lblCutStats.Text = $"{kept:N0} / {s.TriCount:N0} kept · {s.CutTriangles.Count:N0} cut · {s.SelectedTriangles.Count:N0} sel";
 
             for (int i = 0; i < _cutToolButtons.Length; i++)
-                _cutToolButtons[i]?.SetPressedNoSignal(i == (int)_activeCutTool);
+            {
+                bool active = i == (int)_activeCutTool;
+                _cutToolButtons[i]?.SetPressedNoSignal(active);
+                ApplyHudSubtleToggleVisual(_cutToolButtons[i], active);
+            }
 
             _btnCutModeCut?.SetPressedNoSignal(!_cutRestoreMode);
+            ApplyHudSubtleToggleVisual(_btnCutModeCut, !_cutRestoreMode);
             _btnCutModeRestore?.SetPressedNoSignal(_cutRestoreMode);
+            ApplyHudSubtleToggleVisual(_btnCutModeRestore, _cutRestoreMode);
             _chkCutThrough?.SetPressedNoSignal(_cutThroughEnabled);
+            ApplyHudSubtleToggleVisual(_chkCutThrough, _cutThroughEnabled);
             _chkCutXRay?.SetPressedNoSignal(_cutXRayEnabled);
+            ApplyHudSubtleToggleVisual(_chkCutXRay, _cutXRayEnabled);
             _chkCutMirrorX?.SetPressedNoSignal(_cutMirrorX);
+            ApplyHudSubtleToggleVisual(_chkCutMirrorX, _cutMirrorX);
             _chkCutShowGhost?.SetPressedNoSignal(_cutShowGhost);
+            ApplyHudSubtleToggleVisual(_chkCutShowGhost, _cutShowGhost);
 
             if (_boxCutBrushRow != null) _boxCutBrushRow.Visible = _activeCutTool == MeshCutTool.Brush;
             if (_boxCutBoneRow != null) _boxCutBoneRow.Visible = _activeCutTool == MeshCutTool.BoneRegion;
