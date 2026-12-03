@@ -117,9 +117,10 @@ public partial class PaintTabUI : VBoxContainer
     private bool _useBindPoseInPaint = false;
     private Texture2D _iconPencil;
 
-    // Project Save / Load (.dptex)
+    // Project Save / Load (.dpp)
     private Button _btnSaveProject;
     private Button _btnLoadProject;
+    private CheckBox _chkBundleExternalMod;
     private FileDialog _saveProjectDialog;
     private FileDialog _loadProjectDialog;
     private ConfirmationDialog _confirmHeroMismatchDialog;
@@ -318,6 +319,24 @@ public partial class PaintTabUI : VBoxContainer
         _lblActiveMesh = GetNodeOrNull<Label>("HeaderCard/VBox/ActiveMeshLabel");
 
         var headerVBox = GetNodeOrNull<VBoxContainer>("HeaderCard/VBox");
+        if (headerVBox != null && _chkBundleExternalMod == null)
+        {
+            _chkBundleExternalMod = new CheckBox
+            {
+                Name = "ChkBundleExternalMod",
+                Text = "Bundle external mod (.vpk) in .dpp",
+                ButtonPressed = false,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                TooltipText = "Embeds the loaded external mod .vpk inside the saved .dpp project so it loads identically on any PC (increases .dpp file size)."
+            };
+            headerVBox.AddChild(_chkBundleExternalMod);
+            var hboxProject = headerVBox.GetNodeOrNull<Node>("HBoxProject");
+            if (hboxProject != null)
+            {
+                headerVBox.MoveChild(_chkBundleExternalMod, hboxProject.GetIndex() + 1);
+            }
+        }
         if (headerVBox != null && _btnPaintPoseToggle == null)
         {
             var poseRow = new HBoxContainer { Name = "HBoxPaintPose", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -446,11 +465,25 @@ public partial class PaintTabUI : VBoxContainer
                 }
 
                 FlushActiveChangesToWorkspace(true);
-                bool ok = ModWorkspaceSession.Instance.PackageProject(path);
+                bool bundleExternalMod = _chkBundleExternalMod?.ButtonPressed == true;
+                if (bundleExternalMod)
+                {
+                    var vpkLoader = GetVpkLoader();
+                    string activeAddon = vpkLoader?.ActiveAddonVpkPath;
+                    string activeHero = !string.IsNullOrEmpty(_currentHeroId)
+                        ? _currentHeroId
+                        : ModWorkspaceSession.Instance.Manifest?.LastActiveHeroId;
+                    if (!string.IsNullOrWhiteSpace(activeHero) && !string.IsNullOrWhiteSpace(activeAddon) && System.IO.File.Exists(activeAddon))
+                    {
+                        ModWorkspaceSession.Instance.RegisterHeroSourceAddonVpk(activeHero, activeHero, activeAddon);
+                    }
+                }
+                bool ok = ModWorkspaceSession.Instance.PackageProject(path, bundleExternalMods: bundleExternalMod);
                 if (ok)
                 {
-                    if (_lblExportStatus != null) _lblExportStatus.Text = $"Saved project: {System.IO.Path.GetFileName(path)}";
-                    _studioUI?.ShowToast($"Project Saved: {System.IO.Path.GetFileName(path)}", path);
+                    string suffix = bundleExternalMod ? " (bundled mod)" : "";
+                    if (_lblExportStatus != null) _lblExportStatus.Text = $"Saved project{suffix}: {System.IO.Path.GetFileName(path)}";
+                    _studioUI?.ShowToast($"Project Saved{suffix}: {System.IO.Path.GetFileName(path)}", path);
                 }
                 else
                 {
@@ -1100,14 +1133,24 @@ public partial class PaintTabUI : VBoxContainer
             var vpkLoader = GetVpkLoader();
             if (vpkLoader != null && !string.IsNullOrEmpty(targetHero))
             {
-                // Restore the project's own source addon VPK ONLY if explicitly saved on this hero entry
-                // (leaving AddonVpkPath empty for standard vanilla-base custom model projects like bajimodel3.dpp).
+                // Restore the project's own source addon VPK (preferring a VPK bundled inside the .dpp if present,
+                // falling back to SourceAddonVpkPath if it exists on disk).
                 if (manifest?.Heroes != null &&
                     manifest.Heroes.TryGetValue(targetHero, out var targetHeroMeta) &&
-                    !string.IsNullOrWhiteSpace(targetHeroMeta?.SourceAddonVpkPath) &&
-                    System.IO.File.Exists(targetHeroMeta.SourceAddonVpkPath))
+                    targetHeroMeta != null)
                 {
-                    vpkLoader.SetActiveAddon(targetHeroMeta.SourceAddonVpkPath);
+                    string resolvedAddonVpk = ModWorkspaceSession.Instance.ResolveSourceAddonVpkPath(targetHeroMeta);
+                    if (!string.IsNullOrWhiteSpace(resolvedAddonVpk))
+                    {
+                        vpkLoader.SetActiveAddon(resolvedAddonVpk);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(targetHeroMeta.SourceAddonVpkPath))
+                    {
+                        GD.PushWarning($"[PaintTabUI] Project references missing external mod VPK '{targetHeroMeta.SourceAddonVpkPath}' (not bundled in .dpp). Falling back to vanilla hero.");
+                        _studioUI?.ShowToast(
+                            "External Mod VPK Missing",
+                            $"Could not find '{System.IO.Path.GetFileName(targetHeroMeta.SourceAddonVpkPath)}'. Loaded vanilla hero instead.");
+                    }
                 }
 
                 var stage = GetOrCreateParticleStage();

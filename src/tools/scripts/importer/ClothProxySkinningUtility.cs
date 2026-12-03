@@ -90,6 +90,7 @@ namespace DeadlockPlayground.Importer
         public static bool ShouldUseLegGoalSkinning(BoneChainDef ch)
         {
             if (ch == null || ch.Simulation != SimulationKind.ProxyCloth) return false;
+            if (ch.IsSynthetic) return false;
             string anchor = ch.AnchorHeroBone ?? "";
             bool isHeadOrNeck = anchor.Equals("head", StringComparison.OrdinalIgnoreCase) ||
                                 anchor.Equals("neck_0", StringComparison.OrdinalIgnoreCase) ||

@@ -39,6 +39,9 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("source_addon_vpk_path")]
         public string SourceAddonVpkPath { get; set; } = "";
 
+        [JsonPropertyName("bundled_addon_vpk_rel_path")]
+        public string BundledAddonVpkRelPath { get; set; } = "";
+
         [JsonPropertyName("assets")]
         public List<WorkspaceAssetEntry> Assets { get; set; } = new();
 
@@ -1855,6 +1858,108 @@ namespace DeadlockPlayground.Workspace
 
         public void ClearSession() => CleanupTempSession();
 
+        public string BundledModsDir => Path.Combine(SessionDir, "bundled_mods");
+
+        /// <summary>
+        /// Resolves the best available external mod VPK path for a workspace hero.
+        /// Prefers a VPK bundled inside the .dpp session (portable across machines and immune to pakXX slot collisions),
+        /// falling back to the original local SourceAddonVpkPath if present on disk.
+        /// </summary>
+        public string ResolveSourceAddonVpkPath(WorkspaceHeroEntry heroEntry)
+        {
+            if (heroEntry == null) return "";
+            if (!string.IsNullOrWhiteSpace(heroEntry.BundledAddonVpkRelPath))
+            {
+                string bundledFull = Path.Combine(
+                    SessionDir,
+                    heroEntry.BundledAddonVpkRelPath.Replace('/', Path.DirectorySeparatorChar));
+                if (File.Exists(bundledFull))
+                    return bundledFull;
+            }
+            if (!string.IsNullOrWhiteSpace(heroEntry.SourceAddonVpkPath) && File.Exists(heroEntry.SourceAddonVpkPath))
+            {
+                return heroEntry.SourceAddonVpkPath;
+            }
+            return "";
+        }
+
+        public string ResolveSourceAddonVpkPath(string heroId)
+        {
+            if (string.IsNullOrWhiteSpace(heroId) || Manifest?.Heroes == null) return "";
+            return Manifest.Heroes.TryGetValue(heroId, out var heroEntry)
+                ? ResolveSourceAddonVpkPath(heroEntry)
+                : "";
+        }
+
+        public List<(string HeroId, string DisplayName, string VpkPath, long SizeBytes)> GetExternalModsAvailableToBundle(
+            string fallbackActiveHeroId = null,
+            string fallbackActiveHeroDisplayName = null,
+            string fallbackActiveAddonVpkPath = null)
+        {
+            var results = new List<(string HeroId, string DisplayName, string VpkPath, long SizeBytes)>();
+            var seenHeroes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (Manifest?.Heroes != null)
+            {
+                foreach (var hero in Manifest.Heroes.Values)
+                {
+                    if (hero == null || string.IsNullOrWhiteSpace(hero.HeroId)) continue;
+                    string resolved = ResolveSourceAddonVpkPath(hero);
+                    if (!string.IsNullOrWhiteSpace(resolved) && File.Exists(resolved))
+                    {
+                        long size = ComputeVpkSetSizeBytes(resolved);
+                        results.Add((hero.HeroId, string.IsNullOrWhiteSpace(hero.DisplayName) ? hero.HeroId : hero.DisplayName, resolved, size));
+                        seenHeroes.Add(hero.HeroId);
+                    }
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(fallbackActiveHeroId) &&
+                !seenHeroes.Contains(fallbackActiveHeroId) &&
+                !string.IsNullOrWhiteSpace(fallbackActiveAddonVpkPath) &&
+                File.Exists(fallbackActiveAddonVpkPath))
+            {
+                long size = ComputeVpkSetSizeBytes(fallbackActiveAddonVpkPath);
+                results.Add((fallbackActiveHeroId,
+                    string.IsNullOrWhiteSpace(fallbackActiveHeroDisplayName) ? fallbackActiveHeroId : fallbackActiveHeroDisplayName,
+                    fallbackActiveAddonVpkPath,
+                    size));
+            }
+
+            return results;
+        }
+
+        private static long ComputeVpkSetSizeBytes(string vpkPath)
+        {
+            long total = 0;
+            try
+            {
+                if (File.Exists(vpkPath)) total += new FileInfo(vpkPath).Length;
+                foreach (string companion in EnumerateCompanionVpkArchives(vpkPath))
+                {
+                    if (File.Exists(companion)) total += new FileInfo(companion).Length;
+                }
+            }
+            catch { }
+            return total;
+        }
+
+        private static IEnumerable<string> EnumerateCompanionVpkArchives(string dirVpkPath)
+        {
+            if (string.IsNullOrWhiteSpace(dirVpkPath) || !dirVpkPath.EndsWith("_dir.vpk", StringComparison.OrdinalIgnoreCase))
+                yield break;
+            string dir = Path.GetDirectoryName(dirVpkPath);
+            string fileName = Path.GetFileName(dirVpkPath);
+            if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) yield break;
+            string prefix = fileName[..^"_dir.vpk".Length];
+            for (int i = 0; i < 999; i++)
+            {
+                string partPath = Path.Combine(dir, $"{prefix}_{i:D3}.vpk");
+                if (!File.Exists(partPath)) break;
+                yield return partPath;
+            }
+        }
+
         public void RegisterHeroSourceAddonVpk(string heroId, string heroDisplayName, string addonVpkPath)
         {
             if (string.IsNullOrEmpty(heroId) || string.IsNullOrEmpty(addonVpkPath)) return;
@@ -3556,7 +3661,7 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
             copy.SavePng(diskPath);
         }
 
-       public bool PackageProject(string targetZipOrDirPath)
+        public bool PackageProject(string targetZipOrDirPath, bool bundleExternalMods = false)
         {
             try
             {
@@ -3571,6 +3676,59 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 }
 
                 Directory.CreateDirectory(TexturesDir);
+
+                // Handle optional bundling of external base mod VPKs inside the .dpp archive
+                if (bundleExternalMods)
+                {
+                    Directory.CreateDirectory(BundledModsDir);
+                    foreach (var hero in Manifest.Heroes.Values)
+                    {
+                        if (hero == null || string.IsNullOrWhiteSpace(hero.HeroId)) continue;
+                        string srcVpk = ResolveSourceAddonVpkPath(hero);
+                        if (string.IsNullOrWhiteSpace(srcVpk) || !File.Exists(srcVpk)) continue;
+
+                        string rawFileName = Path.GetFileName(srcVpk);
+                        string heroPrefix = $"{hero.HeroId}_";
+                        string destFileName = rawFileName.StartsWith(heroPrefix, StringComparison.OrdinalIgnoreCase)
+                            ? rawFileName
+                            : $"{heroPrefix}{rawFileName}";
+                        string destFullPath = Path.Combine(BundledModsDir, destFileName);
+
+                        if (!string.Equals(Path.GetFullPath(srcVpk), Path.GetFullPath(destFullPath), StringComparison.OrdinalIgnoreCase))
+                        {
+                            File.Copy(srcVpk, destFullPath, overwrite: true);
+                        }
+
+                        // Copy companion multi-part VPK archives (e.g. pak11_000.vpk) if present
+                        if (srcVpk.EndsWith("_dir.vpk", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string destPrefix = destFileName[..^"_dir.vpk".Length];
+                            int partIdx = 0;
+                            foreach (string partSrc in EnumerateCompanionVpkArchives(srcVpk))
+                            {
+                                string partDest = Path.Combine(BundledModsDir, $"{destPrefix}_{partIdx:D3}.vpk");
+                                if (!string.Equals(Path.GetFullPath(partSrc), Path.GetFullPath(partDest), StringComparison.OrdinalIgnoreCase))
+                                {
+                                    File.Copy(partSrc, partDest, overwrite: true);
+                                }
+                                partIdx++;
+                            }
+                        }
+
+                        hero.BundledAddonVpkRelPath = $"bundled_mods/{destFileName}";
+                    }
+                }
+                else
+                {
+                    foreach (var hero in Manifest.Heroes.Values)
+                    {
+                        if (hero != null) hero.BundledAddonVpkRelPath = "";
+                    }
+                    if (Directory.Exists(BundledModsDir))
+                    {
+                        try { Directory.Delete(BundledModsDir, true); } catch { }
+                    }
+                }
 
                 // Asegurar que TODAS las imágenes en memoria (_stagedImagesInMemory) estén escritas en disco antes de zipear!
                 foreach (var hero in Manifest.Heroes.Values)
@@ -3633,7 +3791,20 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 {
                     File.Delete(targetZipOrDirPath);
                 }
-                ZipFile.CreateFromDirectory(SessionDir, targetZipOrDirPath);
+
+                // Store .vpk files uncompressed (NoCompression) for fast packaging of large base mods; compress everything else normally.
+                using (var archive = ZipFile.Open(targetZipOrDirPath, ZipArchiveMode.Create))
+                {
+                    string sessionRootFull = Path.GetFullPath(SessionDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+                    foreach (string filePath in Directory.EnumerateFiles(sessionRootFull, "*", SearchOption.AllDirectories))
+                    {
+                        string relPath = Path.GetRelativePath(sessionRootFull, filePath).Replace('\\', '/');
+                        var level = filePath.EndsWith(".vpk", StringComparison.OrdinalIgnoreCase)
+                            ? CompressionLevel.NoCompression
+                            : CompressionLevel.Optimal;
+                        archive.CreateEntryFromFile(filePath, relPath, level);
+                    }
+                }
 
                 HasUnsavedChanges = false;
                 GD.Print($"[ModWorkspaceSession] Successfully packaged project to '{targetZipOrDirPath}'");

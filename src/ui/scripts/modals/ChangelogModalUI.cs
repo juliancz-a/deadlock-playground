@@ -142,11 +142,6 @@ public partial class ChangelogModalUI : PanelContainer
             GetViewport().SizeChanged += ApplyResponsiveSize;
         }
 
-        if (_scrollContainer != null)
-        {
-            _scrollContainer.GuiInput += OnScrollContainerGuiInput;
-        }
-
         if (_btnClose != null) _btnClose.Pressed += Close;
         if (_btnBottomClose != null) _btnBottomClose.Pressed += Close;
         if (_btnRefresh != null) _btnRefresh.Pressed += () => _ = RefreshFeedAsync(true);
@@ -193,13 +188,14 @@ public partial class ChangelogModalUI : PanelContainer
         }
     }
 
-    private void OnScrollContainerGuiInput(InputEvent @event)
+    public override void _GuiInput(InputEvent @event)
     {
+        // Consume wheel events that bubble past ScrollContainer (e.g. at top/bottom boundary)
+        // without blocking ScrollContainer's own wheel scrolling.
         if (@event is InputEventMouseButton mb &&
             (mb.ButtonIndex == MouseButton.WheelUp || mb.ButtonIndex == MouseButton.WheelDown))
         {
-            // Keep wheel scrolling isolated inside the changelog modal so the 3D camera doesn't zoom.
-            GetViewport()?.SetInputAsHandled();
+            AcceptEvent();
         }
     }
 
@@ -558,13 +554,13 @@ public partial class ChangelogModalUI : PanelContainer
             rtl.AddThemeFontOverride("mono_font", _dahliaFont);
         }
 
-        rtl.AddThemeFontSizeOverride("normal_font_size", 16);
-        rtl.AddThemeFontSizeOverride("bold_font_size", 16);
-        rtl.AddThemeFontSizeOverride("italics_font_size", 16);
-        rtl.AddThemeFontSizeOverride("bold_italics_font_size", 16);
-        rtl.AddThemeFontSizeOverride("mono_font_size", 15);
+        rtl.AddThemeFontSizeOverride("normal_font_size", 20);
+        rtl.AddThemeFontSizeOverride("bold_font_size", 20);
+        rtl.AddThemeFontSizeOverride("italics_font_size", 20);
+        rtl.AddThemeFontSizeOverride("bold_italics_font_size", 20);
+        rtl.AddThemeFontSizeOverride("mono_font_size", 19);
         rtl.AddThemeColorOverride("default_color", new Color("#E6DEC8"));
-        rtl.AddThemeConstantOverride("line_separation", 5);
+        rtl.AddThemeConstantOverride("line_separation", 7);
 
         rtl.MetaClicked += OnMetaClicked;
         rtl.MetaHoverStarted += OnMetaHoverStarted;
@@ -578,7 +574,8 @@ public partial class ChangelogModalUI : PanelContainer
 
         var card = new PanelContainer
         {
-            SizeFlagsHorizontal = SizeFlags.ExpandFill
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            MouseFilter = MouseFilterEnum.Pass
         };
         var cardStyle = new StyleBoxFlat
         {
@@ -595,7 +592,8 @@ public partial class ChangelogModalUI : PanelContainer
 
         var vbox = new VBoxContainer
         {
-            SizeFlagsHorizontal = SizeFlags.ExpandFill
+            SizeFlagsHorizontal = SizeFlags.ExpandFill,
+            MouseFilter = MouseFilterEnum.Pass
         };
         vbox.AddThemeConstantOverride("separation", 6);
         card.AddChild(vbox);
@@ -606,10 +604,11 @@ public partial class ChangelogModalUI : PanelContainer
         {
             Text = isGifUrl ? "Loading animated GIF..." : "Loading image...",
             HorizontalAlignment = HorizontalAlignment.Center,
-            AutowrapMode = TextServer.AutowrapMode.WordSmart
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+            MouseFilter = MouseFilterEnum.Ignore
         };
         if (_dahliaFont != null) statusLabel.AddThemeFontOverride("font", _dahliaFont);
-        statusLabel.AddThemeFontSizeOverride("font_size", 14);
+        statusLabel.AddThemeFontSizeOverride("font_size", 17);
         statusLabel.AddThemeColorOverride("font_color", new Color("#8FA39B"));
         vbox.AddChild(statusLabel);
 
@@ -619,6 +618,7 @@ public partial class ChangelogModalUI : PanelContainer
             ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
             StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered,
             SizeFlagsHorizontal = SizeFlags.ShrinkCenter,
+            MouseFilter = MouseFilterEnum.Pass,
             MouseDefaultCursorShape = CursorShape.PointingHand,
             TooltipText = resolvedUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
                 ? $"Click to open in browser: {resolvedUrl}"
@@ -640,10 +640,11 @@ public partial class ChangelogModalUI : PanelContainer
             {
                 Text = alt.Trim(),
                 HorizontalAlignment = HorizontalAlignment.Center,
-                AutowrapMode = TextServer.AutowrapMode.WordSmart
+                AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                MouseFilter = MouseFilterEnum.Ignore
             };
             if (_dahliaFont != null) caption.AddThemeFontOverride("font", _dahliaFont);
-            caption.AddThemeFontSizeOverride("font_size", 13);
+            caption.AddThemeFontSizeOverride("font_size", 16);
             caption.AddThemeColorOverride("font_color", new Color("#9FB1AA"));
             vbox.AddChild(caption);
         }
@@ -992,11 +993,11 @@ public partial class ChangelogModalUI : PanelContainer
                 string title = FormatInlineMarkdownToBbcode(headerMatch.Groups[2].Value.Trim());
                 string formattedHeader = level switch
                 {
-                    1 => $"[font={ColusFontPath}][font_size=24][color=#F2E2C4]{title}[/color][/font_size][/font]",
-                    2 => $"[font={ColusFontPath}][font_size=20][color=#F0B254]{title}[/color][/font_size][/font]",
-                    3 => $"[font={ColusFontPath}][font_size=18][color=#EFDEBF]{title}[/color][/font_size][/font]",
-                    4 => $"[font={ColusFontPath}][font_size=15][color=#8CC2A5]{title}[/color][/font_size][/font]",
-                    _ => $"[font={ColusFontPath}][font_size=14][color=#A6B8B1]{title}[/color][/font_size][/font]"
+                    1 => $"[font={ColusFontPath}][font_size=26][color=#F2E2C4]{title}[/color][/font_size][/font]",
+                    2 => $"[font={ColusFontPath}][font_size=23][color=#F0B254]{title}[/color][/font_size][/font]",
+                    3 => $"[font={ColusFontPath}][font_size=21][color=#EFDEBF]{title}[/color][/font_size][/font]",
+                    4 => $"[font={ColusFontPath}][font_size=18][color=#8CC2A5]{title}[/color][/font_size][/font]",
+                    _ => $"[font={ColusFontPath}][font_size=16][color=#A6B8B1]{title}[/color][/font_size][/font]"
                 };
                 sb.AppendLine(formattedHeader);
                 continue;

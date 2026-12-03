@@ -16,6 +16,7 @@ namespace DeadlockPlayground.UI
         private Button _btnClose;
         private Button _btnSaveProject;
         private Button _btnLoadProject;
+        private CheckBox _chkBundleExternalMod;
         private Button _btnExportMod;
         private Button _btnClearAll;
 
@@ -152,6 +153,18 @@ namespace DeadlockPlayground.UI
 
             rootVBox.AddChild(new HSeparator());
 
+            // 2.5. Save Project Options
+            _chkBundleExternalMod = new CheckBox
+            {
+                Name = "ChkBundleExternalMod",
+                Text = "Bundle external mod (.vpk) inside saved .dpp project",
+                ButtonPressed = false,
+                SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                TooltipText = "Embeds the loaded external mod .vpk inside the saved .dpp archive so it can be opened on any PC (increases .dpp file size)."
+            };
+            rootVBox.AddChild(_chkBundleExternalMod);
+
             // 3. Footer Actions Bar
             var footerBar = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
             footerBar.AddThemeConstantOverride("separation", 10);
@@ -213,9 +226,21 @@ namespace DeadlockPlayground.UI
                 {
                     if (!path.EndsWith(".dpp", StringComparison.OrdinalIgnoreCase))
                         path += ".dpp";
-                    ModWorkspaceSession.Instance.PackageProject(path);
+                    bool bundleExternalMod = _chkBundleExternalMod?.ButtonPressed == true;
+                    if (bundleExternalMod)
+                    {
+                        var vpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
+                        string activeAddon = vpkLoader?.ActiveAddonVpkPath;
+                        string activeHero = ModWorkspaceSession.Instance.Manifest?.LastActiveHeroId;
+                        if (!string.IsNullOrWhiteSpace(activeHero) && !string.IsNullOrWhiteSpace(activeAddon) && File.Exists(activeAddon))
+                        {
+                            ModWorkspaceSession.Instance.RegisterHeroSourceAddonVpk(activeHero, activeHero, activeAddon);
+                        }
+                    }
+                    ModWorkspaceSession.Instance.PackageProject(path, bundleExternalMods: bundleExternalMod);
                     RefreshList();
-                    StudioUIManager.Instance?.ShowToast($"Project Saved: {Path.GetFileName(path)}", path);
+                    string suffix = bundleExternalMod ? " (bundled mod)" : "";
+                    StudioUIManager.Instance?.ShowToast($"Project Saved{suffix}: {Path.GetFileName(path)}", path);
                 }
             };
             AddChild(_fileDialogSave);

@@ -162,11 +162,13 @@ namespace DeadlockPlayground.Painter
                 if (string.IsNullOrWhiteSpace(config.SourceModVpkPath) &&
                     ModWorkspaceSession.Instance != null &&
                     !string.IsNullOrWhiteSpace(config.HeroCodename) &&
-                    ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(config.HeroCodename, out var wsHero) &&
-                    !string.IsNullOrWhiteSpace(wsHero?.SourceAddonVpkPath) &&
-                    File.Exists(wsHero.SourceAddonVpkPath))
+                    ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(config.HeroCodename, out var wsHero))
                 {
-                    config.SourceModVpkPath = wsHero.SourceAddonVpkPath;
+                    string resolvedWsVpk = ModWorkspaceSession.Instance.ResolveSourceAddonVpkPath(wsHero);
+                    if (!string.IsNullOrWhiteSpace(resolvedWsVpk))
+                    {
+                        config.SourceModVpkPath = resolvedWsVpk;
+                    }
                 }
 
                 if (string.IsNullOrWhiteSpace(config.SourceModVpkPath) && Engine.GetMainLoop() is SceneTree tree && tree.Root != null)
@@ -398,8 +400,42 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                 .Distinct()
                 .ToList() ?? new List<MeshInstance3D>();
 
+            // Also detect when the user removed/hid/deformed original hero surfaces (e.g. removing scarf meshes on a base mod)
+            // even if no custom imported mesh is present — those edits require recompiling .vmdl_c so removed meshes don't reappear!
+            bool hasModifiedOriginalHeroGeometry = false;
+            if (config.TargetSubmeshes != null)
+            {
+                var seenParents = new HashSet<MeshInstance3D>();
+                foreach (var sm in config.TargetSubmeshes)
+                {
+                    if (sm?.Mesh == null || !GodotObject.IsInstanceValid(sm.Mesh) || sm.IsCustomImportedMesh) continue;
+                    if (sm.Mesh.HasMeta("IsDeformedOriginalMesh") && sm.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool())
+                    {
+                        hasModifiedOriginalHeroGeometry = true;
+                        break;
+                    }
+                    if (sm.Mesh.HasMeta("ParentCompositeMesh"))
+                    {
+                        var pMi = sm.Mesh.GetMeta("ParentCompositeMesh").As<MeshInstance3D>();
+                        if (pMi != null && GodotObject.IsInstanceValid(pMi) && seenParents.Add(pMi))
+                        {
+                            int totalSurfs = pMi.Mesh?.GetSurfaceCount() ?? 0;
+                            for (int s = 0; s < totalSurfs; s++)
+                            {
+                                if (pMi.HasMeta($"SurfaceKept_{s}") && !pMi.GetMeta($"SurfaceKept_{s}").AsBool())
+                                {
+                                    hasModifiedOriginalHeroGeometry = true;
+                                    break;
+                                }
+                            }
+                            if (hasModifiedOriginalHeroGeometry) break;
+                        }
+                    }
+                }
+            }
+
             CustomModelExporter.CustomModelExportBundle preExtractedCustomBundle = null;
-            if (preExtractedCustomMeshes.Count > 0)
+            if (preExtractedCustomMeshes.Count > 0 || hasModifiedOriginalHeroGeometry)
             {
                 var firstMesh = preExtractedCustomMeshes.FirstOrDefault() ?? config.TargetSubmeshes?.FirstOrDefault()?.Mesh;
                 Skeleton3D skeleton = null;
@@ -463,6 +499,10 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     deadlockGamePath: config.DeadlockGamePath,
                     preservedChains: exportedPhysicsChains
                 );
+                if (preExtractedCustomBundle != null && !string.IsNullOrWhiteSpace(config.SourceModVpkPath))
+                {
+                    preExtractedCustomBundle.SourceModVpkPath = config.SourceModVpkPath;
+                }
 
                 // Register kept visible vanilla props & split composite surfaces (e.g. shotgun, crossbow, stake)
                 // Optimization: if ALL surfaces of a composite hero mesh are kept & unpainted (e.g. "Add Hat Only" mod),
@@ -663,13 +703,54 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     }
                 }
 
-                // Check if we are modifying a base mod that already lives in targetDir (game/citadel/addons)
-bool isSourceModInTargetAddons = false;
+                // Check if we are modifying a base mod that already lives in targetDir (game/citadel/addons).
+                // Also handle bundled .dpp VPKs (stored in SessionDir/bundled_mods/) by checking if the original
+                // mod VPK (or same pakXX_dir.vpk filename) exists in targetDir so Priority Mode prevents it from overriding the new export.
+                bool isSourceModInTargetAddons = false;
+                string addonsConflictVpkPath = null;
                 if (!string.IsNullOrWhiteSpace(config.SourceModVpkPath) && File.Exists(config.SourceModVpkPath))
                 {
                     string srcDir = Path.GetDirectoryName(Path.GetFullPath(config.SourceModVpkPath))?.TrimEnd('\\', '/') ?? "";
                     string tgtDirFull = Path.GetFullPath(targetDir).TrimEnd('\\', '/');
-                    isSourceModInTargetAddons = string.Equals(srcDir, tgtDirFull, StringComparison.OrdinalIgnoreCase);
+                    if (string.Equals(srcDir, tgtDirFull, StringComparison.OrdinalIgnoreCase))
+                    {
+                        isSourceModInTargetAddons = true;
+                        addonsConflictVpkPath = config.SourceModVpkPath;
+                    }
+                    else if (Directory.Exists(targetDir))
+                    {
+                        // Check original manifest SourceAddonVpkPath first
+                        if (ModWorkspaceSession.Instance?.Manifest?.Heroes != null &&
+                            !string.IsNullOrWhiteSpace(config.HeroCodename) &&
+                            ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(config.HeroCodename, out var conflictHero) &&
+                            !string.IsNullOrWhiteSpace(conflictHero?.SourceAddonVpkPath) &&
+                            File.Exists(conflictHero.SourceAddonVpkPath))
+                        {
+                            string origDir = Path.GetDirectoryName(Path.GetFullPath(conflictHero.SourceAddonVpkPath))?.TrimEnd('\\', '/') ?? "";
+                            if (string.Equals(origDir, tgtDirFull, StringComparison.OrdinalIgnoreCase))
+                            {
+                                isSourceModInTargetAddons = true;
+                                addonsConflictVpkPath = conflictHero.SourceAddonVpkPath;
+                            }
+                        }
+
+                        // Fallback: strip "{heroId}_" prefix from bundled filename (e.g. bookworm_pak11_dir.vpk -> pak11_dir.vpk)
+                        if (!isSourceModInTargetAddons)
+                        {
+                            string fn = Path.GetFileName(config.SourceModVpkPath);
+                            string heroPrefix = $"{config.HeroCodename}_";
+                            if (!string.IsNullOrEmpty(config.HeroCodename) && fn.StartsWith(heroPrefix, StringComparison.OrdinalIgnoreCase))
+                            {
+                                fn = fn[heroPrefix.Length..];
+                            }
+                            string candInAddons = Path.Combine(targetDir, fn);
+                            if (File.Exists(candInAddons))
+                            {
+                                isSourceModInTargetAddons = true;
+                                addonsConflictVpkPath = candInAddons;
+                            }
+                        }
+                    }
                 }
 
                 string vpkFileName;
@@ -680,12 +761,12 @@ bool isSourceModInTargetAddons = false;
                     if (isSourceModInTargetAddons && config.MergeWithSourceModVpk && config.OverwriteSourceModInAddons)
                     {
                         // Opción 1: Reemplazar el archivo original in-place
-                        vpkFileName = Path.GetFileName(config.SourceModVpkPath);
+                        vpkFileName = Path.GetFileName(addonsConflictVpkPath);
                         progress?.Report(new ExportProgressReport(0.12f, $"[INFO] Overwriting existing addon in-place: {vpkFileName}"));
                     }
                     else if (isSourceModInTargetAddons && config.MergeWithSourceModVpk && config.PrioritizeNewModOverSource)
                     {
-                        string srcFileName = Path.GetFileName(config.SourceModVpkPath);
+                        string srcFileName = Path.GetFileName(addonsConflictVpkPath);
                         string nextFreeSlotName = VpkIndexResolver.ResolveNextFileName(targetDir);
                         if (VpkIndexResolver.IsStandardPakFileName(srcFileName))
                         {
@@ -699,7 +780,7 @@ bool isSourceModInTargetAddons = false;
                             // Non-pakXX_dir.vpk (e.g. vansdicta_blue.vpk): moving old mod to pakXX_dir.vpk would give the OLD mod priority in Source 2!
                             // Install the new merged export into the standard pakXX_dir.vpk slot and archive the old VPK as .vpk.bak.
                             vpkFileName = nextFreeSlotName;
-                            shiftedOriginalModDestinationPath = config.SourceModVpkPath + ".bak";
+                            shiftedOriginalModDestinationPath = addonsConflictVpkPath + ".bak";
                             progress?.Report(new ExportProgressReport(0.12f, $"[INFO] Priority Mode: New export will take standard slot '{vpkFileName}' and original '{srcFileName}' will be archived as '{srcFileName}.bak'."));
                         }
                     }
@@ -748,7 +829,8 @@ bool isSourceModInTargetAddons = false;
                     ? config.TargetSubmeshes.Where(s => s.IsSelected && (s.IsDirty || HasAnySubmeshPreBakedChannels(config, s))).ToList()
                     : new List<SubmeshNodeInfo>();
 
-                bool hasCustomModel = preExtractedCustomBundle != null && preExtractedCustomBundle.Submeshes.Count > 0;
+                bool hasCustomModel = preExtractedCustomBundle != null &&
+                    (preExtractedCustomBundle.Submeshes.Count > 0 || preExtractedCustomBundle.PreservedVanillaSubmeshes.Count > 0);
 
                 if (submeshesToExport.Count == 0 && config.TargetSubmeshes != null && config.TargetSubmeshes.Count > 0)
                 {
@@ -1468,18 +1550,21 @@ bool isSourceModInTargetAddons = false;
                             }
                         }
 
-                       // Always release read lock on sourceModPackage now that entries are buffered in memory
+                        // Always release read lock on sourceModPackage AND any live preview VpkLoaderTest addon handle
+                        // before moving/overwriting the target VPK in Priority Mode or Overwrite Mode.
                         if (sourceModPackage != null)
                         {
                             sourceModPackage.Dispose();
                             sourceModPackage = null;
                         }
+                        VpkLoaderTest.ReleaseAllAddonFileLocks();
 
                         // Si estamos en Priority Mode (sin borrar el original), movemos el VPK original al destino de respaldo/siguiente slot
-                        if (!string.IsNullOrWhiteSpace(config.SourceModVpkPath) &&
+                        string shiftSrcPath = !string.IsNullOrWhiteSpace(addonsConflictVpkPath) ? addonsConflictVpkPath : config.SourceModVpkPath;
+                        if (!string.IsNullOrWhiteSpace(shiftSrcPath) &&
                             !string.IsNullOrEmpty(shiftedOriginalModDestinationPath) &&
-                            File.Exists(config.SourceModVpkPath) &&
-                            !string.Equals(Path.GetFullPath(config.SourceModVpkPath), Path.GetFullPath(shiftedOriginalModDestinationPath), StringComparison.OrdinalIgnoreCase))
+                            File.Exists(shiftSrcPath) &&
+                            !string.Equals(Path.GetFullPath(shiftSrcPath), Path.GetFullPath(shiftedOriginalModDestinationPath), StringComparison.OrdinalIgnoreCase))
                         {
                             if (File.Exists(shiftedOriginalModDestinationPath))
                             {
@@ -1487,14 +1572,25 @@ bool isSourceModInTargetAddons = false;
                             }
                             try
                             {
-                                File.Move(config.SourceModVpkPath, shiftedOriginalModDestinationPath);
+                                File.Move(shiftSrcPath, shiftedOriginalModDestinationPath);
                             }
                             catch (IOException)
                             {
+                                VpkLoaderTest.ReleaseAllAddonFileLocks();
                                 GC.Collect();
                                 GC.WaitForPendingFinalizers();
-                                File.Move(config.SourceModVpkPath, shiftedOriginalModDestinationPath);
+                                try
+                                {
+                                    File.Move(shiftSrcPath, shiftedOriginalModDestinationPath);
+                                }
+                                catch (IOException)
+                                {
+                                    // Fallback if a shared read handle is still draining: copy then delete
+                                    File.Copy(shiftSrcPath, shiftedOriginalModDestinationPath, overwrite: true);
+                                    File.Delete(shiftSrcPath);
+                                }
                             }
+                            VpkLoaderTest.NotifyAddonVpkRelocated(shiftSrcPath, shiftedOriginalModDestinationPath);
                             progress?.Report(new ExportProgressReport(0.88f, $"[INFO] Preserved original mod VPK -> moved to '{Path.GetFileName(shiftedOriginalModDestinationPath)}'."));
                         }
 
@@ -1565,8 +1661,9 @@ bool isSourceModInTargetAddons = false;
                                 }
                             }
 
-                            // 2.5. Include compiled custom 3D model (.vmdl_c, .vmesh_c, .vmat_c, .vtex_c) if custom imported meshes exist
-                            if (preExtractedCustomBundle != null && preExtractedCustomBundle.Submeshes.Count > 0)
+                            // 2.5. Include compiled custom 3D model (.vmdl_c, .vmesh_c, .vmat_c, .vtex_c) if custom imported meshes or filtered/modified hero geometry exist
+                            if (preExtractedCustomBundle != null &&
+                                (preExtractedCustomBundle.Submeshes.Count > 0 || preExtractedCustomBundle.PreservedVanillaSubmeshes.Count > 0))
                             {
                                 preExtractedCustomBundle.StagingDir = csdkPath;
                                 preExtractedCustomBundle.ResourceCompilerExe = compilerExe;
@@ -1621,6 +1718,10 @@ bool isSourceModInTargetAddons = false;
                                 int mergedCount = 0;
                                 foreach (var (internalPath, rawData) in baseModFilesToMerge)
                                 {
+                                    if (config.ExcludedAssetVpkPaths != null && config.ExcludedAssetVpkPaths.Contains(internalPath))
+                                    {
+                                        continue;
+                                    }
                                     if (addedPaths.Add(internalPath))
                                     {
                                         package.AddFile(internalPath, rawData);
