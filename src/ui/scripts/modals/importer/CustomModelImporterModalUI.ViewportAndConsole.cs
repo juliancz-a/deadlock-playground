@@ -955,11 +955,22 @@ namespace DeadlockPlayground.UI
             _accentLabels.Add(lblTitle);
             hdr.AddChild(lblTitle);
 
+            var btnStressReset = new Button
+            {
+                Text = "Reset",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(54, 24),
+                TooltipText = "Reset all stress test motions and pose sliders back to normal."
+            };
+            ImporterStyle.ApplyFontSize(btnStressReset, ImporterStyle.FontHint);
+            btnStressReset.Pressed += () => SetPhysicsStressTestPose(0f, 0f, false, stopVent: true);
+            hdr.AddChild(btnStressReset);
+
             var btnClose = new Button
             {
                 Text = "×",
                 ThemeTypeVariation = "ToolbarButton",
-                CustomMinimumSize = new Vector2(26, 26),
+                CustomMinimumSize = new Vector2(24, 24),
                 TooltipText = "Close stress test popover"
             };
             btnClose.Pressed += () =>
@@ -970,149 +981,61 @@ namespace DeadlockPlayground.UI
             hdr.AddChild(btnClose);
             stressBody.AddChild(hdr);
 
-            var stressPresetRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            stressPresetRow.AddThemeConstantOverride("h_separation", 6);
-            stressPresetRow.AddThemeConstantOverride("v_separation", 6);
-
-            var btnStressReset = new Button { Text = "Normal", CustomMinimumSize = new Vector2(68, 28), ThemeTypeVariation = "ToolbarButton" };
-            btnStressReset.Pressed += () => SetPhysicsStressTestPose(0f, 0f, false, stopVent: true);
-
-            var btnStressLookUp = new Button { Text = "Look Up (+65°)", CustomMinimumSize = new Vector2(110, 28), ThemeTypeVariation = "ToolbarButton" };
-            btnStressLookUp.Pressed += () => SetPhysicsStressTestPose(65f, 0f, _stressWalkBackShake);
-
-            var btnStressCrouchUp = new Button { Text = "Crouch + Up", CustomMinimumSize = new Vector2(102, 28), ThemeTypeVariation = "ToolbarButton" };
-            btnStressCrouchUp.Pressed += () => SetPhysicsStressTestPose(65f, 38f, _stressWalkBackShake);
-
-            var btnStressLookDown = new Button { Text = "Look Down (-45°)", CustomMinimumSize = new Vector2(118, 28), ThemeTypeVariation = "ToolbarButton" };
-            btnStressLookDown.Pressed += () => SetPhysicsStressTestPose(-45f, 0f, _stressWalkBackShake);
-
-            _btnStressWalkShake = new Button
+            // 1. Unified Motion Mode selector (replaces 8+ separate motion buttons with one clean dropdown)
+            var motionRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            motionRow.AddThemeConstantOverride("separation", 8);
+            var lblMotion = new Label
             {
-                Text = "Walk Back / Shake",
-                ToggleMode = true,
-                ButtonPressed = false,
-                CustomMinimumSize = new Vector2(128, 28),
-                ThemeTypeVariation = "ToolbarButton",
-                TooltipText = "Oscillates the hero forward & backward to preview hair/cloth inertia and torso collision live."
+                Text = "Motion",
+                CustomMinimumSize = new Vector2(54, 0)
             };
-            _btnStressWalkShake.Toggled += (on) =>
+            ImporterStyle.ApplyFontSize(lblMotion, ImporterStyle.FontHint);
+            _secondaryLabels.Add(lblMotion);
+            motionRow.AddChild(lblMotion);
+
+            _optStressMotionMode = new OptionButton
             {
-                _stressWalkBackShake = on;
-                if (!on && _stressHasSavedHeroPos && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
-                {
-                    _previewHeroClone.Position = _stressSavedHeroPos;
-                    _stressHasSavedHeroPos = false;
-                }
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(180, 28),
+                TooltipText = "Choose an automated motion or Deadlock physics test. Sliders below can also be adjusted anytime."
             };
+            ConfigureOptionButton(_optStressMotionMode);
+            _optStressMotionMode.AddItem("None (Manual Sliders)", 0);
+            _optStressMotionMode.AddItem("Torso Twist Loop (±55°)", 1);
+            _optStressMotionMode.AddItem("Body Spin (360°)", 2);
+            _optStressMotionMode.AddItem("Walk Back / Shake", 3);
+            _optStressMotionMode.AddItem("Deep Crouch (90°)", 4);
+            _optStressMotionMode.AddItem("Side Strafe & Slide", 5);
+            _optStressMotionMode.AddItem("Air Vent — Mid (35 m/s)", 6);
+            _optStressMotionMode.AddItem("Air Vent — Endgame (42 m/s)", 7);
+            _optStressMotionMode.Selected = 0;
+            _optStressMotionMode.ItemSelected += (idx) =>
+                ApplyStressMotionModeSelection(_optStressMotionMode.GetItemId((int)idx));
+            motionRow.AddChild(_optStressMotionMode);
+            stressBody.AddChild(motionRow);
 
-            _btnStressDeepCrouch = new Button
+            // Contextual Air Vent / Strafe telemetry & options (shown ONLY when a Vent or Strafe mode is active)
+            _boxStressVentOptions = new VBoxContainer
             {
-                Text = "Deep Crouch (90°)",
-                ToggleMode = true,
-                ButtonPressed = false,
-                CustomMinimumSize = new Vector2(126, 28),
-                ThemeTypeVariation = "ToolbarButton",
-                TooltipText = "Bends thighs 80° forward & knees 95° back to test skirt/dress leg clipping and leg-skinned goals live."
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                Visible = false
             };
-            _btnStressDeepCrouch.Toggled += (on) => _stressDeepCrouch = on;
+            _boxStressVentOptions.AddThemeConstantOverride("separation", 5);
 
-            _btnStressSideSlide = new Button
-            {
-                Text = "Side Strafe / Slide",
-                ToggleMode = true,
-                ButtonPressed = false,
-                CustomMinimumSize = new Vector2(130, 28),
-                ThemeTypeVariation = "ToolbarButton",
-                TooltipText = "Simulates Deadlock lateral strafing (±8.5 m/s) and high-speed crouch-slides (14.5 m/s) to expose cloth stretching 1:1."
-            };
-            _btnStressSideSlide.Toggled += (on) =>
-            {
-                _stressSideSlide = on;
-                _stressSideSlideTimer = 0f;
-                if (on && _stressVentMode != VentStressMode.None)
-                    SetVentStressMode(VentStressMode.None);
-            };
-
-            stressPresetRow.AddChild(btnStressReset);
-            stressPresetRow.AddChild(btnStressLookUp);
-            stressPresetRow.AddChild(btnStressCrouchUp);
-            stressPresetRow.AddChild(btnStressLookDown);
-            stressPresetRow.AddChild(_btnStressWalkShake);
-            stressPresetRow.AddChild(_btnStressDeepCrouch);
-            stressPresetRow.AddChild(_btnStressSideSlide);
-            stressBody.AddChild(stressPresetRow);
-
-            (_sliderStressHeadPitch, _lblValStressHeadPitch) = AddExplainedSlider(
-                stressBody,
-                "Head Pitch (Down ↔ Up)",
-                "Pitches head (70%) + neck_0 (30%) on top of Bind Pose or playing animation.",
-                -60.0, 75.0, 1.0, "F0",
-                (v) =>
-                {
-                    _stressHeadPitchDeg = (float)v;
-                    if (_lblValStressHeadPitch != null) _lblValStressHeadPitch.Text = $"{v:+0;-0;0}°";
-                });
-            _sliderStressHeadPitch.SetValueNoSignal(0.0);
-            if (_lblValStressHeadPitch != null) _lblValStressHeadPitch.Text = "0°";
-
-            (_sliderStressCrouchLean, _lblValStressCrouchLean) = AddExplainedSlider(
-                stressBody,
-                "Crouch Forward Lean",
-                "Leans spine_1..3 forward to test extreme ~100° crouch + look-up folds.",
-                0.0, 50.0, 1.0, "F0",
-                (v) =>
-                {
-                    _stressCrouchLeanDeg = (float)v;
-                    if (_lblValStressCrouchLean != null) _lblValStressCrouchLean.Text = $"{v:F0}°";
-                });
-            _sliderStressCrouchLean.SetValueNoSignal(0.0);
-            if (_lblValStressCrouchLean != null) _lblValStressCrouchLean.Text = "0°";
-
-            // Deadlock Air Vent (trigger_catapult) High-Speed Ballistic Stress Test
-            stressBody.AddChild(new HSeparator());
-
-            var lblVentHdr = new Label
-            {
-                Text = "DEADLOCK AIR VENT SIMULATION (trigger_catapult)",
-                HorizontalAlignment = HorizontalAlignment.Left
-            };
-            lblVentHdr.AddThemeFontSizeOverride("font_size", 11);
-            lblVentHdr.AddThemeColorOverride("font_color", ImporterStyle.HintColor);
-            stressBody.AddChild(lblVentHdr);
-
-            var ventBtnRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            ventBtnRow.AddThemeConstantOverride("h_separation", 6);
-            ventBtnRow.AddThemeConstantOverride("v_separation", 6);
-
-            _btnStressVentMid = new Button
-            {
-                Text = "Vent Mid (35 m/s)",
-                ToggleMode = true,
-                ButtonPressed = false,
-                CustomMinimumSize = new Vector2(130, 28),
-                ThemeTypeVariation = "ToolbarButton",
-                TooltipText = "Simulates a standard dl_midtown air vent (launch_speed=1000 in/s -> 34.7 m/s ballistic arc + landing stop)."
-            };
-            _btnStressVentMid.Toggled += (on) =>
-                SetVentStressMode(on ? VentStressMode.MidMap1000 : VentStressMode.None);
-
-            _btnStressVentEndgame = new Button
-            {
-                Text = "Vent Endgame (42 m/s)",
-                ToggleMode = true,
-                ButtonPressed = false,
-                CustomMinimumSize = new Vector2(152, 28),
-                ThemeTypeVariation = "ToolbarButton",
-                TooltipText = "Simulates an extreme base/endgame air vent (launch_speed=1200 in/s -> 42.1 m/s ballistic arc + landing stop)."
-            };
-            _btnStressVentEndgame.Toggled += (on) =>
-                SetVentStressMode(on ? VentStressMode.Endgame1200 : VentStressMode.None);
+            var ventDirRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            ventDirRow.AddThemeConstantOverride("separation", 8);
+            var lblDir = new Label { Text = "Launch", CustomMinimumSize = new Vector2(54, 0) };
+            ImporterStyle.ApplyFontSize(lblDir, ImporterStyle.FontHint);
+            _secondaryLabels.Add(lblDir);
+            ventDirRow.AddChild(lblDir);
 
             _optStressVentDir = new OptionButton
             {
-                CustomMinimumSize = new Vector2(160, 28),
-                TooltipText = "Launch direction relative to hero facing. Backward+Up is the worst case for back hair clipping into neck/chest."
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(150, 26),
+                TooltipText = "Launch direction relative to hero facing. Backward+Up is the worst case for back hair clipping."
             };
+            ConfigureOptionButton(_optStressVentDir);
             _optStressVentDir.AddItem("Back + Up (Worst Case)", 0);
             _optStressVentDir.AddItem("Forward + Up", 1);
             _optStressVentDir.AddItem("Side + Up", 2);
@@ -1123,30 +1046,121 @@ namespace DeadlockPlayground.UI
                 _stressVentDirIndex = (int)idx;
                 _stressVentTimer = 0f;
             };
-
-            ventBtnRow.AddChild(_btnStressVentMid);
-            ventBtnRow.AddChild(_btnStressVentEndgame);
-            ventBtnRow.AddChild(_optStressVentDir);
-            stressBody.AddChild(ventBtnRow);
+            ventDirRow.AddChild(_optStressVentDir);
+            _boxStressVentOptions.AddChild(ventDirRow);
 
             _chkStressStrictValve = new CheckBox
             {
-                Text = "Strict 1-Pass Valve Solver (ExtraIterations = 0)",
+                Text = "Strict 1-Pass Valve Solver",
                 ButtonPressed = _stressStrictValve1Pass,
-                TooltipText = "Matches Deadlock's compiled 1-pass Rubikon cloth solver during vent launches so tunneling shows up honestly."
+                TooltipText = "Matches Deadlock's compiled 1-pass Rubikon cloth solver during vent launches."
             };
             _chkStressStrictValve.AddThemeFontSizeOverride("font_size", 11);
             _chkStressStrictValve.Toggled += (on) => _stressStrictValve1Pass = on;
-            stressBody.AddChild(_chkStressStrictValve);
+            _boxStressVentOptions.AddChild(_chkStressStrictValve);
 
             _lblStressVentTelemetry = new Label
             {
-                Text = "Idle — Launch a Deadlock air vent (35–42 m/s) to test high-speed tunneling.",
+                Text = "Idle",
                 AutowrapMode = TextServer.AutowrapMode.WordSmart
             };
             _lblStressVentTelemetry.AddThemeFontSizeOverride("font_size", 11);
             _lblStressVentTelemetry.AddThemeColorOverride("font_color", ImporterStyle.HintColor);
-            stressBody.AddChild(_lblStressVentTelemetry);
+            _boxStressVentOptions.AddChild(_lblStressVentTelemetry);
+            stressBody.AddChild(_boxStressVentOptions);
+
+            stressBody.AddChild(new HSeparator());
+
+            // 2. Clean single-row pose sliders (tooltips explain details instead of multi-line paragraphs)
+            (HSlider Slider, Label Val) AddCompactStressSlider(
+                string labelText, string tip, double min, double max, Action<double> onChanged)
+            {
+                var row = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+                row.AddThemeConstantOverride("separation", 8);
+                var lbl = new Label
+                {
+                    Text = labelText,
+                    CustomMinimumSize = new Vector2(78, 0),
+                    TooltipText = tip
+                };
+                ImporterStyle.ApplyFontSize(lbl, ImporterStyle.FontHint);
+                _secondaryLabels.Add(lbl);
+                var sld = new HSlider
+                {
+                    MinValue = min,
+                    MaxValue = max,
+                    Step = 1.0,
+                    Value = 0.0,
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    SizeFlagsVertical = Control.SizeFlags.ShrinkCenter,
+                    TooltipText = tip
+                };
+                var val = new Label
+                {
+                    Text = "0°",
+                    CustomMinimumSize = new Vector2(36, 0),
+                    HorizontalAlignment = HorizontalAlignment.Right
+                };
+                ImporterStyle.ApplyFontSize(val, ImporterStyle.FontHint);
+                _primaryLabels.Add(val);
+                sld.ValueChanged += (v) => onChanged(v);
+                row.AddChild(lbl);
+                row.AddChild(sld);
+                row.AddChild(val);
+                stressBody.AddChild(row);
+                return (sld, val);
+            }
+
+            (_sliderStressTorsoTwist, _lblValStressTorsoTwist) = AddCompactStressSlider(
+                "Torso Twist",
+                "Twists spine_1 (20%) + spine_2 (35%) + spine_3 (45%) around Y to expose chest/spine shear and anchor-bone mismatches.",
+                -75.0, 75.0,
+                (v) =>
+                {
+                    _stressTorsoTwistDeg = (float)v;
+                    if (_lblValStressTorsoTwist != null) _lblValStressTorsoTwist.Text = $"{v:+0;-0;0}°";
+                });
+
+            (_sliderStressHeadPitch, _lblValStressHeadPitch) = AddCompactStressSlider(
+                "Head Pitch",
+                "Pitches head (70%) + neck_0 (30%) down or up.",
+                -60.0, 75.0,
+                (v) =>
+                {
+                    _stressHeadPitchDeg = (float)v;
+                    if (_lblValStressHeadPitch != null) _lblValStressHeadPitch.Text = $"{v:+0;-0;0}°";
+                });
+
+            (_sliderStressCrouchLean, _lblValStressCrouchLean) = AddCompactStressSlider(
+                "Crouch Lean",
+                "Leans spine_1..3 forward to test crouch + look-up folds.",
+                0.0, 50.0,
+                (v) =>
+                {
+                    _stressCrouchLeanDeg = (float)v;
+                    if (_lblValStressCrouchLean != null) _lblValStressCrouchLean.Text = $"{v:F0}°";
+                });
+
+            // 3. One compact row of 3 quick pose chips
+            var quickRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            quickRow.AddThemeConstantOverride("separation", 6);
+            Button MakeQuickChip(string text, Action onPress)
+            {
+                var b = new Button
+                {
+                    Text = text,
+                    ThemeTypeVariation = "ToolbarButton",
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    CustomMinimumSize = new Vector2(0, 26)
+                };
+                ImporterStyle.ApplyFontSize(b, ImporterStyle.FontHint);
+                b.Pressed += onPress;
+                return b;
+            }
+            quickRow.AddChild(MakeQuickChip("Look Up", () => SetPhysicsStressTestPose(65f, 0f, _stressWalkBackShake)));
+            quickRow.AddChild(MakeQuickChip("Look Down", () => SetPhysicsStressTestPose(-45f, 0f, _stressWalkBackShake)));
+            quickRow.AddChild(MakeQuickChip("Crouch + Up", () => SetPhysicsStressTestPose(65f, 38f, _stressWalkBackShake)));
+            stressBody.AddChild(quickRow);
         }
 
         private void SelectPaintBoneByName(string boneName)

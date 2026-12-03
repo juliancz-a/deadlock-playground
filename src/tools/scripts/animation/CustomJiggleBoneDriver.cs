@@ -869,6 +869,8 @@ namespace DeadlockPlayground.Animation
             foreach (var ch in _chains)
             {
                 if (ch.Simulation != SimulationKind.ProxyCloth || ch.Bones.Count == 0) continue;
+                // Keep synthetic user-authored chains independent (1:1 with CustomModelExporter.WriteProceduralClothProxyDmx)
+                if (ch.Definition?.IsSynthetic == true) continue;
                 string key = $"{ch.SlotId}::{ch.AnchorBoneName}";
                 if (!byGroup.TryGetValue(key, out var list))
                 {

@@ -258,6 +258,7 @@ public partial class PaintModExportPanelUI : PanelContainer
 
         try
         {
+            VpkLoaderTest.ReleaseAllAddonFileLocks();
             var res = await _exporter.ExportModAsync(config, _progressDialogInstance, cts.Token);
             _progressDialogInstance.OnExportFinished(res);
 

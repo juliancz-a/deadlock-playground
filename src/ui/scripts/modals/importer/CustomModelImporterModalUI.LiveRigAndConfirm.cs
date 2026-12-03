@@ -630,6 +630,12 @@ namespace DeadlockPlayground.UI
                         UpdatePaintOverrideLabel();
                     }
                 }
+                if (options.SyntheticChainsToRebind != null && options.SyntheticChainsToRebind.Count > 0)
+                {
+                    foreach (string boundCid in options.SyntheticChainsToRebind)
+                        _dirtySyntheticChainIds.Remove(boundCid);
+                    UpdateSyntheticApplyButtonVisual();
+                }
                 ApplyLandmarkPreviewState();
                 RebuildActiveCustomWeightedBoneSet();
                 if (_showBones) RedrawBoneWireframe();

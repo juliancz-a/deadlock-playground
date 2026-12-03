@@ -327,11 +327,11 @@ public partial class ExportModDialog : CanvasLayer
 
         if (ModWorkspaceSession.Instance != null &&
             !string.IsNullOrWhiteSpace(_heroCodename) &&
-            ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(_heroCodename, out var wsHero) &&
-            !string.IsNullOrWhiteSpace(wsHero?.SourceAddonVpkPath) &&
-            File.Exists(wsHero.SourceAddonVpkPath))
+            ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(_heroCodename, out var wsHero))
         {
-            return wsHero.SourceAddonVpkPath;
+            string resolvedWsVpk = ModWorkspaceSession.Instance.ResolveSourceAddonVpkPath(wsHero);
+            if (!string.IsNullOrWhiteSpace(resolvedWsVpk))
+                return resolvedWsVpk;
         }
 
         var vpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
@@ -549,7 +549,27 @@ public partial class ExportModDialog : CanvasLayer
             return hbox;
         }
 
-        bool hasCustomImportedModel = _allSubmeshes.Any(s =>
+        bool hasModifiedHeroGeometry = _allSubmeshes.Any(s =>
+        {
+            if (s?.Mesh == null || !GodotObject.IsInstanceValid(s.Mesh)) return false;
+            if (s.Mesh.HasMeta("IsDeformedOriginalMesh") && s.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool()) return true;
+            if (s.Mesh.HasMeta("ParentCompositeMesh"))
+            {
+                var pMi = s.Mesh.GetMeta("ParentCompositeMesh").As<MeshInstance3D>();
+                if (pMi != null && GodotObject.IsInstanceValid(pMi))
+                {
+                    int totalSurfs = pMi.Mesh?.GetSurfaceCount() ?? 0;
+                    for (int si = 0; si < totalSurfs; si++)
+                    {
+                        if (pMi.HasMeta($"SurfaceKept_{si}") && !pMi.GetMeta($"SurfaceKept_{si}").AsBool())
+                            return true;
+                    }
+                }
+            }
+            return false;
+        });
+
+        bool hasCustomImportedModel = hasModifiedHeroGeometry || _allSubmeshes.Any(s =>
             s.IsCustomImportedMesh ||
             (s.Mesh != null && GodotObject.IsInstanceValid(s.Mesh) &&
              s.Mesh.HasMeta("IsCustomImportedMesh") && s.Mesh.GetMeta("IsCustomImportedMesh").AsBool()));

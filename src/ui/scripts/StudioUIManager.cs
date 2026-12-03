@@ -260,6 +260,14 @@ public partial class StudioUIManager : CanvasLayer
                 var vpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as VpkLoaderTest;
                 if (!string.IsNullOrEmpty(targetHeroId) && vpkLoader != null)
                 {
+                    // Restore bundled or external base mod VPK before loading the hero so crash recovery
+                    // reloads the modded model instead of falling back to the vanilla hero.
+                    string resolvedAddonVpk = ModWorkspaceSession.Instance.ResolveSourceAddonVpkPath(targetHeroId);
+                    if (!string.IsNullOrWhiteSpace(resolvedAddonVpk))
+                    {
+                        vpkLoader.SetActiveAddon(resolvedAddonVpk);
+                    }
+
                     var entry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(targetHeroId)
                              ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(targetHeroId);
                     if (entry != null)
@@ -271,6 +279,24 @@ public partial class StudioUIManager : CanvasLayer
                 if (draft != null && _tabCharacter != null && GodotObject.IsInstanceValid(_tabCharacter))
                 {
                     _tabCharacter.OpenImporterFromRecoveryDraft(draft);
+                }
+                else if (!string.IsNullOrEmpty(targetHeroId) &&
+                         vpkLoader?.CurrentHeroNode != null &&
+                         GodotObject.IsInstanceValid(vpkLoader.CurrentHeroNode) &&
+                         ModWorkspaceSession.Instance.Manifest?.Heroes != null &&
+                         ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(targetHeroId, out var recoveredHero) &&
+                         (recoveredHero?.CustomModel != null || (recoveredHero?.Accessories != null && recoveredHero.Accessories.Count > 0)) &&
+                         _tabCharacter != null && GodotObject.IsInstanceValid(_tabCharacter))
+                {
+                    bool restoredCustom = await _tabCharacter.RestoreCustomModelFromWorkspaceAsync(vpkLoader.CurrentHeroNode, targetHeroId);
+                    if (restoredCustom)
+                    {
+                        await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                        if (vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(vpkLoader.CurrentHeroNode))
+                        {
+                            _tabPaint?.SetHero(vpkLoader.CurrentHeroNode);
+                        }
+                    }
                 }
                 ShowToast("Previous session restored.");
             }, "Crash Session Recovery", err => ShowToast(err));

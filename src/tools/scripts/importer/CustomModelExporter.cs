@@ -141,6 +141,7 @@ namespace DeadlockPlayground.Importer
             public Dictionary<string, Transform3D> BoneLocalRestTransforms { get; } = new(StringComparer.OrdinalIgnoreCase);
             public Dictionary<string, Transform3D> BoneRestTransforms { get; } = new(StringComparer.OrdinalIgnoreCase);
             public byte[] OriginalHeroVmdlCBytes { get; set; }
+            public string SourceModVpkPath { get; set; } = "";
             public bool StabilizeNeckFloatingHead { get; set; } = false;
             public HashSet<string> PreservedCustomBoneNames { get; } = new(StringComparer.OrdinalIgnoreCase);
             /// <summary>
@@ -243,6 +244,15 @@ namespace DeadlockPlayground.Importer
                     if (cloned.Simulation == SimulationKind.ProxyCloth && boneCnt < 2 && !cloned.IsSynthetic)
                     {
                         cloned.Simulation = SimulationKind.Jiggle;
+                    }
+                    else if (cloned.IsSynthetic && cloned.Simulation == SimulationKind.ProxyCloth)
+                    {
+                        // Synthetic user-authored chains carry explicit per-bone hand-painted skin weights.
+                        // Exporting them as ProxyCloth deletes the real bones and re-binds 3D geometry onto flat 2D
+                        // proxy ribbons. Route all synthetic ProxyCloth chains to native bone-driven ClothChain
+                        // (rigid rod lengths, zero axial squash/stretch, 100% preserved hand-painted bone weights,
+                        // exact sculpted tip bone, and automatic bind-pose capsule clearance — zero name heuristics).
+                        cloned.Simulation = SimulationKind.Cloth;
                     }
                     bundle.PreservedChains.Add(cloned);
                     foreach (var bn in cloned.AppendedHeroBoneNames)
@@ -1800,9 +1810,9 @@ namespace DeadlockPlayground.Importer
             CancellationToken ct = default)
         {
             var result = new ModelExportResult();
-            if (bundle == null || bundle.Submeshes.Count == 0)
+            if (bundle == null || (bundle.Submeshes.Count == 0 && bundle.PreservedVanillaSubmeshes.Count == 0))
             {
-                result.ErrorMessage = "No custom submeshes provided in CustomModelExportBundle.";
+                result.ErrorMessage = "No custom or preserved submeshes provided in CustomModelExportBundle.";
                 return result;
             }
 
@@ -2124,22 +2134,25 @@ namespace DeadlockPlayground.Importer
                             return result;
                         }
 
-                        // Restore vanilla embedded animation blocks (ANIM, ASEQ, AGRP) into the compiled .vmdl_c.
-                        // CustomModelExporter compiles with a lightweight 1-frame 'bind_idle_ref' AnimationList to keep
-                        // ModelBoneFlags.Animation and CTRL.embedded_animation slots intact without slow/lossy DMX re-encoding.
-                        // Splicing the raw vanilla ANIM/ASEQ/AGRP payloads preserves 100% of embedded sequences (such as
-                        // respawn_countdown_idle, ui_main_menu, zipline loops, weapon idles, activities, and events) across all heroes.
-                        byte[] animSourceVmdlC = ResolveVanillaEmbeddedAnimSourceBytes(bundle, vmdlRel + "_c");
-                        if (animSourceVmdlC != null && animSourceVmdlC.Length > 32)
+                        // Only splice raw vanilla ANIM/ASEQ/AGRP as a fallback if resourcecompiler.exe did NOT already
+                        // compile the preserved vanilla embedded sequences into expectedVmdlC. Splicing over a model
+                        // that already compiled vanilla sequences + bind_idle_ref would overwrite AGRP/RED2 and strip
+                        // custom cloth/hair/jiggle physics bones from the compiled animation group!
+                        byte[] compiledCheckBytes = File.ReadAllBytes(expectedVmdlC);
+                        if (!HasRealEmbeddedAnimations(compiledCheckBytes, out _))
                         {
-                            if (SpliceVanillaEmbeddedAnimationsIntoCompiledVmdlC(expectedVmdlC, animSourceVmdlC, out int splicedCount, out string spliceMsg))
+                            byte[] animSourceVmdlC = ResolveVanillaEmbeddedAnimSourceBytes(bundle, vmdlRel + "_c");
+                            if (animSourceVmdlC != null && animSourceVmdlC.Length > 32)
                             {
-                                GD.Print($"[CustomModelExporter] {spliceMsg}");
-                                progress?.Report(new ExportProgressReport(0.855f, $"[INFO] Restored {splicedCount} vanilla embedded animation sequence(s) into '{Path.GetFileName(expectedVmdlC)}'."));
-                            }
-                            else if (!string.IsNullOrEmpty(spliceMsg))
-                            {
-                                GD.Print($"[CustomModelExporter] Embedded animation splice skipped: {spliceMsg}");
+                                if (SpliceVanillaEmbeddedAnimationsIntoCompiledVmdlC(expectedVmdlC, animSourceVmdlC, out int splicedCount, out string spliceMsg))
+                                {
+                                    GD.Print($"[CustomModelExporter] {spliceMsg}");
+                                    progress?.Report(new ExportProgressReport(0.855f, $"[INFO] Restored {splicedCount} vanilla embedded animation sequence(s) into '{Path.GetFileName(expectedVmdlC)}'."));
+                                }
+                                else if (!string.IsNullOrEmpty(spliceMsg))
+                                {
+                                    GD.Print($"[CustomModelExporter] Embedded animation splice skipped: {spliceMsg}");
+                                }
                             }
                         }
 
@@ -2466,37 +2479,54 @@ namespace DeadlockPlayground.Importer
                     }
 
                     // Resolve any PreservedVanillaSubmeshes whose PreserveVanillaVmatPath lacks a VPK directory
-                    if (basePackage != null && bundle?.PreservedVanillaSubmeshes != null)
+                    // Check SourceModVpkPath first (for kept surfaces from community base mods like Ralsei), then vanilla pak01_dir.vpk.
+                    if ((basePackage != null || (!string.IsNullOrWhiteSpace(bundle?.SourceModVpkPath) && File.Exists(bundle.SourceModVpkPath))) &&
+                        bundle?.PreservedVanillaSubmeshes != null)
                     {
-                        foreach (var keptSub in bundle.PreservedVanillaSubmeshes)
+                        Package sourceModPkgForVmat = null;
+                        try
                         {
-                            if (keptSub == null) continue;
-                            string cur = (keptSub.PreserveVanillaVmatPath ?? "").Replace('\\', '/').TrimStart('/');
-                            if (cur.Contains('/')) continue;
-
-                            string stem = !string.IsNullOrEmpty(cur)
-                                ? Path.GetFileNameWithoutExtension(cur)
-                                : SanitizeMaterialName(keptSub.MaterialName);
-                            if (string.IsNullOrEmpty(stem)) continue;
-
-                            string[] candidates =
+                            if (!string.IsNullOrWhiteSpace(bundle.SourceModVpkPath) && File.Exists(bundle.SourceModVpkPath))
                             {
-                                $"{modelFolderRel.TrimEnd('/')}/materials/{stem}.vmat_c",
-                                $"materials/{modelFolderRel.TrimEnd('/')}/{stem}.vmat_c",
-                                $"materials/models/heroes_wip/{bundle.HeroCodename}/{stem}.vmat_c",
-                                $"models/heroes_wip/{bundle.HeroCodename}/materials/{stem}.vmat_c",
-                                $"models/heroes_staging/{bundle.HeroCodename}/materials/{stem}.vmat_c"
-                            };
+                                sourceModPkgForVmat = new Package();
+                                sourceModPkgForVmat.Read(bundle.SourceModVpkPath);
+                            }
 
-                            foreach (string cand in candidates)
+                            foreach (var keptSub in bundle.PreservedVanillaSubmeshes)
                             {
-                                string normCand = cand.Replace('\\', '/').TrimStart('/');
-                                if (basePackage.FindEntry(normCand) != null)
+                                if (keptSub == null) continue;
+                                string cur = (keptSub.PreserveVanillaVmatPath ?? "").Replace('\\', '/').TrimStart('/');
+                                if (cur.Contains('/')) continue;
+
+                                string stem = !string.IsNullOrEmpty(cur)
+                                    ? Path.GetFileNameWithoutExtension(cur)
+                                    : SanitizeMaterialName(keptSub.MaterialName);
+                                if (string.IsNullOrEmpty(stem)) continue;
+
+                                string[] candidates =
                                 {
-                                    keptSub.PreserveVanillaVmatPath = normCand[..^2]; // strip "_c" -> ".vmat"
-                                    break;
+                                    $"{modelFolderRel.TrimEnd('/')}/materials/{stem}.vmat_c",
+                                    $"materials/{modelFolderRel.TrimEnd('/')}/{stem}.vmat_c",
+                                    $"materials/models/heroes_wip/{bundle.HeroCodename}/{stem}.vmat_c",
+                                    $"models/heroes_wip/{bundle.HeroCodename}/materials/{stem}.vmat_c",
+                                    $"models/heroes_staging/{bundle.HeroCodename}/materials/{stem}.vmat_c"
+                                };
+
+                                foreach (string cand in candidates)
+                                {
+                                    string normCand = cand.Replace('\\', '/').TrimStart('/');
+                                    if ((sourceModPkgForVmat != null && sourceModPkgForVmat.FindEntry(normCand) != null) ||
+                                        (basePackage != null && basePackage.FindEntry(normCand) != null))
+                                    {
+                                        keptSub.PreserveVanillaVmatPath = normCand[..^2]; // strip "_c" -> ".vmat"
+                                        break;
+                                    }
                                 }
                             }
+                        }
+                        finally
+                        {
+                            sourceModPkgForVmat?.Dispose();
                         }
                     }
                 }
@@ -2916,11 +2946,14 @@ namespace DeadlockPlayground.Importer
 
         /// <summary>
         /// Filters a vanilla <c>AnimationList</c> block to keep only <c>AnimBindPose</c> entries and
-        /// <c>AnimFile</c> entries whose staged <c>source_filename</c> exists in <paramref name="availableSubfileNames"/>.
+        /// <c>AnimFile</c> entries whose staged <c>source_filename</c> exists in <paramref name="availableSubfileNames"/>,
+        /// while ALWAYS appending <paramref name="bindIdleRefChild"/> (<c>bind_idle_ref</c>) so custom cloth/hair/jiggle
+        /// physics bones present in <c>{model}_anim_bind.smd</c> retain <c>ModelBoneFlags.Animation</c> in Source 2.
         /// </summary>
         private static string FilterAnimationListBlock(
             string blockText,
             HashSet<string> availableSubfileNames,
+            string bindIdleRefChild,
             out int preservedAnimFileCount)
         {
             preservedAnimFileCount = 0;
@@ -2933,11 +2966,15 @@ namespace DeadlockPlayground.Importer
             if (cb <= ob) return null;
 
             var keptChildren = new List<string>();
+            bool hasBindIdleRef = false;
             foreach (var childObj in SplitTopLevelKvObjects(blockText.Substring(ob + 1, cb - ob - 1)))
             {
                 string childClass = ExtractKvStringProperty(childObj, "_class");
                 if (string.Equals(childClass, "AnimFile", StringComparison.OrdinalIgnoreCase))
                 {
+                    string animName = ExtractKvStringProperty(childObj, "name");
+                    if (string.Equals(animName, "bind_idle_ref", StringComparison.OrdinalIgnoreCase))
+                        hasBindIdleRef = true;
                     string srcFile = ExtractKvStringProperty(childObj, "source_filename");
                     string leaf = !string.IsNullOrEmpty(srcFile) ? Path.GetFileName(srcFile.Replace('\\', '/')) : null;
                     if (!string.IsNullOrEmpty(leaf) && availableSubfileNames.Contains(leaf))
@@ -2955,6 +2992,11 @@ namespace DeadlockPlayground.Importer
             if (preservedAnimFileCount == 0)
                 return null;
 
+            if (!hasBindIdleRef && !string.IsNullOrWhiteSpace(bindIdleRefChild))
+            {
+                keptChildren.Add(bindIdleRefChild);
+            }
+
             var sb = new StringBuilder();
             sb.AppendLine("\t\t\t{");
             sb.AppendLine("\t\t\t\t_class = \"AnimationList\"");
@@ -2962,7 +3004,7 @@ namespace DeadlockPlayground.Importer
             sb.AppendLine("\t\t\t\t[");
             foreach (string child in keptChildren)
             {
-                sb.AppendLine("\t\t\t\t\t" + child.Trim() + ",");
+                sb.AppendLine("\t\t\t\t\t" + child.Trim().TrimEnd(',') + ",");
             }
             sb.AppendLine("\t\t\t\t]");
             sb.Append("\t\t\t}");
@@ -3163,11 +3205,7 @@ namespace DeadlockPlayground.Importer
                 if (vmdlNorm.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase)) vmdlNorm = vmdlNorm[..^2];
                 string animModelBase = Path.GetFileNameWithoutExtension(vmdlNorm);
                 if (string.IsNullOrEmpty(animModelBase)) animModelBase = hero;
-                string animListBlock =
-                    "\t\t\t{\r\n" +
-                    "\t\t\t\t_class = \"AnimationList\"\r\n" +
-                    "\t\t\t\tchildren = \r\n" +
-                    "\t\t\t\t[\r\n" +
+                string bindIdleRefChild =
                     "\t\t\t\t\t{\r\n" +
                     "\t\t\t\t\t\t_class = \"AnimFile\"\r\n" +
                     "\t\t\t\t\t\tname = \"bind_idle_ref\"\r\n" +
@@ -3188,7 +3226,13 @@ namespace DeadlockPlayground.Importer
                     "\t\t\t\t\t\tend_frame = -1\r\n" +
                     "\t\t\t\t\t\tframerate = -1.0\r\n" +
                     "\t\t\t\t\t\treverse = false\r\n" +
-                    "\t\t\t\t\t},\r\n" +
+                    "\t\t\t\t\t},";
+                string animListBlock =
+                    "\t\t\t{\r\n" +
+                    "\t\t\t\t_class = \"AnimationList\"\r\n" +
+                    "\t\t\t\tchildren = \r\n" +
+                    "\t\t\t\t[\r\n" +
+                    bindIdleRefChild + "\r\n" +
                     "\t\t\t\t]\r\n" +
                     "\t\t\t}";
 
@@ -3202,11 +3246,15 @@ namespace DeadlockPlayground.Importer
                     bundle.PreservedChains.Any(c => c != null && c.Policy == ChainPolicy.PreservePhysicsChain && c.Simulation == SimulationKind.Jiggle);
                 string expectedClothProxyLeaf = $"{animModelBase}_cloth_proxy.dmx";
                 string customClothProxyRelPath = $"{modelFolderRel}/{expectedClothProxyLeaf}";
-                bool hasCustomClothProxyFile = hasActivePhysicsChains && availableSubfileNames != null &&
+                // Only treat an available *_cloth_proxy.dmx as OUR custom procedural proxy when we actually have
+                // ProxyCloth-designated chains! Otherwise a vanilla hero's decompiled {hero}_cloth_proxy.dmx
+                // (extracted when keeping a rigid vanilla prop like _magician_wand) collides with expectedClothProxyLeaf,
+                // falsely sets hasCustomClothProxyFile = true, drops all ClothChains, and re-attaches stale vanilla cloth.
+                bool hasCustomClothProxyFile = hasProxyDesignatedChains && availableSubfileNames != null &&
                     availableSubfileNames.Any(f => Path.GetFileName(f).Equals(expectedClothProxyLeaf, StringComparison.OrdinalIgnoreCase));
-                // In hybrid mode (ProxyCloth chains in _cloth_proxy.dmx + Cloth chains in ClothChain), emit both without duplicating bones;
-                // Jiggle chains run strictly via JiggleBoneList (CollisionMask=0) and are never duplicated into ClothChain.
-                bool emitClothChainsInSoftbody = hasClothChainDesignated && (!hasCustomClothProxyFile || hasProxyDesignatedChains);
+                // Always emit ClothChain blocks whenever any chain is designated SimulationKind.Cloth
+                // (BuildSoftbodyVmdlBlock already skips Jiggle chains and skips ProxyCloth when skipProxyDesignated is true).
+                bool emitClothChainsInSoftbody = hasClothChainDesignated;
                 bool wroteClothProxyMeshList = false;
                 bool wroteSoftbody = false;
                 bool wroteJiggleList = false;
@@ -3267,7 +3315,7 @@ namespace DeadlockPlayground.Importer
                 {
                     if (cls == "AnimationList")
                     {
-                        string preservedAnimBlock = FilterAnimationListBlock(blockText, availableSubfileNames, out int preservedAnimCount);
+                        string preservedAnimBlock = FilterAnimationListBlock(blockText, availableSubfileNames, bindIdleRefChild, out int preservedAnimCount);
                         if (!string.IsNullOrEmpty(preservedAnimBlock) && preservedAnimCount > 0)
                         {
                             outSb.AppendLine(preservedAnimBlock + ",");
@@ -3326,14 +3374,28 @@ namespace DeadlockPlayground.Importer
                         continue;
                     }
 
-                    if (cls == "ClothProxyMeshList" && hasCustomClothProxyFile)
+                    if (cls == "ClothProxyMeshList")
                     {
-                        bool keepVanillaCloth = customRenderMeshes.Count > 1 || preservedWeaponEntries.Count > 0 ||
-                            (bundle.HasExplicitKeptVanillaFilter && (bundle.AllowedKeptVanillaDmxNames.Count > 0 || bundle.PreservedVanillaSubmeshes.Count > 0));
-                        string patchedProxyList = PatchClothProxyMeshListBlock(blockText, customClothProxyRelPath, keepVanillaEntries: keepVanillaCloth);
-                        outSb.AppendLine("\t\t\t" + patchedProxyList.TrimStart() + ",");
-                        wroteClothProxyMeshList = true;
-                        continue;
+                        bool keepVanillaBodyCloth =
+                            customRenderMeshes.Any(m => m.MeshName.EndsWith("_custom_accessories", StringComparison.OrdinalIgnoreCase)) ||
+                            (bundle.PreservedVanillaSubmeshes != null &&
+                             bundle.PreservedVanillaSubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Any(w => w > 0.01f)));
+
+                        if (hasCustomClothProxyFile)
+                        {
+                            string patchedProxyList = PatchClothProxyMeshListBlock(blockText, customClothProxyRelPath, keepVanillaEntries: keepVanillaBodyCloth);
+                            outSb.AppendLine("\t\t\t" + patchedProxyList.TrimStart() + ",");
+                            wroteClothProxyMeshList = true;
+                            continue;
+                        }
+                        if (hasActivePhysicsChains && !keepVanillaBodyCloth)
+                        {
+                            // Vanilla body mesh was replaced (only rigid props like wands/weapons kept);
+                            // strip the stale vanilla ClothProxyMeshList so dead vanilla coattail/cloth nodes
+                            // do not pollute FeModel or shadow custom ClothChain ropes.
+                            wroteClothProxyMeshList = true;
+                            continue;
+                        }
                     }
 
                     if (cls == "JiggleBoneList" && hasActivePhysicsChains)
@@ -4079,7 +4141,24 @@ namespace DeadlockPlayground.Importer
                 Vector3 tipDirWorld;
                 float tipLenMeters;
 
-                if (list.Count >= 2 && bundle.BoneRestTransforms.TryGetValue(list[^2], out Transform3D prevGlobal))
+                if (ch.IsSynthetic &&
+                    ch.SyntheticJointPositionsHeroSpace != null &&
+                    ch.SyntheticJointPositionsHeroSpace.Count > list.Count)
+                {
+                    Vector3 seg = ch.SyntheticJointPositionsHeroSpace[^1] - leafGlobal.Origin;
+                    float segLen = seg.Length();
+                    if (segLen > 1e-4f)
+                    {
+                        tipDirWorld = seg / segLen;
+                        tipLenMeters = segLen;
+                    }
+                    else
+                    {
+                        tipDirWorld = Vector3.Down;
+                        tipLenMeters = 0.07f;
+                    }
+                }
+                else if (list.Count >= 2 && bundle.BoneRestTransforms.TryGetValue(list[^2], out Transform3D prevGlobal))
                 {
                     Vector3 seg = leafGlobal.Origin - prevGlobal.Origin;
                     float segLen = seg.Length();
@@ -4637,6 +4716,13 @@ namespace DeadlockPlayground.Importer
                         {
                             dirSrcW = childXf.Pos - bXf.Pos;
                         }
+                        else if (ch.IsSynthetic &&
+                                 ch.SyntheticJointPositionsHeroSpace != null &&
+                                 ch.SyntheticJointPositionsHeroSpace.Count > bones.Count)
+                        {
+                            Vector3 tipSrc = GodotToSourcePosition(ch.SyntheticJointPositionsHeroSpace[^1]);
+                            dirSrcW = tipSrc - bXf.Pos;
+                        }
                         else if (boneParentByName != null &&
                                  boneParentByName.TryGetValue(bName, out string pName) &&
                                  !string.IsNullOrEmpty(pName) &&
@@ -5075,10 +5161,11 @@ namespace DeadlockPlayground.Importer
                     sb.AppendLine($"\t\t\t\t\t\t\t\t\t\t\tjoint_parent = \"{EscapeKvString(jParent)}\"");
                 if (emitLockTransRoot)
                 {
-                    // VRF ClothExtract.Chains.cs (Paige/Lash): a static scalp root that rotates to aim at its child
-                    // is authored with simulate = true + lock_translation = true + allow_rotation = true so CSDK13
-                    // compiles it as a free-rotating static node (outside RotLockStaticNodes) driving m_Ropes + m_Twists!
-                    sb.AppendLine("\t\t\t\t\t\t\t\t\t\t\tsimulate = true");
+                    // CSDK13 verified: a pinned root joint that stays locked in translation on its parent bone
+                    // while rotating freely to aim at its dynamic child must use simulate = false + allow_rotation = true
+                    // + lock_translation = true. Using simulate = true on a parentless root causes CSDK13 to compile
+                    // bone[0] as an unpinned DYNAMIC node instead of a FREE_ROT_STATIC node.
+                    sb.AppendLine("\t\t\t\t\t\t\t\t\t\t\tsimulate = false");
                     sb.AppendLine("\t\t\t\t\t\t\t\t\t\t\tallow_rotation = true");
                     sb.AppendLine("\t\t\t\t\t\t\t\t\t\t\tlock_translation = true");
                 }
@@ -5774,35 +5861,53 @@ namespace DeadlockPlayground.Importer
                     rowPin.Add(false);
                 }
 
-                // Append a single hem/leaf tip row continuing along the strand's natural rest direction
-                // (100% identical to CustomJiggleBoneDriver's AimAxisLocal * BoneLength = clamp(0.85 * segLen, 1.4..4.7 in)).
+                // Append a single hem/leaf tip row continuing along the strand's natural rest direction.
+                // For synthetic chains with user-sculpted SyntheticJointPositionsHeroSpace (N+1 points for N bones),
+                // use the exact authored final tip point instead of extrapolating pt[1]-pt[0] (which breaks bent
+                // ears/tails where segment 1->2 turns sharply or exceeds 6 inches!).
                 {
                     string lastBoneName = resolvedBones[^1].Name;
-                    System.Numerics.Vector3 tipDir;
-                    float segLenIn;
-                    if (rowPositions.Count >= 2)
+                    if (ch.IsSynthetic &&
+                        ch.SyntheticJointPositionsHeroSpace != null &&
+                        ch.SyntheticJointPositionsHeroSpace.Count > resolvedBones.Count)
                     {
-                        var seg = rowPositions[^1] - rowPositions[^2];
-                        segLenIn = seg.Length();
-                        tipDir = segLenIn > 0.1f ? seg / segLenIn : new System.Numerics.Vector3(0, 0, -1);
-                    }
-                    else if (pinParentBi >= 0 && pinParentBi < smdBones.Count)
-                    {
-                        var seg = rowPositions[0] - srcWorldPos[pinParentBi];
-                        segLenIn = seg.Length();
-                        tipDir = segLenIn > 0.1f ? seg / segLenIn : new System.Numerics.Vector3(0, 0, -1);
+                        Vector3 tipSrcGodot = GodotToSourcePosition(ch.SyntheticJointPositionsHeroSpace[^1]);
+                        var tipSrc = new System.Numerics.Vector3(tipSrcGodot.X, tipSrcGodot.Y, tipSrcGodot.Z);
+                        if ((tipSrc - rowPositions[^1]).LengthSquared() >= 0.04f)
+                        {
+                            rowPositions.Add(tipSrc);
+                            rowBoneNames.Add(lastBoneName);
+                            rowPin.Add(false);
+                        }
                     }
                     else
                     {
-                        segLenIn = 4.0f;
-                        tipDir = new System.Numerics.Vector3(0, 0, -1);
+                        System.Numerics.Vector3 tipDir;
+                        float segLenIn;
+                        if (rowPositions.Count >= 2)
+                        {
+                            var seg = rowPositions[^1] - rowPositions[^2];
+                            segLenIn = seg.Length();
+                            tipDir = segLenIn > 0.1f ? seg / segLenIn : new System.Numerics.Vector3(0, 0, -1);
+                        }
+                        else if (pinParentBi >= 0 && pinParentBi < smdBones.Count)
+                        {
+                            var seg = rowPositions[0] - srcWorldPos[pinParentBi];
+                            segLenIn = seg.Length();
+                            tipDir = segLenIn > 0.1f ? seg / segLenIn : new System.Numerics.Vector3(0, 0, -1);
+                        }
+                        else
+                        {
+                            segLenIn = 4.0f;
+                            tipDir = new System.Numerics.Vector3(0, 0, -1);
+                        }
+                        // Full 1.0x segment length for subdivided/ProxyCloth chains so the bottom proxy row lands dead on
+                        // the skirt hem instead of stopping 3–4 in short of the flared edge (1:1 with CustomJiggleBoneDriver).
+                        float tipLenIn = Math.Clamp(segLenIn * 1.0f, 1.4f, 6.0f);
+                        rowPositions.Add(rowPositions[^1] + tipDir * tipLenIn);
+                        rowBoneNames.Add(lastBoneName);
+                        rowPin.Add(false);
                     }
-                    // Full 1.0x segment length for subdivided/ProxyCloth chains so the bottom proxy row lands dead on
-                    // the skirt hem instead of stopping 3–4 in short of the flared edge (1:1 with CustomJiggleBoneDriver).
-                    float tipLenIn = Math.Clamp(segLenIn * 1.0f, 1.4f, 6.0f);
-                    rowPositions.Add(rowPositions[^1] + tipDir * tipLenIn);
-                    rowBoneNames.Add(lastBoneName);
-                    rowPin.Add(false);
                 }
 
                 // Extend proxy sheet past short leaf bones (e.g. ARP hair ending at Z=60 while mesh reaches Z=16)
@@ -6070,9 +6175,9 @@ namespace DeadlockPlayground.Importer
                     {
                         if (!TryBuildStrandRows(ch, out var rp, out var rbn, out var rpin, out int pinBi))
                             continue;
-                        // Never stitch short crown/bang tufts (e.g. hairpoof_l/r) into the back-hair sheet;
-                        // emit them as independent strips so they cannot form a 360° collar or 25+ in cross-head rods.
-                        if (isHeadGroup && IsCrownOrBangTuftChain(ch))
+                        // Never stitch synthetic user-authored chains (e.g. C_EARS_L/R, C_BREAST_L/R, C_TAIL + C_BUTTP_L/R)
+                        // or short crown/bang tufts into a shared cross-body sheet; emit each as an independent ribbon strip!
+                        if (ch.IsSynthetic || (isHeadGroup && IsCrownOrBangTuftChain(ch)))
                         {
                             EmitRibbonStrip(ch, rp, rbn, rpin, pinBi);
                             continue;

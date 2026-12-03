@@ -64,6 +64,8 @@ namespace DeadlockPlayground.UI
         private OptionButton _optSelChainSim;
         private readonly Button[] _chainSimSegButtons = new Button[3];
         private Label _lblSelChainSimHint;
+        private PanelContainer _boxChainWeightOverrideWarning;
+        private Label _lblChainWeightOverrideWarning;
         private Control _boxTab3WeightPaintHost;
         private HFlowContainer _boxTab3WeightBoneChips;
         private Button _btnChainWeightPaintToggle;
@@ -122,8 +124,21 @@ namespace DeadlockPlayground.UI
 
         private float _stressHeadPitchDeg = 0f;
         private float _stressCrouchLeanDeg = 0f;
+        private float _stressTorsoTwistDeg = 0f;
         private float _stressCurHeadPitchDeg = 0f;
         private float _stressCurCrouchLeanDeg = 0f;
+        private float _stressCurTorsoTwistDeg = 0f;
+        private bool _stressTorsoTwistLoop = false;
+        private float _stressTorsoTwistPhase = 0f;
+        private bool _stressBodySpin = false;
+        private float _stressBodySpinPhase = 0f;
+        private Basis _stressSavedHeroBasis = Basis.Identity;
+        private bool _stressHasSavedHeroRot = false;
+        private Node3D _stressTrackedHeroClone = null;
+        private readonly Dictionary<int, (Quaternion BaseRot, Quaternion WrittenRot)> _stressLastBonePose = new();
+        private readonly Dictionary<int, (Vector3 SavedPos, Quaternion SavedRot, bool TouchedPos, bool TouchedRot)> _stressSavedBonePoses = new();
+        private OptionButton _optStressMotionMode;
+        private VBoxContainer _boxStressVentOptions;
         private bool _stressWalkBackShake = false;
         private bool _stressDeepCrouch = false;
         private bool _stressSideSlide = false;
@@ -141,6 +156,10 @@ namespace DeadlockPlayground.UI
         private Label _lblValStressHeadPitch;
         private HSlider _sliderStressCrouchLean;
         private Label _lblValStressCrouchLean;
+        private HSlider _sliderStressTorsoTwist;
+        private Label _lblValStressTorsoTwist;
+        private Button _btnStressTorsoTwistLoop;
+        private Button _btnStressBodySpin;
         private Button _btnStressWalkShake;
         private Button _btnStressDeepCrouch;
         private Button _btnStressSideSlide;
@@ -929,6 +948,69 @@ namespace DeadlockPlayground.UI
 
             inspBox.AddChild(_boxClothSubdivCard);
 
+            // Contextual warning when an original (non-synthetic) chain is enabled for physics while
+            // saved Weight Paint overrides exist with 0% weight for its bones (so the chain looks static).
+            _boxChainWeightOverrideWarning = new PanelContainer
+            {
+                ThemeTypeVariation = "InspectorSectionPanel",
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                Visible = false
+            };
+            var warnPad = new MarginContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            warnPad.AddThemeConstantOverride("margin_left", 8);
+            warnPad.AddThemeConstantOverride("margin_right", 8);
+            warnPad.AddThemeConstantOverride("margin_top", 6);
+            warnPad.AddThemeConstantOverride("margin_bottom", 6);
+            var warnCol = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            warnCol.AddThemeConstantOverride("separation", 6);
+            _lblChainWeightOverrideWarning = new Label
+            {
+                Text = "⚠ Saved Weight Paint overrides contain 0% weight for this original bone chain, so it will appear static. Paint weights onto its bones or reset Weight Paint overrides to restore the original model's weights.",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+            };
+            ImporterStyle.ApplyFontSize(_lblChainWeightOverrideWarning, ImporterStyle.FontHint);
+            _lblChainWeightOverrideWarning.AddThemeColorOverride("font_color", new Color(1.0f, 0.78f, 0.32f));
+            warnCol.AddChild(_lblChainWeightOverrideWarning);
+
+            var warnBtnRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            warnBtnRow.AddThemeConstantOverride("h_separation", 6);
+            warnBtnRow.AddThemeConstantOverride("v_separation", 4);
+            var btnWarnPaint = new Button
+            {
+                Text = "Paint Chain Weights",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(128, 26)
+            };
+            btnWarnPaint.Pressed += () =>
+            {
+                if (_btnChainWeightPaintToggle != null)
+                    _btnChainWeightPaintToggle.ButtonPressed = true;
+            };
+            var btnWarnReset = new Button
+            {
+                Text = "Reset Weight Overrides",
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(148, 26),
+                TooltipText = "Clears saved Weight Paint overrides across all surfaces and restores the model's original .glb bone weights."
+            };
+            btnWarnReset.Pressed += () =>
+            {
+                _customSkinOverrides.Clear();
+                _baselineSkinOverrides.Clear();
+                UpdatePaintOverrideLabel();
+                UpdateChainWeightOverrideWarningUI();
+                MarkRemapStaleAndRefresh();
+                if (ImporterMemoryGuard.LightMode) TriggerRealtimeRigUpdate();
+                SetBottomStatus("Cleared saved Weight Paint overrides — original model bone weights restored.", StatusTone.Success);
+            };
+            warnBtnRow.AddChild(btnWarnPaint);
+            warnBtnRow.AddChild(btnWarnReset);
+            warnCol.AddChild(warnBtnRow);
+            warnPad.AddChild(warnCol);
+            _boxChainWeightOverrideWarning.AddChild(warnPad);
+            inspBox.AddChild(_boxChainWeightOverrideWarning);
+
             // Quick Action Row: Apply to Siblings | Paint Weights -> | Pin Root Rigid
             var topQuickRow = new HFlowContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             topQuickRow.AddThemeConstantOverride("h_separation", 6);
@@ -1084,6 +1166,11 @@ namespace DeadlockPlayground.UI
                 _selectedChain.Policy = (ChainPolicy)_optSelChainPolicy.GetItemId((int)idx);
                 MarkRemapStaleAndRefresh();
                 RefreshClothingChainsPanel();
+                UpdateChainWeightOverrideWarningUI();
+                if (IsOriginalChainMaskedByWeightOverrides(_selectedChain))
+                {
+                    SetBottomStatus($"⚠ '{_selectedChain.Name}' has 0% weight in saved Weight Paint overrides — paint weights or reset Weight Overrides to animate it.", StatusTone.Warning);
+                }
             };
             polRow.AddChild(_optSelChainPolicy);
             advBody.AddChild(polRow);
@@ -2698,10 +2785,69 @@ namespace DeadlockPlayground.UI
 
                 _selectedChainJointIndex = -1;
                 RefreshChainJointListUI();
+                UpdateChainWeightOverrideWarningUI();
             }
             finally
             {
                 _isUpdatingChainInspector = false;
+            }
+        }
+
+        private bool IsOriginalChainMaskedByWeightOverrides(BoneChainDef ch)
+        {
+            if (ch == null || ch.IsSynthetic || ch.Policy != ChainPolicy.PreservePhysicsChain)
+                return false;
+            if (_customSkinOverrides == null || _customSkinOverrides.Count == 0)
+                return false;
+
+            var chainBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (ch.AppendedHeroBoneNames != null)
+            {
+                foreach (string bn in ch.AppendedHeroBoneNames)
+                    if (!string.IsNullOrWhiteSpace(bn)) chainBones.Add(bn);
+            }
+            if (ch.SourceBoneNames != null)
+            {
+                foreach (string bn in ch.SourceBoneNames)
+                {
+                    if (string.IsNullOrWhiteSpace(bn)) continue;
+                    chainBones.Add(bn);
+                    chainBones.Add(AddClothingChainTool.SanitizeBoneBasePublic(bn));
+                }
+            }
+            if (chainBones.Count == 0) return false;
+
+            foreach (var ov in _customSkinOverrides.Values)
+            {
+                if (ov?.BonePalette == null || ov.PaletteIndices == null || ov.Weights == null) continue;
+                var matchingPaletteIndices = new HashSet<int>();
+                for (int p = 0; p < ov.BonePalette.Length; p++)
+                {
+                    string pName = ov.BonePalette[p];
+                    if (!string.IsNullOrEmpty(pName) && chainBones.Contains(pName))
+                        matchingPaletteIndices.Add(p);
+                }
+                if (matchingPaletteIndices.Count == 0) continue;
+
+                int n = Math.Min(ov.PaletteIndices.Length, ov.Weights.Length);
+                for (int i = 0; i < n; i++)
+                {
+                    if (ov.Weights[i] > 1e-4f && matchingPaletteIndices.Contains(ov.PaletteIndices[i]))
+                        return false;
+                }
+            }
+            return true;
+        }
+
+        private void UpdateChainWeightOverrideWarningUI()
+        {
+            if (_boxChainWeightOverrideWarning == null) return;
+            bool masked = IsOriginalChainMaskedByWeightOverrides(_selectedChain);
+            _boxChainWeightOverrideWarning.Visible = masked;
+            if (masked && _lblChainWeightOverrideWarning != null && _selectedChain != null)
+            {
+                _lblChainWeightOverrideWarning.Text =
+                    $"⚠ Saved Weight Paint overrides contain 0% weight for '{_selectedChain.Name}', so it will appear static. Paint weights onto its bones or reset Weight Paint overrides to restore the original model's weights.";
             }
         }
 
@@ -2962,12 +3108,31 @@ namespace DeadlockPlayground.UI
             _btnStressWalkShake?.SetPressedNoSignal(walkShake);
             if (stopVent)
             {
+                _stressTorsoTwistDeg = 0f;
+                _stressTorsoTwistLoop = false;
+                _stressTorsoTwistPhase = 0f;
+                _stressBodySpin = false;
+                _stressBodySpinPhase = 0f;
+                _sliderStressTorsoTwist?.SetValueNoSignal(0.0);
+                if (_lblValStressTorsoTwist != null) _lblValStressTorsoTwist.Text = "0°";
+                _btnStressTorsoTwistLoop?.SetPressedNoSignal(false);
+                _btnStressBodySpin?.SetPressedNoSignal(false);
+                _optStressMotionMode?.Select(0);
+                if (_boxStressVentOptions != null) _boxStressVentOptions.Visible = false;
+                if (_stressHasSavedHeroRot && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+                {
+                    _previewHeroClone.Basis = _stressSavedHeroBasis;
+                    _stressHasSavedHeroRot = false;
+                }
                 _stressDeepCrouch = false;
                 _stressSideSlide = false;
                 _stressSideSlideTimer = 0f;
                 _btnStressDeepCrouch?.SetPressedNoSignal(false);
                 _btnStressSideSlide?.SetPressedNoSignal(false);
                 SetVentStressMode(VentStressMode.None);
+                _stressLastBonePose.Clear();
+                if (!(_previewAnimPlayer?.IsPlaying() ?? false))
+                    ResetStressTestBonesToRest();
             }
             if (!walkShake && _stressHasSavedHeroPos && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
             {
@@ -3003,22 +3168,80 @@ namespace DeadlockPlayground.UI
         /// ballistic launch impulses in _Process so artists can stress-test hair/cloth physics and body capsules
         /// live without launching Deadlock. Returns true if any stress-test pose or motion is currently active.
         /// </summary>
+        private void ApplyStressMotionModeSelection(int modeId)
+        {
+            // Reset all motion modes cleanly before activating the selected one
+            _stressTorsoTwistLoop = false;
+            _stressTorsoTwistPhase = 0f;
+            _stressBodySpin = false;
+            _stressBodySpinPhase = 0f;
+            _stressWalkBackShake = false;
+            _stressDeepCrouch = false;
+            _stressSideSlide = false;
+            _stressSideSlideTimer = 0f;
+            if (_stressHasSavedHeroPos && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+            {
+                _previewHeroClone.Position = _stressSavedHeroPos;
+                _stressHasSavedHeroPos = false;
+            }
+            if (_stressHasSavedHeroRot && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+            {
+                _previewHeroClone.Basis = _stressSavedHeroBasis;
+                _stressHasSavedHeroRot = false;
+            }
+            SetVentStressMode(VentStressMode.None);
+
+            switch (modeId)
+            {
+                case 1: _stressTorsoTwistLoop = true; break;
+                case 2: _stressBodySpin = true; break;
+                case 3: _stressWalkBackShake = true; break;
+                case 4: _stressDeepCrouch = true; break;
+                case 5: _stressSideSlide = true; break;
+                case 6: SetVentStressMode(VentStressMode.MidMap1000); break;
+                case 7: SetVentStressMode(VentStressMode.Endgame1200); break;
+            }
+            if (_boxStressVentOptions != null)
+                _boxStressVentOptions.Visible = (modeId == 6 || modeId == 7 || modeId == 5);
+        }
+
         private bool ApplyPhysicsStressTestInProcess(double delta)
         {
             if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton)) return false;
+
+            // If _previewHeroClone was rebuilt during a live re-rig, clear stale saved transforms/bone poses!
+            if (!ReferenceEquals(_stressTrackedHeroClone, _previewHeroClone))
+            {
+                _stressTrackedHeroClone = _previewHeroClone;
+                _stressHasSavedHeroPos = false;
+                _stressHasSavedHeroRot = false;
+                _stressLastBonePose.Clear();
+                _stressSavedBonePoses.Clear();
+            }
 
             // Smoothly sweep current stress pose toward target (~240 deg/s) so preset clicks behave
             // like real mouse look / crouch transitions instead of teleporting hair/skirt through the body.
             float stepDeg = MathF.Max(1f, (float)delta * 240f);
             _stressCurHeadPitchDeg = Mathf.MoveToward(_stressCurHeadPitchDeg, _stressHeadPitchDeg, stepDeg);
             _stressCurCrouchLeanDeg = Mathf.MoveToward(_stressCurCrouchLeanDeg, _stressCrouchLeanDeg, stepDeg);
+            float targetTorsoTwist = _stressTorsoTwistDeg;
+            if (_stressTorsoTwistLoop)
+            {
+                _stressTorsoTwistPhase += (float)delta * 2.4f;
+                targetTorsoTwist = MathF.Sin(_stressTorsoTwistPhase) * 55.0f;
+            }
+            _stressCurTorsoTwistDeg = Mathf.MoveToward(_stressCurTorsoTwistDeg, targetTorsoTwist, stepDeg);
             float targetDeepCrouch = (_stressDeepCrouch || (_stressSideSlide && _stressSideSlideTimer >= 1.4f)) ? 1.0f : 0.0f;
             _stressCurDeepCrouchBlend = Mathf.MoveToward(_stressCurDeepCrouchBlend, targetDeepCrouch, (float)delta * 4.5f);
 
             bool anyActive = MathF.Abs(_stressHeadPitchDeg) > 0.25f ||
                              MathF.Abs(_stressCrouchLeanDeg) > 0.25f ||
+                             MathF.Abs(_stressTorsoTwistDeg) > 0.25f ||
                              MathF.Abs(_stressCurHeadPitchDeg) > 0.25f ||
                              MathF.Abs(_stressCurCrouchLeanDeg) > 0.25f ||
+                             MathF.Abs(_stressCurTorsoTwistDeg) > 0.25f ||
+                             _stressTorsoTwistLoop ||
+                             _stressBodySpin ||
                              _stressDeepCrouch ||
                              _stressCurDeepCrouchBlend > 0.005f ||
                              _stressSideSlide ||
@@ -3041,6 +3264,12 @@ namespace DeadlockPlayground.UI
                         _previewHeroClone.Position = _stressSavedHeroPos;
                         _stressHasSavedHeroPos = false;
                     }
+                    if (_stressHasSavedHeroRot && _previewHeroClone != null && GodotObject.IsInstanceValid(_previewHeroClone))
+                    {
+                        _previewHeroClone.Basis = _stressSavedHeroBasis;
+                        _stressHasSavedHeroRot = false;
+                    }
+                    _stressLastBonePose.Clear();
                     if (!(_previewAnimPlayer?.IsPlaying() ?? false))
                     {
                         ResetStressTestBonesToRest();
@@ -3068,6 +3297,23 @@ namespace DeadlockPlayground.UI
                     // Smooth back-and-forth surge (~0.45 m) to induce backward-walk inertial swing
                     float zOff = MathF.Sin(_stressShakePhase) * 0.45f;
                     _previewHeroClone.Position = _stressSavedHeroPos + new Vector3(0f, 0f, zOff);
+                }
+
+                if (_stressBodySpin)
+                {
+                    if (!_stressHasSavedHeroRot)
+                    {
+                        _stressSavedHeroBasis = _previewHeroClone.Basis.Orthonormalized();
+                        _stressHasSavedHeroRot = true;
+                    }
+                    // Apply pure world-Up yaw via Basis composition (never Euler += Y, which tilts tilted rigs horizontal!)
+                    _stressBodySpinPhase = (_stressBodySpinPhase + (float)delta * 2.6f) % Mathf.Tau;
+                    _previewHeroClone.Basis = (new Basis(Vector3.Up, _stressBodySpinPhase) * _stressSavedHeroBasis).Orthonormalized();
+                }
+                else if (_stressHasSavedHeroRot)
+                {
+                    _previewHeroClone.Basis = _stressSavedHeroBasis;
+                    _stressHasSavedHeroRot = false;
                 }
 
                 // 1b. Deadlock Air Vent (trigger_catapult) ballistic simulation via exact inertial frame injection
@@ -3226,7 +3472,7 @@ namespace DeadlockPlayground.UI
                 return -1;
             }
 
-            void ApplyHeroPitchToBone(float degAroundHeroRight, params string[] boneNames)
+            void ApplyHeroPitchYawToBone(float degAroundHeroRight, float degAroundHeroUp, params string[] boneNames)
             {
                 int bIdx = FindBoneCI(boneNames);
                 if (bIdx < 0) return;
@@ -3238,31 +3484,84 @@ namespace DeadlockPlayground.UI
                     : Basis.Identity;
 
                 bool keyedByAnim = animPlaying && AnimHasRotationTrack(resolvedName);
-                Quaternion baseRot = keyedByAnim
-                    ? _previewHeroSkeleton.GetBonePoseRotation(bIdx)
-                    : _previewHeroSkeleton.GetBoneRest(bIdx).Basis.Orthonormalized().GetRotationQuaternion();
-
-                if (MathF.Abs(degAroundHeroRight) < 0.05f)
+                Quaternion curPoseRot = _previewHeroSkeleton.GetBonePoseRotation(bIdx);
+                Quaternion baseRot;
+                if (keyedByAnim)
                 {
-                    if (!keyedByAnim) _previewHeroSkeleton.SetBonePoseRotation(bIdx, baseRot);
+                    // Guard against compounding deltaQ on top of our own previous frame when AnimationPlayer
+                    // is paused (SpeedScale == 0), held at the end of a non-looping clip, or didn't advance this frame!
+                    if (_stressLastBonePose.TryGetValue(bIdx, out var prev) &&
+                        MathF.Abs(curPoseRot.Dot(prev.WrittenRot)) > 0.99995f)
+                    {
+                        baseRot = prev.BaseRot;
+                    }
+                    else
+                    {
+                        baseRot = curPoseRot;
+                    }
+                }
+                else
+                {
+                    baseRot = _previewHeroSkeleton.GetBoneRest(bIdx).Basis.Orthonormalized().GetRotationQuaternion();
+                }
+
+                bool hasPitch = MathF.Abs(degAroundHeroRight) >= 0.05f;
+                bool hasYaw = MathF.Abs(degAroundHeroUp) >= 0.05f;
+                if (!hasPitch && !hasYaw)
+                {
+                    _stressLastBonePose.Remove(bIdx);
+                    if (!keyedByAnim && _stressSavedBonePoses.TryGetValue(bIdx, out var savedBone) && savedBone.TouchedRot)
+                    {
+                        _previewHeroSkeleton.SetBonePoseRotation(bIdx, savedBone.SavedRot);
+                        if (!savedBone.TouchedPos) _stressSavedBonePoses.Remove(bIdx);
+                        else _stressSavedBonePoses[bIdx] = (savedBone.SavedPos, savedBone.SavedRot, savedBone.TouchedPos, false);
+                    }
                     return;
                 }
 
-                // In Godot hero space (+Z forward, +Y up, +X hero left), rotating around +X by +angle pitches DOWN (forward lean),
-                // and rotating by -angle pitches UP (looking upward).
-                Vector3 localAxis = (parentGlobalBasis.Inverse() * Vector3.Right).Normalized();
-                if (localAxis.LengthSquared() < 0.5f) return;
-                Quaternion deltaQ = new Quaternion(localAxis, Mathf.DegToRad(degAroundHeroRight));
-                _previewHeroSkeleton.SetBonePoseRotation(bIdx, (deltaQ * baseRot).Normalized());
+                if (!keyedByAnim)
+                {
+                    if (!_stressSavedBonePoses.TryGetValue(bIdx, out var saved))
+                    {
+                        _stressSavedBonePoses[bIdx] = (_previewHeroSkeleton.GetBonePosePosition(bIdx), curPoseRot, false, true);
+                        baseRot = curPoseRot;
+                    }
+                    else
+                    {
+                        if (!saved.TouchedRot)
+                            _stressSavedBonePoses[bIdx] = (saved.SavedPos, curPoseRot, saved.TouchedPos, true);
+                        baseRot = saved.TouchedRot ? saved.SavedRot : curPoseRot;
+                    }
+                }
+
+                Basis parentInv = parentGlobalBasis.Inverse();
+                Quaternion deltaQ = Quaternion.Identity;
+                if (hasYaw)
+                {
+                    Vector3 localUp = (parentInv * Vector3.Up).Normalized();
+                    if (localUp.LengthSquared() >= 0.5f)
+                        deltaQ = new Quaternion(localUp, Mathf.DegToRad(degAroundHeroUp)) * deltaQ;
+                }
+                if (hasPitch)
+                {
+                    // In Godot hero space (+Z forward, +Y up, +X hero left), rotating around +X by +angle pitches DOWN (forward lean),
+                    // and rotating by -angle pitches UP (looking upward).
+                    Vector3 localRight = (parentInv * Vector3.Right).Normalized();
+                    if (localRight.LengthSquared() >= 0.5f)
+                        deltaQ = new Quaternion(localRight, Mathf.DegToRad(degAroundHeroRight)) * deltaQ;
+                }
+                Quaternion finalRot = (deltaQ * baseRot).Normalized();
+                _previewHeroSkeleton.SetBonePoseRotation(bIdx, finalRot);
+                _stressLastBonePose[bIdx] = (baseRot, finalRot);
             }
 
             float totalCrouchLean = _stressCurCrouchLeanDeg + (_stressCurDeepCrouchBlend * 22.0f);
-            ApplyHeroPitchToBone(totalCrouchLean * 0.30f, "spine_1");
-            ApplyHeroPitchToBone(totalCrouchLean * 0.35f, "spine_2");
-            ApplyHeroPitchToBone(totalCrouchLean * 0.35f, "spine_3");
+            ApplyHeroPitchYawToBone(totalCrouchLean * 0.30f, _stressCurTorsoTwistDeg * 0.20f, "spine_1");
+            ApplyHeroPitchYawToBone(totalCrouchLean * 0.35f, _stressCurTorsoTwistDeg * 0.35f, "spine_2");
+            ApplyHeroPitchYawToBone(totalCrouchLean * 0.35f, _stressCurTorsoTwistDeg * 0.45f, "spine_3");
             // Positive _stressCurHeadPitchDeg = Look Up => negative rotation around +X
-            ApplyHeroPitchToBone(-_stressCurHeadPitchDeg * 0.30f, "neck_0", "neck");
-            ApplyHeroPitchToBone(-_stressCurHeadPitchDeg * 0.70f, "head");
+            ApplyHeroPitchYawToBone(-_stressCurHeadPitchDeg * 0.30f, 0f, "neck_0", "neck");
+            ApplyHeroPitchYawToBone(-_stressCurHeadPitchDeg * 0.70f, 0f, "head");
 
             // Procedural Deep Crouch (90° thigh forward lift + knee bend + pelvis drop) for live skirt-clipping testing
             if (_stressCurDeepCrouchBlend > 0.005f)
@@ -3274,17 +3573,44 @@ namespace DeadlockPlayground.UI
                     Basis pelParentBasis = pelParent >= 0
                         ? _previewHeroSkeleton.GetBoneGlobalPose(pelParent).Basis.Orthonormalized()
                         : Basis.Identity;
-                    Vector3 basePelPos = animPlaying
-                        ? _previewHeroSkeleton.GetBonePosePosition(pelIdx)
-                        : _previewHeroSkeleton.GetBoneRest(pelIdx).Origin;
+                    Vector3 curPelPos = _previewHeroSkeleton.GetBonePosePosition(pelIdx);
+                    Vector3 basePelPos;
+                    if (animPlaying)
+                    {
+                        basePelPos = curPelPos;
+                    }
+                    else
+                    {
+                        if (!_stressSavedBonePoses.TryGetValue(pelIdx, out var savedPel))
+                        {
+                            _stressSavedBonePoses[pelIdx] = (curPelPos, _previewHeroSkeleton.GetBonePoseRotation(pelIdx), true, false);
+                            basePelPos = curPelPos;
+                        }
+                        else
+                        {
+                            if (!savedPel.TouchedPos)
+                                _stressSavedBonePoses[pelIdx] = (curPelPos, savedPel.SavedRot, true, savedPel.TouchedRot);
+                            basePelPos = savedPel.TouchedPos ? savedPel.SavedPos : curPelPos;
+                        }
+                    }
                     Vector3 dropLocal = pelParentBasis.Inverse() * new Vector3(0f, -0.34f * _stressCurDeepCrouchBlend, 0f);
                     _previewHeroSkeleton.SetBonePosePosition(pelIdx, basePelPos + dropLocal);
                 }
                 // Rotate thighs forward (-80° around +X) and knees back (+95° around +X)
-                ApplyHeroPitchToBone(-80.0f * _stressCurDeepCrouchBlend, "leg_upper_L");
-                ApplyHeroPitchToBone(-80.0f * _stressCurDeepCrouchBlend, "leg_upper_R");
-                ApplyHeroPitchToBone(95.0f * _stressCurDeepCrouchBlend, "leg_lower_L");
-                ApplyHeroPitchToBone(95.0f * _stressCurDeepCrouchBlend, "leg_lower_R");
+                ApplyHeroPitchYawToBone(-80.0f * _stressCurDeepCrouchBlend, 0f, "leg_upper_L");
+                ApplyHeroPitchYawToBone(-80.0f * _stressCurDeepCrouchBlend, 0f, "leg_upper_R");
+                ApplyHeroPitchYawToBone(95.0f * _stressCurDeepCrouchBlend, 0f, "leg_lower_L");
+                ApplyHeroPitchYawToBone(95.0f * _stressCurDeepCrouchBlend, 0f, "leg_lower_R");
+            }
+            else
+            {
+                int pelIdx = FindBoneCI("pelvis");
+                if (!animPlaying && pelIdx >= 0 && _stressSavedBonePoses.TryGetValue(pelIdx, out var savedPel) && savedPel.TouchedPos)
+                {
+                    _previewHeroSkeleton.SetBonePosePosition(pelIdx, savedPel.SavedPos);
+                    if (!savedPel.TouchedRot) _stressSavedBonePoses.Remove(pelIdx);
+                    else _stressSavedBonePoses[pelIdx] = (savedPel.SavedPos, savedPel.SavedRot, false, savedPel.TouchedRot);
+                }
             }
             return true;
         }
@@ -3292,15 +3618,19 @@ namespace DeadlockPlayground.UI
         private void ResetStressTestBonesToRest()
         {
             if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton)) return;
-            string[] stressBones = { "pelvis", "spine_1", "spine_2", "spine_3", "neck_0", "head", "leg_upper_L", "leg_upper_R", "leg_lower_L", "leg_lower_R" };
-            foreach (string bn in stressBones)
+            // Restore ONLY bones actually modified by Stress Test back to their saved pre-stress poses!
+            // Never blindly overwrite pelvis with GetBoneRest(pelvis), which is raw Z-up (-90° horizontal) on Source 2 skeletons.
+            foreach (var kv in _stressSavedBonePoses)
             {
-                int bIdx = _previewHeroSkeleton.FindBone(bn);
-                if (bIdx < 0) continue;
-                var rest = _previewHeroSkeleton.GetBoneRest(bIdx);
-                _previewHeroSkeleton.SetBonePosePosition(bIdx, rest.Origin);
-                _previewHeroSkeleton.SetBonePoseRotation(bIdx, rest.Basis.Orthonormalized().GetRotationQuaternion());
+                int bIdx = kv.Key;
+                if (bIdx < 0 || bIdx >= _previewHeroSkeleton.GetBoneCount()) continue;
+                if (kv.Value.TouchedPos)
+                    _previewHeroSkeleton.SetBonePosePosition(bIdx, kv.Value.SavedPos);
+                if (kv.Value.TouchedRot)
+                    _previewHeroSkeleton.SetBonePoseRotation(bIdx, kv.Value.SavedRot);
             }
+            _stressSavedBonePoses.Clear();
+            _stressLastBonePose.Clear();
         }
 
         private void ApplyChainParamsLiveToDriver()
@@ -4690,7 +5020,10 @@ namespace DeadlockPlayground.UI
             }
             MarkRemapStaleAndRefresh();
             if (ImporterMemoryGuard.LightMode) TriggerRealtimeRigUpdate();
-            _dirtySyntheticChainIds.Clear();
+            // Do NOT clear _dirtySyntheticChainIds here — TriggerRealtimeRigUpdate() is debounced, so
+            // clearing it before ExecuteRealtimeRigUpdate() runs leaves SyntheticChainsToRebind empty
+            // after PurgeSyntheticChainFromSkinOverrides() already wiped the chain's painted weights!
+            // ExecuteRealtimeRigUpdate() clears the consumed IDs once RigAndBind finishes.
             UpdateSyntheticApplyButtonVisual();
             RedrawSyntheticChainPreview();
             SetBottomStatus($"Bound '{_selectedChain.Name}' — live physics active (click 'Edit 3D' to adjust joints again).", StatusTone.Success);
@@ -5028,10 +5361,14 @@ namespace DeadlockPlayground.UI
                 if (string.IsNullOrEmpty(newAnchor) || string.Equals(newAnchor, _selectedChain.AnchorHeroBone, StringComparison.OrdinalIgnoreCase))
                     return;
                 _selectedChain.AnchorHeroBone = newAnchor;
-                MarkSyntheticChainDirty(_selectedChain);
-                UpdateSyntheticApplyButtonVisual();
+                // Re-parenting a synthetic chain's anchor bone does NOT change its bone names or world-space
+                // joint positions, so reparent live without marking it dirty or purging hand-painted weights!
+                if (_isGizmoEditingSyntheticChain && !IsWeightPaintActive())
+                    SetSyntheticChainGizmoActive(false);
                 RefreshClothingChainsPanel();
-                SetBottomStatus($"Anchored '{_selectedChain.Name}' to '{newAnchor}' — click 'Snap Anchor' in the 3D toolbar if you also want to move the root there.", StatusTone.Info);
+                MarkRemapStaleAndRefresh();
+                if (ImporterMemoryGuard.LightMode) TriggerRealtimeRigUpdate();
+                SetBottomStatus($"Re-anchored '{_selectedChain.Name}' to '{newAnchor}' (hand-painted weights preserved).", StatusTone.Success);
             };
             anchorRow.AddChild(_optSynAnchorBone);
             _boxSynPropsBody.AddChild(anchorRow);

@@ -60,6 +60,9 @@ public partial class VpkLoaderTest : Node3D
     private IFileLoader _currentFileLoader;
     public IFileLoader CurrentFileLoader => _currentFileLoader;
 
+    public static VpkLoaderTest ActiveInstance { get; private set; }
+    private readonly object _addonLock = new();
+
     private Package _basePackage;
     private Package _corePackage;
     private Package _addonPackage;
@@ -160,19 +163,24 @@ public partial class VpkLoaderTest : Node3D
 
         if (composite != null && !string.IsNullOrEmpty(AddonVpkPath) && File.Exists(AddonVpkPath))
         {
-            try
+            lock (_addonLock)
             {
-                _addonPackage?.Dispose();
-                _addonPackage = new Package();
-                _addonPackage.Read(AddonVpkPath);
-                IFileLoader addonLoader = new GameFileLoader(_addonPackage, "");
-                _currentFileLoader = new DualLayerGameFileLoader(addonLoader, composite);
-            }
-            catch
-            {
-                _addonPackage?.Dispose();
-                _addonPackage = null;
-                _currentFileLoader = composite;
+                try
+                {
+                    _addonPackage?.Dispose();
+                    _addonPackage = new Package();
+                    var fs = new FileStream(AddonVpkPath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    _addonPackage.SetFileName(AddonVpkPath);
+                    _addonPackage.Read(fs);
+                    IFileLoader addonLoader = new GameFileLoader(_addonPackage, "");
+                    _currentFileLoader = new DualLayerGameFileLoader(addonLoader, composite);
+                }
+                catch
+                {
+                    _addonPackage?.Dispose();
+                    _addonPackage = null;
+                    _currentFileLoader = composite;
+                }
             }
         }
         else
@@ -203,20 +211,54 @@ public partial class VpkLoaderTest : Node3D
 	}
 
 	/// <summary>
-	/// Releases any open memory-mapped file handles on the currently mounted addon VPK
+	/// Releases any open file handles on the currently mounted addon VPK
 	/// so the file can be safely overwritten or moved during mod export.
 	/// </summary>
 	public void ReleaseAddonFileLocks()
 	{
-		_currentFileLoader = null;
-		if (_addonPackage != null)
+		lock (_addonLock)
 		{
-			try
+			_currentFileLoader = null;
+			if (_addonPackage != null)
 			{
-				_addonPackage.Dispose();
+				try
+				{
+					_addonPackage.Dispose();
+				}
+				catch { }
+				_addonPackage = null;
 			}
-			catch { }
-			_addonPackage = null;
+		}
+	}
+
+	/// <summary>
+	/// Thread-safe static helper called by <c>SkinExporter</c> right before moving or overwriting
+	/// an addon VPK in Priority Mode / Overwrite Mode so live preview handles never lock the file.
+	/// </summary>
+	public static void ReleaseAllAddonFileLocks()
+	{
+		var inst = ActiveInstance;
+		if (inst != null && GodotObject.IsInstanceValid(inst))
+		{
+			inst.ReleaseAddonFileLocks();
+		}
+	}
+
+	/// <summary>
+	/// Updates the mounted <see cref="AddonVpkPath"/> if Priority Mode relocated the source mod VPK
+	/// to a higher slot (e.g. pak26_dir.vpk -> pak29_dir.vpk) so subsequent edits/exports stay valid.
+	/// </summary>
+	public static void NotifyAddonVpkRelocated(string oldPath, string newPath)
+	{
+		var inst = ActiveInstance;
+		if (inst == null || !GodotObject.IsInstanceValid(inst)) return;
+		if (string.IsNullOrWhiteSpace(oldPath) || string.IsNullOrWhiteSpace(newPath)) return;
+		if (!string.IsNullOrWhiteSpace(inst.AddonVpkPath) &&
+			string.Equals(Path.GetFullPath(inst.AddonVpkPath), Path.GetFullPath(oldPath), StringComparison.OrdinalIgnoreCase))
+		{
+			inst.AddonVpkPath = newPath;
+			if (inst.ActiveAddonInfo != null)
+				inst.ActiveAddonInfo.FilePath = newPath;
 		}
 	}
 
@@ -332,6 +374,7 @@ public partial class VpkLoaderTest : Node3D
 
 	public override void _Ready()
 	{
+		ActiveInstance = this;
 		// Don't auto-load, wait for UI to trigger
 	}
 
