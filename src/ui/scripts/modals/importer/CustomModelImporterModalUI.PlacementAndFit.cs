@@ -100,10 +100,9 @@ namespace DeadlockPlayground.UI
 
         private string GetSelectedAccBoneName()
         {
-            if (_optAccQuickBone != null && _optAccQuickBone.Selected >= 0)
+            if (!string.IsNullOrWhiteSpace(_selectedAccBoneName))
             {
-                string meta = _optAccQuickBone.GetItemMetadata(_optAccQuickBone.Selected).AsString();
-                if (!string.IsNullOrEmpty(meta)) return meta;
+                return _selectedAccBoneName;
             }
             if (_optRigidBone != null && _optRigidBone.Selected >= 0)
             {
@@ -114,7 +113,9 @@ namespace DeadlockPlayground.UI
 
         private void SelectRigidBoneByName(string boneName)
         {
-            if (_optRigidBone == null || string.IsNullOrEmpty(boneName)) return;
+            if (string.IsNullOrEmpty(boneName)) return;
+            _selectedAccBoneName = boneName;
+            if (_optRigidBone == null) return;
             for (int i = 0; i < _optRigidBone.ItemCount; i++)
             {
                 if (_optRigidBone.GetItemText(i).Replace("★ ", "").Equals(boneName, StringComparison.OrdinalIgnoreCase))
@@ -127,108 +128,22 @@ namespace DeadlockPlayground.UI
 
         private void SyncAccBoneSelectionFromRigidBone()
         {
-            if (_optAccQuickBone == null || _optRigidBone == null || _optRigidBone.Selected < 0) return;
+            if (_optRigidBone == null || _optRigidBone.Selected < 0) return;
             string boneName = _optRigidBone.GetItemText(_optRigidBone.Selected).Replace("★ ", "");
-            _isSyncingAccUi = true;
-            try
-            {
-                bool found = false;
-                for (int i = 0; i < _optAccQuickBone.ItemCount; i++)
-                {
-                    if (_optAccQuickBone.GetItemMetadata(i).AsString().Equals(boneName, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _optAccQuickBone.Select(i);
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found && _chkAccAllBones != null && !_chkAccAllBones.ButtonPressed)
-                {
-                    _chkAccAllBones.SetPressedNoSignal(true);
-                    PopulateAccQuickBonePicker();
-                    for (int i = 0; i < _optAccQuickBone.ItemCount; i++)
-                    {
-                        if (_optAccQuickBone.GetItemMetadata(i).AsString().Equals(boneName, StringComparison.OrdinalIgnoreCase))
-                        {
-                            _optAccQuickBone.Select(i);
-                            break;
-                        }
-                    }
-                }
-            }
-            finally
-            {
-                _isSyncingAccUi = false;
-            }
+            _selectedAccBoneName = boneName;
+            UpdateAccBonePickerButtonUI();
         }
 
         private void PopulateAccQuickBonePicker()
         {
-            if (_optAccQuickBone == null || _previewHeroSkeleton == null) return;
-            string currentBone = _optAccQuickBone.Selected >= 0
-                ? _optAccQuickBone.GetItemMetadata(_optAccQuickBone.Selected).AsString()
-                : (_optRigidBone?.Selected >= 0 ? _optRigidBone.GetItemText(_optRigidBone.Selected).Replace("★ ", "") : "head");
-
-            _optAccQuickBone.Clear();
-            var curated = new (string Label, string Bone)[]
+            if (_previewHeroSkeleton == null) return;
+            if (string.IsNullOrWhiteSpace(_selectedAccBoneName) || _previewHeroSkeleton.FindBone(_selectedAccBoneName) < 0)
             {
-                ("★ Head (Hats / Glasses)", "head"),
-                ("★ Neck / Collar", "neck_0"),
-                ("★ Chest / Back (Capes / Wings)", "spine_3"),
-                ("★ Mid Torso (Armor / Vest)", "spine_2"),
-                ("★ Pelvis / Belt / Waist", "pelvis"),
-                ("★ Right Foot / Ankle (Shoes)", "ankle_R"),
-                ("★ Left Foot / Ankle (Shoes)", "ankle_L"),
-                ("★ Right Toe / Ball", "ball_R"),
-                ("★ Left Toe / Foot Tip", "ball_L"),
-                ("★ Right Knee / Shin", "leg_lower_R"),
-                ("★ Left Knee / Shin", "leg_lower_L"),
-                ("★ Right Hand / Weapon", "weapon_hand_R"),
-                ("★ Right Palm / Wrist", "hand_R"),
-                ("★ Left Hand / Shield", "weapon_hand_L"),
-                ("★ Left Palm / Wrist", "hand_L"),
-                ("★ Right Forearm / Bracer", "arm_lower_R"),
-                ("★ Left Forearm / Bracer", "arm_lower_L"),
-                ("★ Right Upper Arm / Pauldron", "arm_upper_R"),
-                ("★ Left Upper Arm / Pauldron", "arm_upper_L"),
-                ("★ Left Shoulder", "clavicle_L"),
-                ("★ Right Shoulder", "clavicle_R")
-            };
-
-            var addedBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (var (label, bone) in curated)
-            {
-                int bIdx = _previewHeroSkeleton.FindBone(bone);
-                if (bIdx >= 0 && addedBones.Add(bone))
-                {
-                    int idx = _optAccQuickBone.ItemCount;
-                    _optAccQuickBone.AddItem(label, idx);
-                    _optAccQuickBone.SetItemMetadata(idx, bone);
-                }
+                _selectedAccBoneName = _optRigidBone?.Selected >= 0
+                    ? _optRigidBone.GetItemText(_optRigidBone.Selected).Replace("★ ", "")
+                    : "head";
             }
-
-            if (_chkAccAllBones != null && _chkAccAllBones.ButtonPressed)
-            {
-                for (int b = 0; b < _previewHeroSkeleton.GetBoneCount(); b++)
-                {
-                    string bName = _previewHeroSkeleton.GetBoneName(b);
-                    if (addedBones.Add(bName))
-                    {
-                        int idx = _optAccQuickBone.ItemCount;
-                        _optAccQuickBone.AddItem(bName, idx);
-                        _optAccQuickBone.SetItemMetadata(idx, bName);
-                    }
-                }
-            }
-
-            for (int i = 0; i < _optAccQuickBone.ItemCount; i++)
-            {
-                if (_optAccQuickBone.GetItemMetadata(i).AsString().Equals(currentBone, StringComparison.OrdinalIgnoreCase))
-                {
-                    _optAccQuickBone.Select(i);
-                    break;
-                }
-            }
+            UpdateAccBonePickerButtonUI();
         }
 
         private void OnAccQuickBoneSelected(long index)
@@ -400,12 +315,19 @@ namespace DeadlockPlayground.UI
             {
                 if (!GodotObject.IsInstanceValid(keepChk) || !keepChk.HasMeta("SubmeshName")) continue;
                 string key = keepChk.GetMeta("SubmeshName").AsString();
+                var summary = TryGetHeroPartSummary(key);
+                string boneHint = (summary != null && !string.IsNullOrEmpty(summary.DominantBoneName))
+                    ? $"  [bone: {summary.DominantBoneName}]"
+                    : "";
                 var repChk = new CheckBox
                 {
-                    Text = keepChk.Text,
+                    Text = keepChk.Text + boneHint,
                     ButtonPressed = !keepChk.ButtonPressed,
                     AutowrapMode = TextServer.AutowrapMode.WordSmart,
-                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = (summary != null && !string.IsNullOrEmpty(summary.DominantBoneName))
+                        ? $"Checking this hides '{keepChk.Text}' and automatically anchors your accessory to its real driving bone '{summary.DominantBoneName}'."
+                        : $"Checking this hides '{keepChk.Text}' on the hero."
                 };
                 repChk.SetMeta("SubmeshName", key);
                 repChk.Toggled += (replacePressed) =>
@@ -421,6 +343,18 @@ namespace DeadlockPlayground.UI
                     }
                     finally { _isSyncingAccUi = false; }
                     UpdatePreviewHeroKeepAndGhostMaterials();
+
+                    // Phase 1: Auto-detect and bind the true dominant bone of the replaced hero part!
+                    if (replacePressed && summary != null && !string.IsNullOrEmpty(summary.DominantBoneName) &&
+                        _previewHeroSkeleton != null && _previewHeroSkeleton.FindBone(summary.DominantBoneName) >= 0)
+                    {
+                        SelectAccAnchorBone(summary.DominantBoneName, autoDetectedFromPart: keepChk.Text, triggerUpdate: true);
+                        SetBottomStatus($"Replacing '{keepChk.Text}' → auto-anchored to '{summary.DominantBoneName}'. Click Auto-Fit to match its position & size.", StatusTone.Success);
+                    }
+                    else
+                    {
+                        RedrawAccAnchorVisualGuide();
+                    }
                 };
                 _accReplaceCheckboxes.Add(repChk);
                 _boxAccReplaceList.AddChild(repChk);
@@ -448,7 +382,28 @@ namespace DeadlockPlayground.UI
                 : Vector3.Zero;
 
             Vector3 targetOrigin = fit.Origin;
-            if (preserveCurrentScale && bIdx >= 0 && fitScale > 1e-5f)
+            bool matchedReplacedPart = false;
+            if (TryGetReplacedPartsWorldBounds(out Vector3 repMin, out Vector3 repMax))
+            {
+                // Phase 1: When replacing a specific hero part (e.g. Apollo's sword, Vindicta's rifle),
+                // match the replaced part's exact bounding-box center & max dimension!
+                Vector3 repCenter = (repMin + repMax) * 0.5f;
+                Vector3 repSize = repMax - repMin;
+                float repMaxDim = MathF.Max(0.05f, MathF.Max(repSize.X, MathF.Max(repSize.Y, repSize.Z)));
+                var (mMin, mMax, mOk) = CustomModelAutoRigger.ComputePristineModelBounds(
+                    _previewModelInstance ?? _liveImportedScene, GetActiveImportedSubmeshFilter());
+                if (mOk)
+                {
+                    Vector3 mSize = mMax - mMin;
+                    float mMaxDim = MathF.Max(0.001f, MathF.Max(mSize.X, MathF.Max(mSize.Y, mSize.Z)));
+                    if (!preserveCurrentScale)
+                        scale = Math.Clamp(repMaxDim / mMaxDim, 0.0005f, 50f);
+                    Vector3 mCenter = (mMin + mMax) * 0.5f;
+                    targetOrigin = repCenter - (fit.Basis.Orthonormalized() * (mCenter * scale));
+                    matchedReplacedPart = true;
+                }
+            }
+            else if (preserveCurrentScale && bIdx >= 0 && fitScale > 1e-5f)
             {
                 // Preserve user's chosen Uniform Scale while still centering the accessory cleanly on the selected bone
                 targetOrigin = boneOrigin + (fit.Origin - boneOrigin) * (scale / fitScale);
@@ -482,9 +437,12 @@ namespace DeadlockPlayground.UI
                 UpdateCamera();
             }
 
-            SetBottomStatus(preserveCurrentScale
-                ? $"Snapped accessory to bone '{boneName}' (kept Scale={scale:F3}x)."
-                : $"Auto-fitted accessory to bone '{boneName}' (Scale={scale:F3}x).", StatusTone.Success);
+            SetBottomStatus(matchedReplacedPart
+                ? $"Fitted accessory onto replaced hero part on bone '{boneName}' (Scale={scale:F3}x)."
+                : (preserveCurrentScale
+                    ? $"Snapped accessory to bone '{boneName}' (kept Scale={scale:F3}x)."
+                    : $"Auto-fitted accessory to bone '{boneName}' (Scale={scale:F3}x)."), StatusTone.Success);
+            RedrawAccAnchorVisualGuide();
         }
 
         private bool IsNonHumanoidExtraModelTarget()

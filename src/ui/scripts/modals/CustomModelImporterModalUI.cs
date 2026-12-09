@@ -616,6 +616,12 @@ namespace DeadlockPlayground.UI
                 RedrawColliderWireframe();
             }
 
+            if (_boxAccessorySetupCard != null && _boxAccessorySetupCard.Visible &&
+                _previewHeroSkeleton != null && ((_previewAnimPlayer?.IsPlaying() ?? false) || _isScrubbingAnimTimeline || stressActive))
+            {
+                UpdateAccAnchorPivotTransform();
+            }
+
             if (_showBones && _bonesDebugMesh != null && GodotObject.IsInstanceValid(_bonesDebugMesh) &&
                 _previewHeroSkeleton != null && ((_previewAnimPlayer?.IsPlaying() ?? false) || _isScrubbingAnimTimeline || stressActive))
             {
@@ -1798,6 +1804,12 @@ namespace DeadlockPlayground.UI
                 if (HandleImportedSculptInput(@event)) return;
                 if (HandleHeroDeformBrushInput(@event)) return;
                 if (HandlePinInput(@event)) return;
+                if (TryHandleAccPickIn3DLeftClick(@event))
+                {
+                    _isOrbiting = false;
+                    GetViewport().SetInputAsHandled();
+                    return;
+                }
                 if (TryHandleSyntheticJointLeftClick(@event))
                 {
                     _isOrbiting = false;

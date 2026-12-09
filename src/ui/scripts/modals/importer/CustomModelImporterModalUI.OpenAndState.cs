@@ -241,7 +241,8 @@ namespace DeadlockPlayground.UI
             // 3. Populate animations dropdown
             PopulateTestAnimations();
 
-            // 4. Populate hero bones for rigid attachment
+            // 4. Analyze hero part weights & populate hero bones for rigid attachment
+            AnalyzeHeroPartBonesAndWeights();
             PopulateHeroBones();
 
             // 5. Populate submesh checklists
@@ -430,7 +431,8 @@ namespace DeadlockPlayground.UI
                             }
                         }
                     }
-                    SelectRigidBoneByName("head");
+                    string defaultAccBone = LooksLikeWeaponName(_filePath) ? TryResolveVerifiedWeaponBone() : "head";
+                    SelectAccAnchorBone(defaultAccBone, triggerUpdate: false);
                     SyncAccBoneSelectionFromRigidBone();
                     SetAccessoryIntent(_accessoryIntent, triggerUpdate: false);
                     if (_rightTabs != null) _rightTabs.CurrentTab = 0;
@@ -1885,20 +1887,34 @@ namespace DeadlockPlayground.UI
             _optRigidBone.Clear();
             if (_previewHeroSkeleton == null) return;
 
-            string[] priorityBones = { "weapon_hand_R", "hand_R", "weapon_hand_L", "hand_L", "head", "arm_lower_R", "arm_lower_L", "spine_2", "spine_3", "pelvis" };
-            foreach (var p in priorityBones)
+            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. Verified active weapon bones actually carrying mesh weights on this hero (e.g. 'weapon' on Apollo, 'weaponbone' on Vindicta)
+            foreach (var (wb, _) in _heroVerifiedWeaponBones)
+            {
+                int bIdx = _previewHeroSkeleton.FindBone(wb);
+                if (bIdx >= 0 && added.Add(wb))
+                {
+                    _optRigidBone.AddItem($"★ {wb}", bIdx);
+                }
+            }
+
+            // 2. Core body bones present on this hero
+            string[] corePriority = { "head", "neck_0", "spine_3", "spine_2", "pelvis", "hand_R", "hand_L", "arm_lower_R", "arm_lower_L" };
+            foreach (var p in corePriority)
             {
                 int bIdx = _previewHeroSkeleton.FindBone(p);
-                if (bIdx >= 0)
+                if (bIdx >= 0 && added.Add(p))
                 {
                     _optRigidBone.AddItem($"★ {p}", bIdx);
                 }
             }
 
+            // 3. Remaining skeleton bones
             for (int b = 0; b < _previewHeroSkeleton.GetBoneCount(); b++)
             {
                 string name = _previewHeroSkeleton.GetBoneName(b);
-                if (!priorityBones.Contains(name))
+                if (added.Add(name))
                 {
                     _optRigidBone.AddItem(name, b);
                 }

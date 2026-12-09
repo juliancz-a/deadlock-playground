@@ -72,6 +72,8 @@ namespace DeadlockPlayground.Animation
 
             // Pure un-simulated animated pose captured once per frame (zero compounding parent curl)
             public Transform3D AnimGlobalPose;
+            /// <summary>Live simulated pose in skeleton space during substeps (used by multi-bone Jiggle chains to match Source 2 JiggleBoneSolverCore.GetGoal).</summary>
+            public Transform3D SimGlobalPose;
             public Transform3D CommittedGlobalPose;
             public Vector3 AnimHeadWorld;
             public Vector3 AnimTipWorld;
@@ -356,15 +358,17 @@ namespace DeadlockPlayground.Animation
                     if (b0 >= 0) anchorIdx = _skeleton.GetBoneParent(b0);
                 }
 
+                var effSim = PhysicsParamResolver.ResolveEffectiveSimulationKind(def);
                 var active = new ActiveChain
                 {
                     SlotId = normSlot,
                     ChainId = def.ChainId ?? def.Name ?? "",
                     AnchorBoneName = anchorName,
                     AnchorBoneIdx = anchorIdx,
-                    Simulation = def.Simulation,
+                    Simulation = effSim,
                     Definition = def.Clone()
                 };
+                active.Definition.Simulation = effSim;
 
                 int count = names.Count;
                 Vector3 prevAimLocal = new Vector3(0, 1, 0);
@@ -407,34 +411,37 @@ namespace DeadlockPlayground.Animation
 
                     Vector3 aimLocal;
                     float boneLen;
-                    if (def.Simulation == SimulationKind.Jiggle)
+                    if (effSim == SimulationKind.Jiggle)
                     {
-                        // Match CustomModelExporter.ResolveJiggleAimRotationSrc 1:1 so preview aim axis equals
-                        // the exported Source 2 FeJiggleBone local +X axis (including co-located Blender bone pairs).
+                        // Match CustomModelExporter.ResolveJiggleAimRotationSrc + ResolveLeafTipHeroSpace 1:1 so preview
+                        // aim axis and length equal the exported Source 2 FeJiggleBone (including sculpted synthetic tips
+                        // and co-located Blender bone pairs).
                         Transform3D myGlobalRest = _skeleton.GetBoneGlobalRest(bIdx);
                         Basis myGlobalInv = myGlobalRest.Basis.Orthonormalized().Inverse();
                         Vector3 aimWorld = Vector3.Zero;
                         float rawLen = 0f;
 
-                        for (int k = i + 1; k < count; k++)
+                        if (def.IsSynthetic && i == count - 1 &&
+                            def.SyntheticJointPositionsHeroSpace != null &&
+                            def.SyntheticJointPositionsHeroSpace.Count > count)
                         {
-                            int nk = _skeleton.FindBone(names[k]);
-                            if (nk < 0) continue;
-                            Vector3 d = _skeleton.GetBoneGlobalRest(nk).Origin - myGlobalRest.Origin;
-                            if (d.Length() > 0.004f)
-                            {
-                                rawLen = d.Length();
-                                aimWorld = d / rawLen;
-                                break;
-                            }
+                            int prevIdx = i > 0 ? _skeleton.FindBone(names[i - 1]) : -1;
+                            Vector3? prevOrig = prevIdx >= 0 ? _skeleton.GetBoneGlobalRest(prevIdx).Origin : (Vector3?)null;
+                            Vector3? ancOrig = anchorIdx >= 0 ? _skeleton.GetBoneGlobalRest(anchorIdx).Origin : (Vector3?)null;
+                            var (tipDirHero, tipLenHero) = PhysicsParamResolver.ResolveLeafTipHeroSpace(
+                                def, count, myGlobalRest.Origin, prevOrig, ancOrig, effSim);
+                            Vector3 localTipVec = myGlobalRest.AffineInverse() * (myGlobalRest.Origin + tipDirHero * tipLenHero);
+                            float localLen = localTipVec.Length();
+                            aimLocal = localLen > 1e-5f ? (localTipVec / localLen) : Vector3.Up;
+                            boneLen = MathF.Max(0.02f, localLen);
                         }
-                        if (aimWorld.LengthSquared() < 0.5f)
+                        else
                         {
-                            for (int k = i - 1; k >= 0; k--)
+                            for (int k = i + 1; k < count; k++)
                             {
-                                int pk = _skeleton.FindBone(names[k]);
-                                if (pk < 0) continue;
-                                Vector3 d = myGlobalRest.Origin - _skeleton.GetBoneGlobalRest(pk).Origin;
+                                int nk = _skeleton.FindBone(names[k]);
+                                if (nk < 0) continue;
+                                Vector3 d = _skeleton.GetBoneGlobalRest(nk).Origin - myGlobalRest.Origin;
                                 if (d.Length() > 0.004f)
                                 {
                                     rawLen = d.Length();
@@ -442,43 +449,63 @@ namespace DeadlockPlayground.Animation
                                     break;
                                 }
                             }
-                        }
-                        if (aimWorld.LengthSquared() < 0.5f && i > 0)
-                        {
-                            // Co-located child inherits chain parent's aim direction
-                            Vector3 inLocal = restLocal.Basis.Orthonormalized().Inverse() * prevAimLocal;
-                            aimLocal = inLocal.LengthSquared() > 1e-6f ? inLocal.Normalized() : Vector3.Up;
-                            boneLen = MathF.Max(0.038f, prevBoneLen);
-                        }
-                        else if (aimWorld.LengthSquared() >= 0.5f)
-                        {
-                            Vector3 inLocal = myGlobalInv * aimWorld;
-                            aimLocal = inLocal.LengthSquared() > 1e-6f ? inLocal.Normalized() : Vector3.Up;
-                            boneLen = Mathf.Clamp(rawLen, 0.0381f, 0.2032f); // 1.5..8.0 in (exact BuildJigglePhysicsVmdlBlock)
-                        }
-                        else
-                        {
-                            // Single-bone or co-located root: match ResolveJiggleAimRotationSrc (+X vs Blender +Y vs outward)
-                            Basis myOrtho = myGlobalRest.Basis.Orthonormalized();
-                            Vector3 xWorld = myOrtho.X.Normalized();
-                            Vector3 yWorld = myOrtho.Y.Normalized();
-                            int pIdx = _skeleton.GetBoneParent(bIdx);
-                            Vector3 outward = pIdx >= 0 ? (myGlobalRest.Origin - _skeleton.GetBoneGlobalRest(pIdx).Origin) : Vector3.Zero;
-                            if (outward.Length() > 0.004f)
+                            if (aimWorld.LengthSquared() < 0.5f)
                             {
-                                Vector3 outDir = outward.Normalized();
-                                if (xWorld.Dot(outDir) > 0.70f) aimWorld = xWorld;
-                                else if (yWorld.Dot(outDir) > 0.25f) aimWorld = yWorld;
-                                else aimWorld = outDir;
-                                boneLen = Mathf.Clamp(outward.Length(), 0.0381f, 0.2032f);
+                                for (int k = i - 1; k >= 0; k--)
+                                {
+                                    int pk = _skeleton.FindBone(names[k]);
+                                    if (pk < 0) continue;
+                                    Vector3 d = myGlobalRest.Origin - _skeleton.GetBoneGlobalRest(pk).Origin;
+                                    if (d.Length() > 0.004f)
+                                    {
+                                        rawLen = d.Length();
+                                        aimWorld = d / rawLen;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (aimWorld.LengthSquared() < 0.5f && i > 0)
+                            {
+                                // Co-located child inherits chain parent's aim direction
+                                Vector3 inLocal = restLocal.Basis.Orthonormalized().Inverse() * prevAimLocal;
+                                aimLocal = inLocal.LengthSquared() > 1e-6f ? inLocal.Normalized() : Vector3.Up;
+                                boneLen = MathF.Max(0.038f, prevBoneLen);
+                            }
+                            else if (aimWorld.LengthSquared() >= 0.5f)
+                            {
+                                float clampedLen = Mathf.Clamp(rawLen, 0.0381f, 0.2032f); // 1.5..8.0 in (exact BuildJigglePhysicsVmdlBlock)
+                                Vector3 localTipVec = myGlobalRest.AffineInverse() * (myGlobalRest.Origin + aimWorld * clampedLen);
+                                float localLen = localTipVec.Length();
+                                aimLocal = localLen > 1e-5f ? (localTipVec / localLen) : (myGlobalInv * aimWorld).Normalized();
+                                boneLen = MathF.Max(0.02f, localLen);
                             }
                             else
                             {
-                                aimWorld = yWorld;
-                                boneLen = 0.0635f; // 2.5 in default
+                                // Single-bone or co-located root: match ResolveJiggleAimRotationSrc (+X vs Blender +Y vs outward)
+                                Basis myOrtho = myGlobalRest.Basis.Orthonormalized();
+                                Vector3 xWorld = myOrtho.X.Normalized();
+                                Vector3 yWorld = myOrtho.Y.Normalized();
+                                int pIdx = _skeleton.GetBoneParent(bIdx);
+                                Vector3 outward = pIdx >= 0 ? (myGlobalRest.Origin - _skeleton.GetBoneGlobalRest(pIdx).Origin) : Vector3.Zero;
+                                float clampedLen;
+                                if (outward.Length() > 0.004f)
+                                {
+                                    Vector3 outDir = outward.Normalized();
+                                    if (xWorld.Dot(outDir) > 0.70f) aimWorld = xWorld;
+                                    else if (yWorld.Dot(outDir) > 0.25f) aimWorld = yWorld;
+                                    else aimWorld = outDir;
+                                    clampedLen = Mathf.Clamp(outward.Length(), 0.0381f, 0.2032f);
+                                }
+                                else
+                                {
+                                    aimWorld = yWorld;
+                                    clampedLen = 0.0635f; // 2.5 in default
+                                }
+                                Vector3 localTipVec = myGlobalRest.AffineInverse() * (myGlobalRest.Origin + aimWorld * clampedLen);
+                                float localLen = localTipVec.Length();
+                                aimLocal = localLen > 1e-5f ? (localTipVec / localLen) : (myGlobalInv * aimWorld).Normalized();
+                                boneLen = MathF.Max(0.02f, localLen);
                             }
-                            Vector3 inLocal = myGlobalInv * aimWorld;
-                            aimLocal = inLocal.LengthSquared() > 1e-6f ? inLocal.Normalized() : Vector3.Up;
                         }
                         prevAimLocal = aimLocal;
                         prevBoneLen = boneLen;
@@ -507,13 +534,32 @@ namespace DeadlockPlayground.Animation
                     }
                     else
                     {
-                        Vector3 inLocal = i > 0 ? (restLocal.Basis.Inverse() * prevAimLocal) : Vector3.Zero;
-                        aimLocal = i > 0
-                            ? (inLocal.LengthSquared() > 1e-6f ? inLocal.Normalized() : new Vector3(0, 1, 0))
-                            : (restLocal.Origin.Length() > 0.005f ? (restLocal.Basis.Orthonormalized().Inverse() * restLocal.Origin).Normalized() : new Vector3(0, 1, 0));
-                        boneLen = i > 0
-                            ? MathF.Max(0.04f, prevBoneLen * (def.Simulation == SimulationKind.ProxyCloth ? 1.0f : 0.85f))
-                            : Mathf.Clamp(restLocal.Origin.Length(), 0.05f, 0.14f);
+                        // Leaf bone (Cloth / ProxyCloth): use shared PhysicsParamResolver.ResolveLeafTipHeroSpace so sculpted
+                        // synthetic tips (SyntheticJointPositionsHeroSpace[^1]) match EnsureClothChainLeafTipBonesInBundle
+                        // and WriteProceduralClothProxyDmx to 0.000 mm (and handles cm-scaled rigs via AffineInverse).
+                        Transform3D leafGlobalRest = _skeleton.GetBoneGlobalRest(bIdx);
+                        int prevIdx = i > 0 ? _skeleton.FindBone(names[i - 1]) : -1;
+                        Vector3? prevOrig = prevIdx >= 0 ? _skeleton.GetBoneGlobalRest(prevIdx).Origin : (Vector3?)null;
+                        int pIdx = _skeleton.GetBoneParent(bIdx);
+                        Vector3? ancOrig = pIdx >= 0 ? _skeleton.GetBoneGlobalRest(pIdx).Origin
+                            : (anchorIdx >= 0 ? _skeleton.GetBoneGlobalRest(anchorIdx).Origin : (Vector3?)null);
+                        var (tipDirHero, tipLenHero) = PhysicsParamResolver.ResolveLeafTipHeroSpace(
+                            def, count, leafGlobalRest.Origin, prevOrig, ancOrig, effSim);
+                        Vector3 localTipVec = leafGlobalRest.AffineInverse() * (leafGlobalRest.Origin + tipDirHero * tipLenHero);
+                        float localLen = localTipVec.Length();
+                        if (localLen > 1e-5f)
+                        {
+                            aimLocal = localTipVec / localLen;
+                            boneLen = MathF.Max(0.02f, localLen);
+                        }
+                        else
+                        {
+                            Vector3 inLocal = i > 0 ? (restLocal.Basis.Inverse() * prevAimLocal) : Vector3.Zero;
+                            aimLocal = i > 0
+                                ? (inLocal.LengthSquared() > 1e-6f ? inLocal.Normalized() : new Vector3(0, 1, 0))
+                                : new Vector3(0, 1, 0);
+                            boneLen = i > 0 ? MathF.Max(0.04f, prevBoneLen * 0.85f) : 0.07f;
+                        }
                     }
 
                     var prevP = PhysicsParamResolver.ResolvePreviewBone(def, t, jov, count);
@@ -524,12 +570,12 @@ namespace DeadlockPlayground.Animation
                                         string.Equals(def.AnchorHeroBone, "neck_0", StringComparison.OrdinalIgnoreCase) ||
                                         string.Equals(def.AnchorHeroBone, "neck", StringComparison.OrdinalIgnoreCase);
                     bool isBackSide = def.PlanarizeBackBarrier;
-                    bool isPlanarizeWrap = def.Simulation == SimulationKind.ProxyCloth && !def.OpenSheet && !isHeadAncReg;
+                    bool isPlanarizeWrap = effSim == SimulationKind.ProxyCloth && !def.OpenSheet && !isHeadAncReg;
 
                     // Match Valve's Lady Geist & Yamato (LockToGoal = 0): disable waist suspenders on closed skirts/dresses
                     // so the front hem drapes forward freely over a 90° crouching knee (1:1 with WriteProceduralClothProxyDmx).
                     float restSuspDist = -1f;
-                    if (def.Simulation == SimulationKind.ProxyCloth && !def.AnchorFreeRotate && def.OpenSheet)
+                    if (effSim == SimulationKind.ProxyCloth && !def.AnchorFreeRotate && def.OpenSheet)
                     {
                         int rootBIdx = _skeleton.FindBone(names[0]);
                         if (rootBIdx >= 0)
@@ -547,7 +593,7 @@ namespace DeadlockPlayground.Animation
                     int[] headGoalBoneIndices = null;
                     float[] headGoalBoneWeights = null;
                     Vector3[] headGoalLocalOffsets = null;
-                    if (def.Simulation == SimulationKind.ProxyCloth && ClothProxySkinningUtility.ShouldUseLegGoalSkinning(def) && lowerBodyGoalFrame.HasLegs)
+                    if (effSim == SimulationKind.ProxyCloth && ClothProxySkinningUtility.ShouldUseLegGoalSkinning(def) && lowerBodyGoalFrame.HasLegs)
                     {
                         Transform3D restG = _skeleton.GetBoneGlobalRest(bIdx);
                         Vector3 headRestSkel = restG.Origin;
@@ -579,8 +625,6 @@ namespace DeadlockPlayground.Animation
                     int chainParentLocal = boneIdxToLocal.TryGetValue(parentSkelIdx, out int cpIdx) ? cpIdx : -1;
                     int myLocalIdx = active.Bones.Count;
                     boneIdxToLocal[bIdx] = myLocalIdx;
-                    bool isHeadAnchor = string.Equals(def.AnchorHeroBone, "head", StringComparison.OrdinalIgnoreCase) ||
-                                        string.Equals(def.AnchorHeroBone, "neck_0", StringComparison.OrdinalIgnoreCase);
 
                     active.Bones.Add(new JiggleBoneState
                     {
@@ -604,13 +648,14 @@ namespace DeadlockPlayground.Animation
                         GravityMetersPerSecSq = prevP.GravityMetersPerSecSq,
                         JiggleOmega = prevP.JiggleOmega,
                         JiggleDampRatio = prevP.JiggleDampRatio,
-                        AngleLimitRad = def.Simulation == SimulationKind.Jiggle
+                        // Authentic Source 2 parity: AngleLimitRad is ONLY enforced on SimulationKind.Jiggle (FeJiggleBone);
+                        // 1D ClothChain compiles 0 HingeLimits unless EnableRibbonExtrude == true (ClothHingeLimitRad).
+                        // Never inject a phantom cone clamp on synthetic ClothChain bones!
+                        AngleLimitRad = effSim == SimulationKind.Jiggle
                             ? Mathf.DegToRad(Mathf.Clamp(prevP.JiggleAngleLimitDeg, 6f, 85f))
-                            : (def.IsSynthetic
-                                ? Mathf.DegToRad(Mathf.Clamp(def.AngleLimitDeg > 1f ? def.AngleLimitDeg : 45f, 12f, isHeadAnchor ? 65f : 115f) * (i == 0 && isHeadAnchor ? 0.72f : 1.0f))
-                                : Mathf.DegToRad(115f)),
+                            : Mathf.DegToRad(175f),
                         EnableRibbonExtrude = def.EnableRibbonExtrude,
-                        ClothHingeLimitRad = Mathf.DegToRad(Mathf.Clamp(def.AngleLimitDeg > 1f ? def.AngleLimitDeg : 35f, 5f, 140f)),
+                        ClothHingeLimitRad = Mathf.DegToRad(PhysicsParamResolver.ResolveClothHingeAngleDeg(def)),
                         ExtrudeForwardAxis = def.ExtrudeForwardAxis,
                         ExtrudeTwistDeg = def.ExtrudeTwistDeg,
                         ColRadiusMeters = prevP.CollisionRadiusMeters,
@@ -736,16 +781,18 @@ namespace DeadlockPlayground.Animation
                     byRootOrId.TryGetValue(active.Definition.RootSourceBone, out match);
                 if (match == null) continue;
 
+                var effSim = PhysicsParamResolver.ResolveEffectiveSimulationKind(match);
                 bool planesChanged = (active.Definition?.PlanarizeBackBarrier ?? false) != match.PlanarizeBackBarrier ||
                                      (active.Definition?.OpenSheet ?? true) != match.OpenSheet ||
-                                     active.Simulation != match.Simulation;
-                if (active.Simulation != match.Simulation ||
+                                     active.Simulation != effSim;
+                if (active.Simulation != effSim ||
                     (active.Definition?.OpenSheet ?? false) != match.OpenSheet)
                 {
                     topologyChanged = true;
                 }
-                active.Simulation = match.Simulation;
+                active.Simulation = effSim;
                 active.Definition = match.Clone();
+                active.Definition.Simulation = effSim;
 
                 int count = active.Bones.Count;
                 int simTotal = 0;
@@ -786,7 +833,7 @@ namespace DeadlockPlayground.Animation
                     st.JiggleDampRatio = prevP.JiggleDampRatio;
                     st.ColRadiusMeters = prevP.CollisionRadiusMeters;
                     st.StrayRadiusMeters = prevP.StrayRadiusMeters;
-                    st.RestSuspenderDistMeters = (match.Simulation == SimulationKind.ProxyCloth && !match.AnchorFreeRotate && match.OpenSheet)
+                    st.RestSuspenderDistMeters = (effSim == SimulationKind.ProxyCloth && !match.AnchorFreeRotate && match.OpenSheet)
                         ? MathF.Max(0.02f, (_skeleton.GetBoneGlobalRest(st.BoneIdx) * (st.AimAxisLocal * st.BoneLength)).DistanceTo(rootOrigRest))
                         : -1f;
                     // 1:1 parity with Source 2 export: keep planarize_back for back hair/capes, and Yamato-style
@@ -795,9 +842,9 @@ namespace DeadlockPlayground.Animation
                                         string.Equals(match.AnchorHeroBone, "neck_0", StringComparison.OrdinalIgnoreCase) ||
                                         string.Equals(match.AnchorHeroBone, "neck", StringComparison.OrdinalIgnoreCase);
                     st.IsBackSideOfTorso = match.PlanarizeBackBarrier;
-                    st.IsPlanarizeWrap = match.Simulation == SimulationKind.ProxyCloth && !match.OpenSheet && !isHeadAncUpd;
+                    st.IsPlanarizeWrap = effSim == SimulationKind.ProxyCloth && !match.OpenSheet && !isHeadAncUpd;
                     st.FloorCollision = match.FloorCollision;
-                    if (match.Simulation == SimulationKind.ProxyCloth && ClothProxySkinningUtility.ShouldUseLegGoalSkinning(match) && lowerBodyGoalFrame.HasLegs)
+                    if (effSim == SimulationKind.ProxyCloth && ClothProxySkinningUtility.ShouldUseLegGoalSkinning(match) && lowerBodyGoalFrame.HasLegs)
                     {
                         Transform3D restG = _skeleton.GetBoneGlobalRest(st.BoneIdx);
                         Vector3 headRestSkel = restG.Origin;
@@ -841,16 +888,12 @@ namespace DeadlockPlayground.Animation
                     }
                     if (planesChanged) st.Initialized = false;
                     st.EnableRibbonExtrude = match.EnableRibbonExtrude;
-                    st.ClothHingeLimitRad = Mathf.DegToRad(Mathf.Clamp(match.AngleLimitDeg > 1f ? match.AngleLimitDeg : 35f, 5f, 140f));
+                    st.ClothHingeLimitRad = Mathf.DegToRad(PhysicsParamResolver.ResolveClothHingeAngleDeg(match));
                     st.ExtrudeForwardAxis = match.ExtrudeForwardAxis;
                     st.ExtrudeTwistDeg = match.ExtrudeTwistDeg;
-                    bool isHeadAnchorMatch = string.Equals(match.AnchorHeroBone, "head", StringComparison.OrdinalIgnoreCase) ||
-                                             string.Equals(match.AnchorHeroBone, "neck_0", StringComparison.OrdinalIgnoreCase);
-                    st.AngleLimitRad = match.Simulation == SimulationKind.Jiggle
+                    st.AngleLimitRad = effSim == SimulationKind.Jiggle
                         ? Mathf.DegToRad(Mathf.Clamp(prevP.JiggleAngleLimitDeg, 6f, 85f))
-                        : (match.IsSynthetic
-                            ? Mathf.DegToRad(Mathf.Clamp(match.AngleLimitDeg > 1f ? match.AngleLimitDeg : 45f, 12f, isHeadAnchorMatch ? 65f : 115f) * (i == 0 && isHeadAnchorMatch ? 0.72f : 1.0f))
-                            : Mathf.DegToRad(115f));
+                        : Mathf.DegToRad(175f);
                 }
             }
 
@@ -1439,6 +1482,7 @@ namespace DeadlockPlayground.Animation
                         st.RenderPrevTipWorldPos = st.AnimTipWorld;
                         st.SubstepAnimPos = st.AnimTipWorld;
                         st.SubstepAnimDelta = Vector3.Zero;
+                        st.SimGlobalPose = st.AnimGlobalPose;
                         st.Velocity = Vector3.Zero;
                         BuildBindPoseCollisionPlanes(st);
                         st.Initialized = true;
@@ -1557,13 +1601,36 @@ namespace DeadlockPlayground.Animation
             Vector3 dHPrev = _prevVirtualHeroVelWorld * FixedDt;
             Vector3 dHNext = _hasVirtualHeroVel ? (_virtualHeroVelWorld * FixedDt) : Vector3.Zero;
 
-            // 1. Integrate all particles (Verlet PBD for Cloth/ProxyCloth; Implicit Spring for Jiggle)
+            Transform3D skelGlobal = _skeleton.IsInsideTree() ? _skeleton.GlobalTransform : Transform3D.Identity;
+            int boneCount = _skeleton.GetBoneCount();
+
+            // 1. Integrate all particles (Verlet PBD for Cloth/ProxyCloth; parent-chained Implicit Spring for Jiggle)
             foreach (var chain in _chains)
             {
                 bool isJiggle = chain.Simulation == SimulationKind.Jiggle;
                 for (int i = 0; i < chain.Bones.Count; i++)
                 {
                     var st = chain.Bones[i];
+                    if (isJiggle)
+                    {
+                        // Exact Source 2 JiggleBoneSolverCore.GetGoal parity:
+                        // Child jiggle bones inherit their live simulated parent's transform (simParent * st.RestLocal),
+                        // while root jiggle bones (ChainParentLocalIdx < 0) track their animated skeleton parent.
+                        Transform3D goalPose = (st.ChainParentLocalIdx >= 0 && st.ChainParentLocalIdx < i)
+                            ? chain.Bones[st.ChainParentLocalIdx].SimGlobalPose * st.RestLocal
+                            : st.AnimGlobalPose;
+                        if (!st.Simulate)
+                        {
+                            st.SimGlobalPose = goalPose;
+                            st.TipWorldPos = skelGlobal * (goalPose * (st.AimAxisLocal * st.BoneLength));
+                            st.PrevTipWorldPos = st.TipWorldPos;
+                            st.Velocity = Vector3.Zero;
+                            continue;
+                        }
+                        StepJiggleSubstep(st, skelGlobal, goalPose, dHPrev, dHNext);
+                        continue;
+                    }
+
                     if (!st.Simulate)
                     {
                         st.TipWorldPos = st.AnimTipWorld;
@@ -1572,14 +1639,7 @@ namespace DeadlockPlayground.Animation
                         continue;
                     }
 
-                    if (isJiggle)
-                    {
-                        StepJiggleSubstep(st, dHPrev, dHNext);
-                    }
-                    else
-                    {
-                        StepClothVerletSubstep(st, dHPrev, dHNext);
-                    }
+                    StepClothVerletSubstep(st, dHPrev, dHNext);
                 }
             }
 
@@ -1604,8 +1664,6 @@ namespace DeadlockPlayground.Animation
             }
             int effExtraIters = ClothProxySkinningUtility.ResolveExtraIterations(hasClosedWrapOrSubdivided);
             int rodIterations = StrictValveSingleIterationMode ? 1 : (1 + Math.Max(0, effExtraIters));
-            Transform3D skelGlobal = _skeleton.IsInsideTree() ? _skeleton.GlobalTransform : Transform3D.Identity;
-            int boneCount = _skeleton.GetBoneCount();
 
             for (int iter = 0; iter < rodIterations; iter++)
             {
@@ -1640,8 +1698,12 @@ namespace DeadlockPlayground.Animation
                         }
                     }
 
-                    // 2-hop compressible bend rods (exact VRF ClothExtract.BendPaint.cs MinDist/MaxDist semantics:
-                    // allows folding down to cos((1 - bendStiffness) * pi/2) * restDist without artificial rubber spring pull)
+                    // 2-hop bend rods:
+                    // - ClothChain (CSDK13 verified): compiles bend_spring as RIGID-TARGET 2-hop FeRodConstraint
+                    //   (MinDist == MaxDist == restBendDist, RelaxationFactor = bend_spring).
+                    // - ProxyCloth (VRF ClothExtract.BendPaint.cs): compiles compressible banded MinDist..MaxDist
+                    //   rods allowing folding down to cos((1 - bendStiffness) * pi/2) * restDist.
+                    bool isClothChain = chain.Simulation == SimulationKind.Cloth;
                     for (int i = 0; i + 2 < n; i++)
                     {
                         var a = chain.Bones[i];
@@ -1650,15 +1712,32 @@ namespace DeadlockPlayground.Animation
                         float restBendDist = a.AnimTipWorld.DistanceTo(c.AnimTipWorld);
                         if (restBendDist < 0.005f) continue;
                         float bendStiff = Mathf.Clamp(c.BendStiffness, 0f, 1f);
-                        float minBendDist = restBendDist * MathF.Max(0.0f, MathF.Cos((1.0f - bendStiff) * (MathF.PI * 0.5f)));
-                        SolveBandedDistanceConstraint(
-                            ref a.TipWorldPos,
-                            ref c.TipWorldPos,
-                            minBendDist,
-                            restBendDist,
-                            a.Simulate ? 0.5f : 0.0f,
-                            c.Simulate ? 0.5f : 0.0f,
-                            stiffness: 0.5f);
+                        if (isClothChain)
+                        {
+                            float relax = c.EnableRibbonExtrude ? 1.0f : bendStiff;
+                            if (relax > 1e-4f)
+                            {
+                                SolveDistanceConstraint(
+                                    ref a.TipWorldPos,
+                                    ref c.TipWorldPos,
+                                    restBendDist,
+                                    a.Simulate ? 0.5f : 0.0f,
+                                    c.Simulate ? 0.5f : 0.0f,
+                                    stiffness: relax);
+                            }
+                        }
+                        else
+                        {
+                            float minBendDist = restBendDist * MathF.Max(0.0f, MathF.Cos((1.0f - bendStiff) * (MathF.PI * 0.5f)));
+                            SolveBandedDistanceConstraint(
+                                ref a.TipWorldPos,
+                                ref c.TipWorldPos,
+                                minBendDist,
+                                restBendDist,
+                                a.Simulate ? 0.5f : 0.0f,
+                                c.Simulate ? 0.5f : 0.0f,
+                                stiffness: 0.5f);
+                        }
                     }
                 }
 
@@ -1708,9 +1787,17 @@ namespace DeadlockPlayground.Animation
                         if (st.StrayRadiusMeters > 0f)
                         {
                             Vector3 stray = st.TipWorldPos - st.AnimTipWorld;
-                            if (stray.LengthSquared() > st.StrayRadiusMeters * st.StrayRadiusMeters)
+                            float strayLenSq = stray.LengthSquared();
+                            if (strayLenSq > st.StrayRadiusMeters * st.StrayRadiusMeters)
                             {
-                                st.TipWorldPos = st.AnimTipWorld + stray.Normalized() * st.StrayRadiusMeters;
+                                float strayLen = MathF.Sqrt(strayLenSq);
+                                // Exact Source 2 parity: ClothChain emits stray_radius_stretchiness = 0.25 (elastic pull),
+                                // while ProxyCloth cloth_stray_radius$0 clamps rigidly.
+                                float stretch = chain.Simulation == SimulationKind.Cloth
+                                    ? PhysicsParamResolver.ClothChainStrayStretchiness
+                                    : 0.0f;
+                                float targetLen = st.StrayRadiusMeters + (strayLen - st.StrayRadiusMeters) * stretch;
+                                st.TipWorldPos = st.AnimTipWorld + (stray / strayLen) * targetLen;
                             }
                         }
 
@@ -1805,12 +1892,17 @@ namespace DeadlockPlayground.Animation
             st.TipWorldPos = nextPos;
         }
 
-        private void StepJiggleSubstep(JiggleBoneState st, Vector3 dHPrev, Vector3 dHNext)
+        private void StepJiggleSubstep(JiggleBoneState st, Transform3D skelGlobal, Transform3D goalPose, Vector3 dHPrev, Vector3 dHNext)
         {
             // Source 2 FeJiggleBone-matched symplectic Euler spring-damper (exact JiggleBoneSolverCore.SimulateTip):
+            //   goalPose = (parent < 0) ? animPose : simParent * restLocal
             //   accel = stiffness * (goalTip - tip) - damping * vel + (0, -tipMassGravity, 0)
             //   vel  += accel * dt
             //   tip  += vel * dt
+            Vector3 goalHeadWorld = skelGlobal * goalPose.Origin;
+            Vector3 goalTipWorld = skelGlobal * (goalPose * (st.AimAxisLocal * st.BoneLength));
+            float worldLen = MathF.Max(0.02f, goalTipWorld.DistanceTo(goalHeadWorld));
+
             Vector3 dvHero = (dHNext - dHPrev) / FixedDt;
             if (dvHero.LengthSquared() > 1e-8f)
             {
@@ -1819,7 +1911,7 @@ namespace DeadlockPlayground.Animation
             float w = st.JiggleOmega;
             float k = w * w;
             float c = 2.0f * st.JiggleDampRatio * w;
-            Vector3 disp = st.AnimTipWorld - st.TipWorldPos;
+            Vector3 disp = goalTipWorld - st.TipWorldPos;
             Vector3 gravAccel = new Vector3(0f, -st.GravityMetersPerSecSq, 0f);
             Vector3 accel = disp * k - st.Velocity * c + gravAccel;
             st.Velocity += accel * FixedDt;
@@ -1834,15 +1926,16 @@ namespace DeadlockPlayground.Animation
 
             st.TipWorldPos += st.Velocity * FixedDt;
 
-            // Re-project onto bone length sphere around AnimHeadWorld (matching FeJiggleBoneFlags.LengthConstraint)
-            Vector3 curVec = st.TipWorldPos - st.AnimHeadWorld;
+            // Re-project onto bone length sphere around goalHeadWorld (matching FeJiggleBoneFlags.LengthConstraint)
+            Vector3 curVec = st.TipWorldPos - goalHeadWorld;
             if (curVec.LengthSquared() < 1e-8f)
             {
-                st.TipWorldPos = st.AnimTipWorld;
+                st.TipWorldPos = goalTipWorld;
+                st.SimGlobalPose = goalPose;
                 return;
             }
             Vector3 curDir = curVec.Normalized();
-            Vector3 restDir = (st.AnimTipWorld - st.AnimHeadWorld).Normalized();
+            Vector3 restDir = (goalTipWorld - goalHeadWorld).Normalized();
 
             // Hard cone angle clamp matching Source 2 FeJiggleBone.AngleLimitDeg
             float dot = Mathf.Clamp(restDir.Dot(curDir), -1f, 1f);
@@ -1861,10 +1954,34 @@ namespace DeadlockPlayground.Animation
                 }
             }
 
-            st.TipWorldPos = st.AnimHeadWorld + curDir * st.CurWorldBoneLength;
+            st.TipWorldPos = goalHeadWorld + curDir * worldLen;
             // Remove radial velocity along bone axis (matching JiggleBoneSolverCore LengthConstraint ProjectOntoPlane)
             st.Velocity -= curDir * st.Velocity.Dot(curDir);
             st.PrevTipWorldPos = st.TipWorldPos;
+
+            // Compute live SimGlobalPose in skeleton space so child jiggle bones inherit parent bounce 1:1 with Source 2
+            Basis skelInvOrtho = skelGlobal.Basis.Orthonormalized().Inverse();
+            Vector3 restDirSkel = (skelInvOrtho * restDir).Normalized();
+            Vector3 curDirSkel = (skelInvOrtho * curDir).Normalized();
+            float swingDot = Mathf.Clamp(restDirSkel.Dot(curDirSkel), -1f, 1f);
+            if (swingDot < 0.99995f)
+            {
+                float swingAng = MathF.Acos(swingDot);
+                Vector3 swingAxis = restDirSkel.Cross(curDirSkel);
+                if (swingAxis.LengthSquared() > 1e-8f)
+                {
+                    Basis swingBasis = new Basis(new Quaternion(swingAxis.Normalized(), swingAng));
+                    st.SimGlobalPose = new Transform3D(swingBasis * goalPose.Basis, goalPose.Origin);
+                }
+                else
+                {
+                    st.SimGlobalPose = goalPose;
+                }
+            }
+            else
+            {
+                st.SimGlobalPose = goalPose;
+            }
         }
 
         private static void SolveDistanceConstraint(
@@ -1930,8 +2047,9 @@ namespace DeadlockPlayground.Animation
             {
                 bool isJiggle = chain.Simulation == SimulationKind.Jiggle;
                 bool isProxyCloth = chain.Simulation == SimulationKind.ProxyCloth;
-                bool enforceConeLimit = isJiggle || (!isProxyCloth && chain.Definition?.IsSynthetic == true);
-                bool isClothHinge = chain.Simulation == SimulationKind.Cloth && (chain.Definition?.EnableRibbonExtrude == true);
+                bool isCloth = chain.Simulation == SimulationKind.Cloth;
+                bool enforceConeLimit = isJiggle;
+                bool isClothHinge = isCloth && (chain.Definition?.EnableRibbonExtrude == true);
                 for (int i = 0; i < chain.Bones.Count; i++)
                 {
                     var st = chain.Bones[i];
@@ -1978,13 +2096,13 @@ namespace DeadlockPlayground.Animation
                         continue;
                     }
 
-                    // For ProxyCloth (add_bones_to_render_mesh = true parity):
-                    // Place child bones (i >= 1) at their ACTUAL simulated node position (parent's InterpTipWorld)
-                    // and root bones (i == 0) at their Row 0 hip-skinned AnimHeadWorld (pelvis + leg_upper_L/R).
-                    // Any cloth stretching, lateral slide drift, or crouching knee drape is now rendered 1:1 with Source 2.
+                    // For ProxyCloth AND ClothChain (Source 2 FeModel m_Ropes writeback parity):
+                    // Place child bones (i >= 1) at their ACTUAL simulated particle position (parent's InterpTipWorld)
+                    // while root bones (i == 0) stay pinned at st.RestLocal.Origin (or Row 0 hip-skinned AnimHeadWorld
+                    // for ProxyCloth skirts). Any collision pushout, rod relaxation, or drape offset now renders 1:1 with Source 2.
                     Vector3 desiredLocalOrigin = st.RestLocal.Origin;
                     Vector3 curHeadWorld;
-                    if (isProxyCloth && st.ChainParentLocalIdx >= 0 && st.ChainParentLocalIdx < i)
+                    if ((isProxyCloth || isCloth) && st.ChainParentLocalIdx >= 0 && st.ChainParentLocalIdx < i)
                     {
                         curHeadWorld = chain.Bones[st.ChainParentLocalIdx].InterpTipWorld;
                         Vector3 desiredHeadSkel = skelGlobalInv * curHeadWorld;
@@ -2007,7 +2125,7 @@ namespace DeadlockPlayground.Animation
 
                     Quaternion finalRot = ApplyBonePoseFromTip(
                         skelGlobal, parentGlobalPose, desiredLocalOrigin, curHeadWorld, curRestTipWorld, interpTipWorld,
-                        st, enforceConeLimit, isClothHinge, allowUnconstrainedProxySwing: isProxyCloth);
+                        st, enforceConeLimit, isClothHinge, allowUnconstrainedProxySwing: !isJiggle);
                     Transform3D localCommitted = new Transform3D(new Basis(finalRot).Scaled(st.RestScale), desiredLocalOrigin);
                     st.CommittedGlobalPose = parentGlobalPose * localCommitted;
                 }

@@ -238,22 +238,10 @@ namespace DeadlockPlayground.Importer
                 {
                     if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain) continue;
                     var cloned = ch.Clone();
-                    // A 1-bone chain has 0 segments and cannot form a valid ProxyCloth strip; safely route to Jiggle
-                    // so resourcecompiler.exe never rejects the cloth proxy DMX (e.g. Drifter bip_ass_L/R).
-                    int boneCnt = Math.Max(cloned.AppendedHeroBoneNames?.Count ?? 0, cloned.SourceBoneNames?.Count ?? 0);
-                    if (cloned.Simulation == SimulationKind.ProxyCloth && boneCnt < 2 && !cloned.IsSynthetic)
-                    {
-                        cloned.Simulation = SimulationKind.Jiggle;
-                    }
-                    else if (cloned.IsSynthetic && cloned.Simulation == SimulationKind.ProxyCloth)
-                    {
-                        // Synthetic user-authored chains carry explicit per-bone hand-painted skin weights.
-                        // Exporting them as ProxyCloth deletes the real bones and re-binds 3D geometry onto flat 2D
-                        // proxy ribbons. Route all synthetic ProxyCloth chains to native bone-driven ClothChain
-                        // (rigid rod lengths, zero axial squash/stretch, 100% preserved hand-painted bone weights,
-                        // exact sculpted tip bone, and automatic bind-pose capsule clearance — zero name heuristics).
-                        cloned.Simulation = SimulationKind.Cloth;
-                    }
+                    // Single source of truth for effective simulation routing (1:1 with CustomJiggleBoneDriver & Tab 3 UI):
+                    // - Standalone synthetic chains route ProxyCloth -> Cloth (preserving hand-painted bone weights & sculpted tip).
+                    // - 1-bone native ProxyCloth chains route to Jiggle (0 segments cannot form a ProxyCloth strip).
+                    cloned.Simulation = PhysicsParamResolver.ResolveEffectiveSimulationKind(cloned);
                     bundle.PreservedChains.Add(cloned);
                     foreach (var bn in cloned.AppendedHeroBoneNames)
                     {
@@ -3883,6 +3871,22 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
+            // 1b. Synthetic leaf bone: aim local +X directly at the sculpted SyntheticJointPositionsHeroSpace[^1]
+            //     so bent ears/tails/antennas align 1:1 with CustomJiggleBoneDriver & BuildJigglePhysicsVmdlBlock.
+            if (aimDirSrc.LengthSquared() < 0.5f &&
+                idx == chainBones.Count - 1 &&
+                matchChain.IsSynthetic &&
+                matchChain.SyntheticJointPositionsHeroSpace != null &&
+                matchChain.SyntheticJointPositionsHeroSpace.Count > chainBones.Count)
+            {
+                Vector3 tipSrc = GodotToSourcePosition(matchChain.SyntheticJointPositionsHeroSpace[^1]);
+                Vector3 delta = tipSrc - bonePosSrc;
+                if (delta.LengthSquared() > 0.0225f)
+                {
+                    aimDirSrc = delta.Normalized();
+                }
+            }
+
             // 2. Leaf bone: continue along the chain from the nearest non-co-located upstream bone
             if (aimDirSrc.LengthSquared() < 0.5f)
             {
@@ -4138,47 +4142,17 @@ namespace DeadlockPlayground.Importer
                     continue;
 
                 Basis leafBasisOrtho = leafGlobal.Basis.Orthonormalized();
-                Vector3 tipDirWorld;
-                float tipLenMeters;
-
-                if (ch.IsSynthetic &&
-                    ch.SyntheticJointPositionsHeroSpace != null &&
-                    ch.SyntheticJointPositionsHeroSpace.Count > list.Count)
-                {
-                    Vector3 seg = ch.SyntheticJointPositionsHeroSpace[^1] - leafGlobal.Origin;
-                    float segLen = seg.Length();
-                    if (segLen > 1e-4f)
-                    {
-                        tipDirWorld = seg / segLen;
-                        tipLenMeters = segLen;
-                    }
-                    else
-                    {
-                        tipDirWorld = Vector3.Down;
-                        tipLenMeters = 0.07f;
-                    }
-                }
-                else if (list.Count >= 2 && bundle.BoneRestTransforms.TryGetValue(list[^2], out Transform3D prevGlobal))
-                {
-                    Vector3 seg = leafGlobal.Origin - prevGlobal.Origin;
-                    float segLen = seg.Length();
-                    tipDirWorld = segLen > 1e-4f ? (seg / segLen) : Vector3.Down;
-                    tipLenMeters = Mathf.Clamp(segLen * 0.85f, 0.035f, 0.12f);
-                }
-                else if (bundle.BoneHierarchy.TryGetValue(leafName, out string pName) &&
-                         !string.IsNullOrEmpty(pName) &&
-                         bundle.BoneRestTransforms.TryGetValue(pName, out Transform3D anchorGlobal))
-                {
-                    Vector3 seg = leafGlobal.Origin - anchorGlobal.Origin;
-                    float segLen = seg.Length();
-                    tipDirWorld = segLen > 1e-4f ? (seg / segLen) : Vector3.Down;
-                    tipLenMeters = Mathf.Clamp(segLen * 0.85f, 0.05f, 0.12f);
-                }
-                else
-                {
-                    tipDirWorld = Vector3.Down;
-                    tipLenMeters = 0.07f;
-                }
+                Vector3? prevOrigHero = (list.Count >= 2 && bundle.BoneRestTransforms.TryGetValue(list[^2], out Transform3D prevGlobal))
+                    ? prevGlobal.Origin
+                    : (Vector3?)null;
+                Vector3? anchorOrigHero = (bundle.BoneHierarchy.TryGetValue(leafName, out string pName) &&
+                                           !string.IsNullOrEmpty(pName) &&
+                                           bundle.BoneRestTransforms.TryGetValue(pName, out Transform3D anchorGlobal))
+                    ? anchorGlobal.Origin
+                    : (Vector3?)null;
+                var (tipDirWorld, tipLenMeters) = PhysicsParamResolver.ResolveLeafTipHeroSpace(
+                    ch, list.Count, leafGlobal.Origin, prevOrigHero, anchorOrigHero,
+                    PhysicsParamResolver.ResolveEffectiveSimulationKind(ch));
 
                 string tipName = $"{leafName}_end";
                 if (existingBones.Contains(tipName))
@@ -5041,10 +5015,11 @@ namespace DeadlockPlayground.Importer
             var rootJov = ch.FindJointOverride(rootBone, srcRootName);
 
             // Valve Deadlock parity (paige, lash, silver, inferno):
-            // Pin bone[0] directly on the scalp (simulate = false, allow_rotation = true) so the strand origin
-            // never detaches/slides around the skull, while rotating smoothly to aim at bone[1]!
-            // Only fall back to emitting anchorBone as parent if the chain has 1 bone or the user explicitly forced root Simulate = true.
-            bool pinScalpRoot = validBones.Count >= 2 && rootJov?.Simulate != true;
+            // Always pin bone[0] directly on the scalp (simulate = false, lock_translation = true, allow_rotation = true)
+            // for any >= 2 bone ClothChain so the strand origin never detaches/slides around the skull, even if the user
+            // previously toggled root Simulate OFF then back ON (which sets rootJov.Simulate = true).
+            // When rootJov.Simulate == false, lock bone[0] rigid (allow_rotation = false) and pin bone[1] free-rot static.
+            bool pinScalpRoot = validBones.Count >= 2;
             bool userLockedRootRigid = pinScalpRoot && rootJov?.Simulate == false && validBones.Count >= 3;
 
             string anchorBone = null;
@@ -5088,7 +5063,7 @@ namespace DeadlockPlayground.Importer
 
             float gravZ = Mathf.Clamp(ch.Gravity, 0.0f, 4.0f);
             bool enableRibbon = ch.EnableRibbonExtrude;
-            float hingeAngle = Mathf.Clamp(ch.AngleLimitDeg > 1.0f ? ch.AngleLimitDeg : 58.0f, 10.0f, 120.0f);
+            float hingeAngle = PhysicsParamResolver.ResolveClothHingeAngleDeg(ch);
             float extrudeRad = Mathf.Clamp(ch.ExtrudeRadiusInches > 0.05f ? ch.ExtrudeRadiusInches : 1.0f, 0.2f, 6.0f);
             string extrudeAxisStr = (Math.Clamp(ch.ExtrudeForwardAxis, 0, 5) % 3) switch
             {
@@ -5191,16 +5166,17 @@ namespace DeadlockPlayground.Importer
                 if (simJoint && rp.StrayRadiusInches > 0.01f)
                 {
                     sb.AppendLine($"\t\t\t\t\t\t\t\t\t\t\tstray_radius = {FmtKvFloat(rp.StrayRadiusInches)}");
-                    sb.AppendLine("\t\t\t\t\t\t\t\t\t\t\tstray_radius_stretchiness = 0.25");
+                    sb.AppendLine($"\t\t\t\t\t\t\t\t\t\t\tstray_radius_stretchiness = {FmtKvFloat(PhysicsParamResolver.ClothChainStrayStretchiness)}");
                 }
                 if (ch.PlanarizeBackBarrier && simJoint)
                 {
                     sb.AppendLine("\t\t\t\t\t\t\t\t\t\t\tvertex_map = \"planarize_back\"");
                 }
                 sb.AppendLine($"\t\t\t\t\t\t\t\t\t\t\tbend_spring = {FmtKvFloat(enableRibbon ? 1.0f : rp.BendStiffness)}");
-                float twistRelax = Mathf.Clamp(rp.Torsion, 0.0f, 1.0f);
-                if (twistRelax > 1e-4f)
-                    sb.AppendLine($"\t\t\t\t\t\t\t\t\t\t\ttwist_relax = {FmtKvFloat(twistRelax)}");
+                // Always emit twist_relax >= 0.05 (matching all Valve Deadlock ClothChains: bookworm/lash/werewolf/unicorn)
+                // so CSDK13 always compiles FeTwistConstraint twist frames and bones never flip/twirl uncontrollably.
+                float twistRelax = PhysicsParamResolver.ResolveClothChainTwistRelax(rp.Torsion);
+                sb.AppendLine($"\t\t\t\t\t\t\t\t\t\t\ttwist_relax = {FmtKvFloat(twistRelax)}");
 
                 if (enableRibbon)
                 {
@@ -5340,22 +5316,36 @@ namespace DeadlockPlayground.Importer
             {
                 foreach (var ch in bundle.PreservedChains)
                 {
-                    if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain ||
-                        ch.Simulation == SimulationKind.Jiggle)
+                    if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain)
+                        continue;
+                    var effSim = PhysicsParamResolver.ResolveEffectiveSimulationKind(ch);
+                    if (effSim == SimulationKind.Jiggle)
                         continue;
                     var names = (ch.AppendedHeroBoneNames != null && ch.AppendedHeroBoneNames.Count > 0)
                         ? ch.AppendedHeroBoneNames
                         : ch.SourceBoneNames;
                     if (names == null || names.Count == 0) continue;
 
-                    float tipColIn = MathF.Max(0.3f, ch.CollisionRadiusTipInches);
                     int nBones = names.Count;
                     // Both Valve-style ClothChain (pinned scalp bone[0] with allow_rotation=true) and ProxyCloth
                     // pin bone 0 and simulate bone 1..end (including synthesized *_end tip nodes).
+                    // Match BodyColliderAutoFitter.ApplyClothBindPoseClearance and BuildClothChainVmdlBlock 1:1.
                     string rootSrcBn = (ch.SourceBoneNames != null && ch.SourceBoneNames.Count > 0) ? ch.SourceBoneNames[0] : names[0];
                     var rootOv = ch.FindJointOverride(names[0], rootSrcBn);
-                    bool clothRootExplicitDynamic = ch.Simulation == SimulationKind.Cloth && rootOv?.Simulate == true;
-                    int startJ = (clothRootExplicitDynamic || nBones <= 1) ? 0 : 1;
+                    bool userLockedRootRigid = nBones >= 2 && rootOv?.Simulate == false;
+                    int startJ = nBones > 1 ? (userLockedRootRigid && nBones >= 3 ? 2 : 1) : 0;
+
+                    int dynTotal = 0;
+                    for (int j = startJ; j < nBones; j++)
+                    {
+                        string bn = names[j];
+                        if (string.IsNullOrWhiteSpace(bn)) continue;
+                        string srcBn = (ch.SourceBoneNames != null && j < ch.SourceBoneNames.Count) ? ch.SourceBoneNames[j] : null;
+                        var jOv = ch.FindJointOverride(bn, srcBn);
+                        if (jOv != null && jOv.Simulate.HasValue && !jOv.Simulate.Value) continue;
+                        if (srcWorldByName.ContainsKey(bn) || bundle.BoneRestTransforms.ContainsKey(bn)) dynTotal++;
+                    }
+                    int dynCursor = 0;
                     for (int j = startJ; j < nBones; j++)
                     {
                         string bn = names[j];
@@ -5377,10 +5367,9 @@ namespace DeadlockPlayground.Importer
                             continue;
                         }
 
-                        float frac = nBones > startJ + 1 ? (float)(j - startJ) / (nBones - 1 - startJ) : 1f;
-                        float colIn = (jOv != null && jOv.CollisionRadiusInches.HasValue)
-                            ? MathF.Max(0.2f, jOv.CollisionRadiusInches.Value)
-                            : Mathf.Lerp(MathF.Min(0.45f, tipColIn * 0.45f), tipColIn, frac);
+                        float frac = (dynCursor + 1) / (float)Math.Max(1, dynTotal);
+                        dynCursor++;
+                        float colIn = PhysicsParamResolver.ResolveClothNode(ch, frac, isPinned: false, jOv).CollisionRadiusInches;
                         dynamicClothNodes.Add((bn, nodePosSrcW, colIn, ch.AnchorHeroBone ?? ""));
                     }
                 }
