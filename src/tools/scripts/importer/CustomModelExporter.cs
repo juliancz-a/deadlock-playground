@@ -63,6 +63,15 @@ namespace DeadlockPlayground.Importer
             {
                 public string SubmeshName { get; set; } = "";
                 public string OriginalHeroReplacementName { get; set; } = "";
+                /// <summary>
+                /// Vanilla hero mesh names explicitly replaced by this custom accessory/part slot
+                /// (from <c>SlotHiddenTargets</c> metadata on <c>Custom_Accessory_*</c>, e.g. <c>stake_only</c>,
+                /// <c>primary_weapon_only</c>, <c>head</c>). When present, the exporter emits this custom
+                /// replacement into that exact vanilla <c>BodyGroupList</c> mesh slot so Deadlock's runtime
+                /// bodygroup toggles (such as Venator's heavy-melee <c>stake_visible</c> choice) control its
+                /// visibility 1:1 instead of showing it permanently in <c>default.base</c>.
+                /// </summary>
+                public List<string> ReplacedVanillaMeshTargets { get; set; } = new();
                 public string MaterialName { get; set; } = "";
                 public Vector3[] Vertices { get; set; } = Array.Empty<Vector3>();
                 public Vector3[] Normals { get; set; } = Array.Empty<Vector3>();
@@ -166,6 +175,9 @@ namespace DeadlockPlayground.Importer
             /// push skirts smoothly without shrinking the thighs into sticks.
             /// </summary>
             public List<string> PlanarizeWrapProxyNodes { get; } = new();
+
+            /// <summary>True when exporting an in-game environment / gameplay prop (not a hero model).</summary>
+            public bool IsEnvironmentProp { get; set; } = false;
         }
 
         public class ModelExportOptions
@@ -211,8 +223,28 @@ namespace DeadlockPlayground.Importer
             string cleanHero = string.IsNullOrEmpty(heroCodename) ? "hero" : heroCodename.ToLowerInvariant();
             if (string.IsNullOrEmpty(heroModelVpkPath))
             {
-                heroModelVpkPath = DeadlockHeroCatalog.ResolveHero(cleanHero)?.VmdlRelativePath
-                                   ?? $"models/heroes_staging/{cleanHero}/{cleanHero}.vmdl_c";
+                if (DeadlockEnvironmentCatalog.IsEnvironmentKey(cleanHero))
+                {
+                    heroModelVpkPath = DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(cleanHero);
+                }
+                else
+                {
+                    heroModelVpkPath = DeadlockHeroCatalog.ResolveHero(cleanHero)?.VmdlRelativePath
+                                       ?? $"models/heroes_staging/{cleanHero}/{cleanHero}.vmdl_c";
+                }
+            }
+
+            bool isEnvProp = DeadlockEnvironmentCatalog.IsEnvironmentVmdlPath(heroModelVpkPath) ||
+                             DeadlockEnvironmentCatalog.IsEnvironmentKey(cleanHero);
+            if (isEnvProp && !string.IsNullOrWhiteSpace(heroModelVpkPath))
+            {
+                // Use short clean prop stem (e.g. "idol_urn", "shop_01", "basketball") for clean material/SMD names
+                string propStem = Path.GetFileNameWithoutExtension(
+                    heroModelVpkPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase)
+                        ? heroModelVpkPath[..^2]
+                        : heroModelVpkPath);
+                if (!string.IsNullOrWhiteSpace(propStem))
+                    cleanHero = propStem.ToLowerInvariant();
             }
 
             if (string.IsNullOrEmpty(deadlockGamePath))
@@ -229,7 +261,8 @@ namespace DeadlockPlayground.Importer
                 OriginalHeroVmdlCBytes = originalHeroVmdlCBytes,
                 StagingDir = stagingDir ?? "",
                 ResourceCompilerExe = compilerExe ?? "",
-                StabilizeNeckFloatingHead = cleanHero == "chrono"
+                StabilizeNeckFloatingHead = !isEnvProp && cleanHero == "chrono",
+                IsEnvironmentProp = isEnvProp
             };
 
             if (preservedChains != null)
@@ -856,10 +889,42 @@ namespace DeadlockPlayground.Importer
                             ? meshInst.GetMeta("ReplacesHeroSubmesh").AsString()
                             : "";
 
+                        var replacedVanillaTargets = new List<string>();
+                        if (!string.IsNullOrWhiteSpace(repName))
+                            replacedVanillaTargets.Add(repName.Trim());
+                        {
+                            Node cur = meshInst;
+                            for (int depth = 0; cur != null && depth < 8; depth++, cur = cur.GetParent())
+                            {
+                                if (cur.HasMeta("SlotHiddenTargets"))
+                                {
+                                    bool isAddOnly = cur.HasMeta("SlotIsAddAccessory") && cur.GetMeta("SlotIsAddAccessory").AsBool();
+                                    if (!isAddOnly)
+                                    {
+                                        var arr = cur.GetMeta("SlotHiddenTargets").AsStringArray();
+                                        if (arr != null)
+                                        {
+                                            foreach (string rawT in arr)
+                                            {
+                                                if (!string.IsNullOrWhiteSpace(rawT) &&
+                                                    !rawT.Contains("::surf::", StringComparison.OrdinalIgnoreCase) &&
+                                                    !replacedVanillaTargets.Contains(rawT, StringComparer.OrdinalIgnoreCase))
+                                                {
+                                                    replacedVanillaTargets.Add(rawT.Trim());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
                         bundle.Submeshes.Add(new CustomModelExportBundle.SubmeshData
                         {
                             SubmeshName = surfCount > 1 ? $"{meshInst.Name}_s{s}" : meshInst.Name.ToString(),
                             OriginalHeroReplacementName = repName,
+                            ReplacedVanillaMeshTargets = replacedVanillaTargets,
                             MaterialName = matName,
                             Vertices = rawVerts,
                             Normals = rawNorms,
@@ -1970,48 +2035,131 @@ namespace DeadlockPlayground.Importer
                         ? $"{modelBaseName}_custom_accessories"
                         : primaryBodyMeshName;
 
+                    // When keeping the vanilla hero body, detect custom accessory/part replacements that explicitly
+                    // replace a non-primary vanilla BodyGroup mesh (e.g. Venator's heavy-melee 'stake_only',
+                    // 'primary_weapon_only', 'head', 'cigar', 'shoulder_armor'). Emit each such replacement as its
+                    // own RenderMeshFile named after the replaced vanilla mesh so Deadlock's runtime BodyGroupList
+                    // choices toggle it on/off 1:1 with vanilla instead of rendering it permanently in default.base!
+                    var vanillaBodyGroupMeshNames = ExtractBodyGroupMeshNames(decompiledVmdlText);
+                    var bodyGroupReplacementGroups = new Dictionary<string, List<CustomModelExportBundle.SubmeshData>>(StringComparer.OrdinalIgnoreCase);
+                    var replacedBodyGroupRedirects = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                    var primaryCustomSubmeshes = new List<CustomModelExportBundle.SubmeshData>();
+
+                    foreach (var sm in bundle.Submeshes)
+                    {
+                        string matchedBgTarget = null;
+                        List<string> extraTargets = null;
+
+                        if (primaryBodyKeptInVanillaDmx && sm?.ReplacedVanillaMeshTargets != null && sm.ReplacedVanillaMeshTargets.Count > 0)
+                        {
+                            foreach (string rawTarget in sm.ReplacedVanillaMeshTargets)
+                            {
+                                if (string.IsNullOrWhiteSpace(rawTarget)) continue;
+                                string cleanTarget = rawTarget.TrimStart('_');
+                                if (string.Equals(cleanTarget, cleanPrimaryBody, StringComparison.OrdinalIgnoreCase)) continue;
+                                if (allowedStandaloneRenderMeshNames.Contains(rawTarget) || allowedStandaloneRenderMeshNames.Contains(cleanTarget)) continue;
+
+                                if (vanillaBodyGroupMeshNames.TryGetValue(rawTarget, out string canonical) ||
+                                    vanillaBodyGroupMeshNames.TryGetValue(cleanTarget, out canonical))
+                                {
+                                    if (matchedBgTarget == null)
+                                    {
+                                        matchedBgTarget = canonical;
+                                    }
+                                    else if (!string.Equals(matchedBgTarget, canonical, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        extraTargets ??= new List<string>();
+                                        extraTargets.Add(canonical);
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!string.IsNullOrEmpty(matchedBgTarget))
+                        {
+                            if (!bodyGroupReplacementGroups.TryGetValue(matchedBgTarget, out var grp))
+                            {
+                                grp = new List<CustomModelExportBundle.SubmeshData>();
+                                bodyGroupReplacementGroups[matchedBgTarget] = grp;
+                            }
+                            grp.Add(sm);
+                            if (extraTargets != null)
+                            {
+                                foreach (string extra in extraTargets)
+                                    replacedBodyGroupRedirects[extra] = matchedBgTarget;
+                            }
+                        }
+                        else
+                        {
+                            primaryCustomSubmeshes.Add(sm);
+                        }
+                    }
+
                     // Merge kept composite vanilla surfaces (e.g. Doorman's gun/weapon split out of the hero's
                     // main body mesh) directly into the primary RenderMeshFile so they stay inside the hero's
                     // single body mesh and never disappear under Deadlock's online server-side BodyGroupList!
-                    var unifiedPrimarySubmeshes = new List<CustomModelExportBundle.SubmeshData>(bundle.Submeshes.Count + bundle.PreservedVanillaSubmeshes.Count);
-                    unifiedPrimarySubmeshes.AddRange(bundle.Submeshes);
+                    var unifiedPrimarySubmeshes = new List<CustomModelExportBundle.SubmeshData>(primaryCustomSubmeshes.Count + bundle.PreservedVanillaSubmeshes.Count);
+                    unifiedPrimarySubmeshes.AddRange(primaryCustomSubmeshes);
                     if (bundle.PreservedVanillaSubmeshes.Count > 0)
                     {
                         unifiedPrimarySubmeshes.AddRange(bundle.PreservedVanillaSubmeshes);
                     }
 
-                    // Valve SMD format does NOT support vertex colors (COLOR_0) or cloth_enable$0 render-mesh paint.
-                    // Emit a Source 2 DMX mesh whenever any surface carries vertex colors OR ProxyCloth cloth_enable$0
-                    // so resourcecompiler.exe compiles native add_bones_to_render_mesh cloth binding + intact colors!
-                    bool hasVertexColors = unifiedPrimarySubmeshes.Any(s => s?.VertexColors != null && s.VertexColors.Length > 0);
-                    bool hasProxyClothEnable = unifiedPrimarySubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
-                    bool emitPrimaryDmx = hasVertexColors || hasProxyClothEnable;
-                    string primaryMeshFileName = emitPrimaryDmx ? $"{modelBaseName}_body_custom.dmx" : $"{modelBaseName}_body_custom.smd";
-                    string primaryMeshFullPath = Path.Combine(contentModelDir, primaryMeshFileName);
-                    string primaryMeshRelPath = $"{modelFolderRel}/{primaryMeshFileName}";
+                    var customRenderMeshes = new List<(string MeshName, string SmdRelativePath)>();
 
-                    if (emitPrimaryDmx)
+                    if (unifiedPrimarySubmeshes.Count > 0 || bodyGroupReplacementGroups.Count == 0)
                     {
-                        string dmxReason = hasProxyClothEnable
-                            ? (hasVertexColors ? "vertex-color + native cloth_enable$0" : "native cloth_enable$0")
-                            : "vertex-color";
-                        progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 {dmxReason} DMX '{primaryMeshFileName}' ({bundle.Submeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
-                        WriteSourceSpaceDmx(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
+                        // Valve SMD format does NOT support vertex colors (COLOR_0) or cloth_enable$0 render-mesh paint.
+                        // Emit a Source 2 DMX mesh whenever any surface carries vertex colors OR ProxyCloth cloth_enable$0
+                        // so resourcecompiler.exe compiles native add_bones_to_render_mesh cloth binding + intact colors!
+                        bool hasVertexColors = unifiedPrimarySubmeshes.Any(s => s?.VertexColors != null && s.VertexColors.Length > 0);
+                        bool hasProxyClothEnable = unifiedPrimarySubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
+                        bool emitPrimaryDmx = hasVertexColors || hasProxyClothEnable;
+                        string primaryMeshFileName = emitPrimaryDmx ? $"{modelBaseName}_body_custom.dmx" : $"{modelBaseName}_body_custom.smd";
+                        string primaryMeshFullPath = Path.Combine(contentModelDir, primaryMeshFileName);
+                        string primaryMeshRelPath = $"{modelFolderRel}/{primaryMeshFileName}";
+
+                        if (emitPrimaryDmx)
+                        {
+                            string dmxReason = hasProxyClothEnable
+                                ? (hasVertexColors ? "vertex-color + native cloth_enable$0" : "native cloth_enable$0")
+                                : "vertex-color";
+                            progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 {dmxReason} DMX '{primaryMeshFileName}' ({primaryCustomSubmeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
+                            WriteSourceSpaceDmx(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
+                        }
+                        else
+                        {
+                            progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 bind-pose SMD '{primaryMeshFileName}' ({primaryCustomSubmeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
+                            WriteSourceSpaceSmd(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
+                        }
+
+                        customRenderMeshes.Add((customSmdMeshName, primaryMeshRelPath));
                     }
-                    else
+
+                    foreach (var kv in bodyGroupReplacementGroups)
                     {
-                        progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 bind-pose SMD '{primaryMeshFileName}' ({bundle.Submeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
-                        WriteSourceSpaceSmd(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
+                        string targetBgMeshName = kv.Key;
+                        var grpSubmeshes = kv.Value;
+                        bool grpHasVc = grpSubmeshes.Any(s => s?.VertexColors != null && s.VertexColors.Length > 0);
+                        bool grpHasCloth = grpSubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
+                        bool emitGrpDmx = grpHasVc || grpHasCloth;
+                        string safeBgSlug = SanitizeMaterialName(targetBgMeshName);
+                        string grpFileName = emitGrpDmx ? $"{modelBaseName}_replace_{safeBgSlug}.dmx" : $"{modelBaseName}_replace_{safeBgSlug}.smd";
+                        string grpFullPath = Path.Combine(contentModelDir, grpFileName);
+                        string grpRelPath = $"{modelFolderRel}/{grpFileName}";
+
+                        if (emitGrpDmx)
+                            WriteSourceSpaceDmx(grpFullPath, bundle, grpSubmeshes, targetSkeletonBones);
+                        else
+                            WriteSourceSpaceSmd(grpFullPath, bundle, grpSubmeshes, targetSkeletonBones);
+
+                        customRenderMeshes.Add((targetBgMeshName, grpRelPath));
+                        GD.Print($"[CustomModelExporter] Emitted BodyGroup-preserving replacement '{targetBgMeshName}' -> '{grpFileName}' ({grpSubmeshes.Count} surface(s)).");
                     }
 
                     string animBindFileName = $"{modelBaseName}_anim_bind.smd";
                     string animBindFullPath = Path.Combine(contentModelDir, animBindFileName);
                     WriteRestBindAnimationSmd(animBindFullPath, bundle, targetSkeletonBones);
-
-                    var customRenderMeshes = new List<(string MeshName, string SmdRelativePath)>
-                    {
-                        (customSmdMeshName, primaryMeshRelPath)
-                    };
 
                     // Hybrid physics export: ProxyCloth chains stitch into a single-sided ClothProxyMeshFile DMX sheet,
                     // while ClothChain & compact Jiggle chains compile natively as Softbody ClothChain nodes alongside
@@ -2050,7 +2198,8 @@ namespace DeadlockPlayground.Importer
                         out List<string> writtenVtexPaths,
                         out List<string> writtenVmatPaths);
 
-                    // 4. Generate patched .vmdl preserving AttachmentList, NmSkeletonList, AnimGraph2List, HitboxSetList, GameDataList, Skeleton
+                    // 4. Generate patched .vmdl preserving AttachmentList, PhysicsShapeList, BreakPieceList, HitboxSetList, GameDataList, Skeleton
+                    // (and NmSkeletonList / AnimGraph2List for heroes; bypassed for environment props)
                     string vmdlFullPath = Path.Combine(contentAddonRoot, vmdlRel.Replace('/', Path.DirectorySeparatorChar));
                     string vmdlContent = GeneratePatchedVmdl(
                         decompiledVmdlText,
@@ -2060,7 +2209,8 @@ namespace DeadlockPlayground.Importer
                         customRenderMeshes,
                         materialFiles.Keys.ToList(),
                         writtenSubfileNames,
-                        includeAnimGraph2Nodes: true);
+                        includeAnimGraph2Nodes: !bundle.IsEnvironmentProp,
+                        replacedBodyGroupRedirects: replacedBodyGroupRedirects.Count > 0 ? replacedBodyGroupRedirects : null);
                     File.WriteAllText(vmdlFullPath, vmdlContent, new UTF8Encoding(false));
 
                     // 5. Compile with headless resourcecompiler.exe (CSDK13 native / CSDK12 fallback)
@@ -2144,8 +2294,11 @@ namespace DeadlockPlayground.Importer
                             }
                         }
 
-                        // Post-compile AnimGraph 2 / NmSkeleton verification: warn loudly if compiled .vmdl_c lost its animation graph refs
-                        VerifyCompiledVmdlAnimGraph2Refs(expectedVmdlC, bundle.OriginalHeroVmdlCBytes, progress);
+                        // Post-compile AnimGraph 2 / NmSkeleton verification (heroes only — environment props don't use hero AnimGraph 2)
+                        if (!bundle.IsEnvironmentProp)
+                        {
+                            VerifyCompiledVmdlAnimGraph2Refs(expectedVmdlC, bundle.OriginalHeroVmdlCBytes, progress);
+                        }
 
                         result.CompiledVmdlCPath = expectedVmdlC;
                         string vmdlRelKey = (vmdlRel + "_c").Replace('\\', '/').TrimStart('/');
@@ -3013,7 +3166,8 @@ namespace DeadlockPlayground.Importer
             List<(string MeshName, string SmdRelativePath)> customRenderMeshes,
             List<string> customMaterialNames,
             HashSet<string> availableSubfileNames,
-            bool includeAnimGraph2Nodes = true)
+            bool includeAnimGraph2Nodes = true,
+            Dictionary<string, string> replacedBodyGroupRedirects = null)
         {
             string hero = string.IsNullOrEmpty(bundle.HeroCodename) ? "hero" : bundle.HeroCodename.ToLowerInvariant();
             var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
@@ -3340,11 +3494,16 @@ namespace DeadlockPlayground.Importer
                     if (cls == "BodyGroupList")
                     {
                         string primaryBodyForBg = DetectPrimaryBodyGroupMeshName(decompiledVmdlText, hero);
+                        var vanillaBgNames = ExtractBodyGroupMeshNames(decompiledVmdlText);
+                        // Only inject always-visible auxiliary meshes (e.g. *_custom_accessories) into every
+                        // primary-body BodyGroupChoice; custom meshes that directly replace a named vanilla
+                        // BodyGroup mesh (e.g. Venator's 'stake_only') already appear in their exact vanilla choices!
                         var auxBodyMeshes = customRenderMeshes
                             .Select(m => m.MeshName)
-                            .Where(mn => !string.Equals(mn, primaryBodyForBg, StringComparison.OrdinalIgnoreCase))
+                            .Where(mn => !string.Equals(mn, primaryBodyForBg, StringComparison.OrdinalIgnoreCase) &&
+                                         !vanillaBgNames.Contains(mn))
                             .ToList();
-                        string patchedBg = PatchBodyGroupListBlock(blockText, validMeshNames, primaryBodyForBg, auxBodyMeshes);
+                        string patchedBg = PatchBodyGroupListBlock(blockText, validMeshNames, primaryBodyForBg, auxBodyMeshes, replacedBodyGroupRedirects);
                         outSb.AppendLine("\t\t\t" + patchedBg.TrimStart() + ",");
                         continue;
                     }
@@ -3364,8 +3523,10 @@ namespace DeadlockPlayground.Importer
 
                     if (cls == "ClothProxyMeshList")
                     {
+                        string primaryBodyForCloth = DetectPrimaryBodyGroupMeshName(decompiledVmdlText, hero);
                         bool keepVanillaBodyCloth =
                             customRenderMeshes.Any(m => m.MeshName.EndsWith("_custom_accessories", StringComparison.OrdinalIgnoreCase)) ||
+                            preservedWeaponEntries.Any(w => string.Equals(w.Name, primaryBodyForCloth, StringComparison.OrdinalIgnoreCase)) ||
                             (bundle.PreservedVanillaSubmeshes != null &&
                              bundle.PreservedVanillaSubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Any(w => w > 0.01f)));
 
@@ -3531,11 +3692,32 @@ namespace DeadlockPlayground.Importer
         /// BodyGroupChoice that includes <paramref name="primaryBodyMeshName"/> so online server-side
         /// bodygroups never hide them (while keeping empty choices like <c>bodyoff</c> empty).
         /// </summary>
+        private static HashSet<string> ExtractBodyGroupMeshNames(string decompiledVmdlText)
+        {
+            var result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (string.IsNullOrEmpty(decompiledVmdlText)) return result;
+            var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
+            string bgBlock = blocks.FirstOrDefault(b => b.ClassName == "BodyGroupList").BlockText;
+            if (string.IsNullOrEmpty(bgBlock)) return result;
+
+            foreach (Match arrMatch in Regex.Matches(bgBlock, @"meshes\s*=\s*\[([^\]]*)\]"))
+            {
+                foreach (Match qm in Regex.Matches(arrMatch.Groups[1].Value, @"""([^""]+)"""))
+                {
+                    string mName = qm.Groups[1].Value;
+                    if (!string.IsNullOrWhiteSpace(mName) && !mName.Contains("_lod", StringComparison.OrdinalIgnoreCase))
+                        result.Add(mName);
+                }
+            }
+            return result;
+        }
+
         private static string PatchBodyGroupListBlock(
             string bodyGroupBlock,
             HashSet<string> validMeshNames,
             string primaryBodyMeshName = null,
-            List<string> auxiliaryBodyMeshes = null)
+            List<string> auxiliaryBodyMeshes = null,
+            Dictionary<string, string> replacedBodyGroupRedirects = null)
         {
             return Regex.Replace(
                 bodyGroupBlock,
@@ -3549,6 +3731,12 @@ namespace DeadlockPlayground.Importer
                     foreach (Match qm in Regex.Matches(inner, @"""([^""]+)"""))
                     {
                         string mName = qm.Groups[1].Value;
+                        if (replacedBodyGroupRedirects != null &&
+                            replacedBodyGroupRedirects.TryGetValue(mName, out string redirected) &&
+                            !string.IsNullOrEmpty(redirected))
+                        {
+                            mName = redirected;
+                        }
                         if (validMeshNames.Contains(mName))
                         {
                             if (keptSet.Add(mName))

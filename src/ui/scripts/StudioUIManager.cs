@@ -268,11 +268,19 @@ public partial class StudioUIManager : CanvasLayer
                         vpkLoader.SetActiveAddon(resolvedAddonVpk);
                     }
 
-                    var entry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(targetHeroId)
-                             ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(targetHeroId);
-                    if (entry != null)
+                    if (DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentKey(targetHeroId))
                     {
-                        await vpkLoader.LoadHeroModelAsync(entry);
+                        string envVmdl = DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(targetHeroId);
+                        await vpkLoader.LoadEnvironmentModelAsync(envVmdl, prev?.ActiveHeroDisplayName, targetHeroId);
+                    }
+                    else
+                    {
+                        var entry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(targetHeroId)
+                                 ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(targetHeroId);
+                        if (entry != null)
+                        {
+                            await vpkLoader.LoadHeroModelAsync(entry);
+                        }
                     }
                 }
 
@@ -1040,6 +1048,34 @@ public partial class StudioUIManager : CanvasLayer
                 if (stage != null && stage.HasActiveParticle)
                 {
                     stage.UnloadActiveParticle();
+                }
+
+                bool isEnvironmentRequest = DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentKey(heroId) ||
+                                            DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentVmdlPath(vpkPath);
+                if (!isEnvironmentRequest && ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(heroId, out var wsEnvCheck))
+                {
+                    if (string.Equals(wsEnvCheck?.TargetKind, "EnvironmentProp", StringComparison.OrdinalIgnoreCase))
+                        isEnvironmentRequest = true;
+                    else if (wsEnvCheck?.Assets?.Exists(a => string.Equals(a.VpkPath, vpkPath, StringComparison.OrdinalIgnoreCase) &&
+                                                          string.Equals(a.Category, "EnvironmentModel", StringComparison.OrdinalIgnoreCase)) == true)
+                        isEnvironmentRequest = true;
+                }
+
+                if (isEnvironmentRequest)
+                {
+                    string reqEnvPath = !string.IsNullOrEmpty(vpkPath) &&
+                        (vpkPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase) || vpkPath.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase))
+                        ? vpkPath.Replace('\\', '/').TrimStart('/')
+                        : DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(heroId);
+
+                    if (ldr.IsEnvironmentModelLoaded && ldr.CurrentHeroNode != null &&
+                        string.Equals(ldr.LastLoadedVmdlPath?.Replace('\\', '/'), reqEnvPath, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return;
+                    }
+                    string disp = ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(heroId, out var wsEnvMeta) ? wsEnvMeta?.DisplayName : null;
+                    await ldr.LoadEnvironmentModelAsync(reqEnvPath, disp, heroId);
+                    return;
                 }
 
                 // Determinar si el asset pedido está registrado como ExtraModel en el Workspace o si difiere del VMDL base del catálogo
@@ -1844,6 +1880,7 @@ public partial class StudioUIManager : CanvasLayer
         var particleModal = _modalsLayer?.FindChild("ParticlePickerModal", true, false) as Control;
         var heroModal = _modalsLayer?.FindChild("HeroPickerModal", true, false) as Control;
         var extraModelModal = _modalsLayer?.FindChild("ExtraModelPickerModal", true, false) as Control;
+        var envModelModal = _modalsLayer?.FindChild("EnvironmentModelPickerModal", true, false) as Control;
         var modModal = _modalsLayer?.FindChild("ModPickerModal", true, false) as Control;
         var retargetModal = _modalsLayer?.FindChild("AnimationRetargetModal", true, false) as Control;
         var shortcutsModal = _modalsLayer?.FindChild("AnimationShortcutsModal", true, false) as Control;
@@ -1865,6 +1902,7 @@ public partial class StudioUIManager : CanvasLayer
             || (particleModal != null && particleModal.Visible)
             || (heroModal != null && heroModal.Visible)
             || (extraModelModal != null && extraModelModal.Visible)
+            || (envModelModal != null && envModelModal.Visible)
             || (modModal != null && modModal.Visible)
             || (retargetModal != null && retargetModal.Visible)
             || (shortcutsModal != null && shortcutsModal.Visible);

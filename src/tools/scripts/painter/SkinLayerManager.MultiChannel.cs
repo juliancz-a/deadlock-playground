@@ -776,10 +776,37 @@ public partial class SkinLayerManager : Node
             int w = ctx.CanvasSize.X > 0 ? ctx.CanvasSize.X : 2048;
             int h = ctx.CanvasSize.Y > 0 ? ctx.CanvasSize.Y : 2048;
             byte[] savedBuf = _baseAtlasBuffer;
-            if (ctx.BaseAtlasBuffer != null) _baseAtlasBuffer = ctx.BaseAtlasBuffer;
-            var img = BakeCompositeImageFromLayers(ctx.Layers, w, h, applyLinearToSrgb: true);
-            _baseAtlasBuffer = savedBuf;
-            if (img != null && !img.IsEmpty()) return img;
+            bool savedPop = _hasPopulatedBaseAtlasBuffer;
+            string savedActiveKey = _activeMaterialKey;
+            MeshInstance3D savedTargetMesh = _targetMesh;
+            try
+            {
+                if (submesh.Mesh != null && GodotObject.IsInstanceValid(submesh.Mesh))
+                    _targetMesh = submesh.Mesh;
+                if (ctx.BaseAtlasBuffer != null && ctx.BaseAtlasBuffer.Length == w * h * 8)
+                {
+                    _baseAtlasBuffer = ctx.BaseAtlasBuffer;
+                    _hasPopulatedBaseAtlasBuffer = true;
+                }
+                else
+                {
+                    _baseAtlasBuffer = null;
+                    _hasPopulatedBaseAtlasBuffer = false;
+                    _activeMaterialKey = ctx.MaterialKey;
+                    RebuildBaseAtlasBuffer(channel, _targetMesh, widthOverride: w, heightOverride: h, updateActiveContextAndGpu: false);
+                    if (_hasPopulatedBaseAtlasBuffer && _baseAtlasBuffer != null && _baseAtlasBuffer.Length == w * h * 8)
+                        ctx.BaseAtlasBuffer = _baseAtlasBuffer;
+                }
+                var img = BakeCompositeImageFromLayers(ctx.Layers, w, h, applyLinearToSrgb: true);
+                if (img != null && !img.IsEmpty()) return img;
+            }
+            finally
+            {
+                _baseAtlasBuffer = savedBuf;
+                _hasPopulatedBaseAtlasBuffer = savedPop;
+                _activeMaterialKey = savedActiveKey;
+                _targetMesh = savedTargetMesh;
+            }
         }
 
         return entry?.SourceImage ?? entry?.Texture?.GetImage();

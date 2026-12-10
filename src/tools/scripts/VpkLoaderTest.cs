@@ -41,6 +41,8 @@ public partial class VpkLoaderTest : Node3D
 	public DeadlockHeroEntry LastLoadedHeroEntry { get; private set; }
 	public DeadlockHeroEntry BaseHeroEntry { get; private set; }
 	public bool IsExtraModelLoaded { get; private set; }
+	public bool IsEnvironmentModelLoaded { get; private set; }
+	public EnvironmentModelEntry LastLoadedEnvironmentEntry { get; private set; }
 	public string LastLoadedVmdlPath { get; private set; }
 	public string LastLoadedHeroKey { get; private set; }
 	public string LastLoadedDisplayName { get; private set; }
@@ -350,11 +352,20 @@ public partial class VpkLoaderTest : Node3D
 
 		string heroKey = !string.IsNullOrEmpty(modInfo.DetectedHeroCodename)
 			? modInfo.DetectedHeroCodename
-			: Path.GetFileNameWithoutExtension(targetRoute);
+			: (DeadlockEnvironmentCatalog.IsEnvironmentVmdlPath(targetRoute)
+				? DeadlockEnvironmentCatalog.BuildStableKey(targetRoute)
+				: Path.GetFileNameWithoutExtension(targetRoute));
 
 		string displayName = !string.IsNullOrEmpty(modInfo.DetectedHeroDisplayName)
 			? $"{modInfo.DetectedHeroDisplayName} (Addon)"
 			: (modInfo.DisplayTitle ?? Path.GetFileNameWithoutExtension(targetRoute));
+
+		if (DeadlockEnvironmentCatalog.IsEnvironmentVmdlPath(targetRoute))
+		{
+			var envEntry = DeadlockEnvironmentCatalog.ResolveEntry(GetOrCreateBasePackage(), targetRoute)
+			            ?? DeadlockEnvironmentCatalog.CreateAdHocEntry(targetRoute, displayName);
+			return await LoadEnvironmentModelAsync(envEntry.VmdlRelativePath, displayName, envEntry.StableKey);
+		}
 
 		if (!string.IsNullOrEmpty(modInfo.DetectedHeroCodename))
 		{
@@ -365,6 +376,8 @@ public partial class VpkLoaderTest : Node3D
 			LastLoadedHeroEntry = null;
 		}
 
+		IsEnvironmentModelLoaded = false;
+		LastLoadedEnvironmentEntry = null;
 		LastLoadedVmdlPath = targetRoute;
 		LastLoadedHeroKey = heroKey;
 		LastLoadedDisplayName = displayName;
@@ -391,6 +404,8 @@ public partial class VpkLoaderTest : Node3D
 		LastLoadedHeroEntry = entry;
 		BaseHeroEntry = entry;
 		IsExtraModelLoaded = false;
+		IsEnvironmentModelLoaded = false;
+		LastLoadedEnvironmentEntry = null;
 		LastLoadedVmdlPath = entry.VmdlRelativePath;
 		LastLoadedHeroKey = entry.InternalCodename;
 		LastLoadedDisplayName = entry.DisplayName;
@@ -415,9 +430,47 @@ public partial class VpkLoaderTest : Node3D
 		LastLoadedDisplayName = displayName ?? Path.GetFileNameWithoutExtension(vmdlPath);
 		LastLoadedHeroEntry = null;
 		IsExtraModelLoaded = true;
+		IsEnvironmentModelLoaded = false;
+		LastLoadedEnvironmentEntry = null;
 		HeroName = LastLoadedHeroKey;
 		HeroModelName = Path.GetFileNameWithoutExtension(vmdlPath);
 		return await LoadModelInternalAsync(vmdlPath, LastLoadedHeroKey, LastLoadedDisplayName);
+	}
+
+	/// <summary>
+	/// Loads an in-game environment or gameplay prop model (e.g., Soul Urn, Shop, Sinner's Sacrifice Vault,
+	/// Basketball, Rejuvenator, Item Crates) into the main 3D stage for painting, sculpting, or 3D replacement.
+	/// </summary>
+	public Task<Node3D> LoadEnvironmentModelAsync(EnvironmentModelEntry entry)
+	{
+		if (entry == null || string.IsNullOrWhiteSpace(entry.VmdlRelativePath))
+			return Task.FromResult<Node3D>(null);
+		return LoadEnvironmentModelAsync(entry.VmdlRelativePath, entry.DisplayName, entry.StableKey);
+	}
+
+	public async Task<Node3D> LoadEnvironmentModelAsync(string vmdlPath, string displayName = null, string stableKey = null)
+	{
+		if (string.IsNullOrWhiteSpace(vmdlPath)) return null;
+		CleanupCurrentHero();
+
+		string normPath = DeadlockEnvironmentCatalog.NormalizeVmdlPath(vmdlPath);
+		var resolvedEntry = DeadlockEnvironmentCatalog.ResolveEntry(GetOrCreateBasePackage(), normPath)
+		                 ?? DeadlockEnvironmentCatalog.CreateAdHocEntry(normPath, displayName);
+		string key = !string.IsNullOrWhiteSpace(stableKey) ? stableKey : resolvedEntry.StableKey;
+		string title = !string.IsNullOrWhiteSpace(displayName) ? displayName : resolvedEntry.DisplayName;
+
+		LastLoadedHeroEntry = null;
+		BaseHeroEntry = null;
+		IsExtraModelLoaded = false;
+		IsEnvironmentModelLoaded = true;
+		LastLoadedEnvironmentEntry = resolvedEntry;
+		LastLoadedVmdlPath = normPath;
+		LastLoadedHeroKey = key;
+		LastLoadedDisplayName = title;
+		HeroName = key;
+		HeroModelName = Path.GetFileNameWithoutExtension(normPath);
+
+		return await LoadModelInternalAsync(normPath, key, title);
 	}
 
 	/// <summary>
@@ -465,7 +518,7 @@ public partial class VpkLoaderTest : Node3D
 				using var stream = new MemoryStream(resourceData);
 				resource.Read(stream);
 
-				meshMaterialMap = BuildMeshMaterialMap(resource);
+				meshMaterialMap = BuildMeshMaterialMap(resource, basePackage);
 
 				var fileLoader = new GameFileLoader(basePackage, entry.DirectoryName);
 				var exporter = new GltfModelExporter(fileLoader)
@@ -648,11 +701,11 @@ public partial class VpkLoaderTest : Node3D
 				resource.Read(stream);
 
 				// 2. Extraemos el mapa mesh → materiales desde los draw calls del VMDL
-				meshMaterialMap = BuildMeshMaterialMap(resource);
+				meshMaterialMap = BuildMeshMaterialMap(resource, modelOwnerPackage ?? basePackage);
 
 				// 3. Exportamos a glTF 2.0 (GLB binario) sin pistas continuas pesadas (Zero-RAM Pose Mode)
 				GD.Print("Generando GLB con VRF (Zero-RAM Pose Mode)...");
-				CallDeferred(nameof(EmitLoadProgress), "Compiling rigged glTF 2.0 geometry & bones...");
+				SafeCallDeferredProgress("Compiling rigged glTF 2.0 geometry & bones...");
 
 				if (addonPackage != null)
 				{
@@ -675,7 +728,7 @@ public partial class VpkLoaderTest : Node3D
 					ProgressReporter = new Progress<string>(msg =>
 					{
 						GD.Print($"[VRF] {msg}");
-						CallDeferred(nameof(EmitLoadProgress), msg);
+						SafeCallDeferredProgress(msg);
 					})
 				};
 
@@ -948,7 +1001,7 @@ public partial class VpkLoaderTest : Node3D
 	/// Lee los draw calls de cada malla embebida en el VMDL para construir
 	/// un mapa: nombre_de_malla → lista ordenada de rutas .vmat (una por superficie).
 	/// </summary>
-	private Dictionary<string, List<string>> BuildMeshMaterialMap(ValveResourceFormat.Resource modelResource)
+	private Dictionary<string, List<string>> BuildMeshMaterialMap(ValveResourceFormat.Resource modelResource, Package package = null)
 	{
 		var map = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
@@ -958,11 +1011,10 @@ public partial class VpkLoaderTest : Node3D
 			return map;
 		}
 
-		foreach (var (mesh, meshIndex, meshName, _) in model.GetEmbeddedMeshes())
+		void ExtractDrawCalls(ValveResourceFormat.ResourceTypes.Mesh mesh, string meshName)
 		{
 			var materials = new List<string>();
-
-			var sceneObjects = mesh.Data.GetArray("m_sceneObjects");
+			var sceneObjects = mesh?.Data?.GetArray("m_sceneObjects");
 			if (sceneObjects != null)
 			{
 				foreach (var sceneObj in sceneObjects)
@@ -978,12 +1030,84 @@ public partial class VpkLoaderTest : Node3D
 					}
 				}
 			}
-
 			map[meshName] = materials;
 			GD.Print($"[MaterialMap] Mesh '{meshName}': {materials.Count} superficie(s) → [{string.Join(", ", materials.Select(Path.GetFileNameWithoutExtension))}]");
 		}
 
+		foreach (var (mesh, meshIndex, meshName, _) in model.GetEmbeddedMeshes())
+		{
+			ExtractDrawCalls(mesh, meshName);
+		}
+
+		// Also inspect referenced external .vmesh_c files (common on environment/world props like shop_01 or crates)
+		if (package != null)
+		{
+			foreach (var (_, refMeshPath, _) in model.GetReferenceMeshNamesAndLoD())
+			{
+				if (string.IsNullOrWhiteSpace(refMeshPath)) continue;
+				string refNorm = refMeshPath.Replace('\\', '/').TrimStart('/');
+				if (!refNorm.EndsWith("_c", StringComparison.OrdinalIgnoreCase)) refNorm += "_c";
+				string refMeshName = Path.GetFileNameWithoutExtension(refNorm);
+				if (map.ContainsKey(refMeshName)) continue;
+
+				var refEntry = package.FindEntry(refNorm);
+				if (refEntry == null) continue;
+				try
+				{
+					package.ReadEntry(refEntry, out byte[] refBytes);
+					using var refRes = new ValveResourceFormat.Resource { FileName = refNorm };
+					using var refMs = new MemoryStream(refBytes, writable: false);
+					refRes.Read(refMs);
+					if (refRes.DataBlock is ValveResourceFormat.ResourceTypes.Mesh refMesh)
+					{
+						ExtractDrawCalls(refMesh, refMeshName);
+					}
+				}
+				catch (Exception ex)
+				{
+					GD.PrintErr($"[MaterialMap] Failed to read referenced mesh '{refNorm}': {ex.Message}");
+				}
+			}
+		}
+
 		return map;
+	}
+
+	private void AutoFrameCameraForModel(Node3D modelScene)
+	{
+		if (modelScene == null || !GodotObject.IsInstanceValid(modelScene)) return;
+		Aabb? acc = null;
+		void WalkBounds(Node n, Transform3D parentXf)
+		{
+			Transform3D curXf = n is Node3D n3 ? parentXf * n3.Transform : parentXf;
+			if (n is MeshInstance3D mi && mi.Mesh != null)
+			{
+				Aabb local = mi.Mesh.GetAabb();
+				Vector3 p = local.Position;
+				Vector3 s = local.Size;
+				for (int c = 0; c < 8; c++)
+				{
+					Vector3 pt = curXf * new Vector3(
+						p.X + ((c & 1) != 0 ? s.X : 0f),
+						p.Y + ((c & 2) != 0 ? s.Y : 0f),
+						p.Z + ((c & 4) != 0 ? s.Z : 0f));
+					acc = acc.HasValue ? acc.Value.Expand(pt) : new Aabb(pt, Vector3.Zero);
+				}
+			}
+			foreach (Node ch in n.GetChildren())
+				WalkBounds(ch, curXf);
+		}
+		WalkBounds(modelScene, Transform3D.Identity);
+		if (!acc.HasValue || acc.Value.Size.LengthSquared() < 1e-6f) return;
+
+		var orbitCam = GetTree()?.Root?.FindChild("OrbitCamera", true, false) as OrbitCamera;
+		if (orbitCam == null) return;
+
+		Aabb aabb = acc.Value;
+		Vector3 center = aabb.Position + aabb.Size * 0.5f;
+		float radius = MathF.Max(aabb.Size.Length() * 0.5f, 0.08f);
+		float idealZoom = Mathf.Clamp(radius * 2.65f, 0.45f, 16.0f);
+		orbitCam.RecenterOnTarget(center, idealZoom);
 	}
 
 	private void InstantiateInScene(byte[] glbBytes, string hero, Package package, Dictionary<string, List<string>> meshMaterialMap, Model vrfModel, string vmdlDirectory, Package addonPackage = null)
@@ -1003,7 +1127,13 @@ public partial class VpkLoaderTest : Node3D
 
 			// Generamos los nodos 3D (MeshInstance3D, Skeleton3D, etc.)
 			Node3D modelScene = (Node3D)gltfDoc.GenerateScene(gltfState);
-			modelScene.Name = $"Hero_{hero}";
+			modelScene.Name = IsEnvironmentModelLoaded
+				? $"Env_{HeroModelName}"
+				: $"Hero_{hero}";
+			modelScene.SetMeta("ModelKind", IsEnvironmentModelLoaded ? "EnvironmentProp" : (IsExtraModelLoaded ? "HeroExtraModel" : "Hero"));
+			modelScene.SetMeta("TargetVmdlPath", LastLoadedVmdlPath ?? "");
+			modelScene.SetMeta("HeroId", LastLoadedHeroKey ?? hero ?? "");
+			modelScene.SetMeta("HeroDisplayName", LastLoadedDisplayName ?? hero ?? "");
 
 			// [MOD MERGE SUPPORT] Stamp the source addon VPK path on the hero root node
 			if (!string.IsNullOrWhiteSpace(AddonVpkPath) && File.Exists(AddonVpkPath))
@@ -1026,11 +1156,17 @@ public partial class VpkLoaderTest : Node3D
 			GD.Print("Malla instanciada. Enlazando materiales por submalla...");
 			ApplyMaterialsRecursively(modelScene, hero, package, meshMaterialMap, addonPackage);
 
-			// Apply initial submesh visibility rules (e.g. Viscous core/body, hair, weapons)
-			DeadlockMaterialResolver.ApplyInitialSubmeshVisibility(modelScene, hero);
-
-			// Ensure two-sided rendering on character clothing so inner fabric is never culled
-			ProceduralClothSolver.EnforceClothTwoSidedMaterials(modelScene);
+			// Apply initial submesh visibility rules (hero-only: e.g. Viscous core/body, hair, weapons)
+			if (!IsEnvironmentModelLoaded)
+			{
+				DeadlockMaterialResolver.ApplyInitialSubmeshVisibility(modelScene, hero);
+				// Ensure two-sided rendering on character clothing so inner fabric is never culled
+				ProceduralClothSolver.EnforceClothTwoSidedMaterials(modelScene);
+			}
+			else
+			{
+				AutoFrameCameraForModel(modelScene);
+			}
 
 			// Note: Retargeted, clean poses were exported directly into glTF AnimationPlayer by VRF.
 			// DeadlockAnimLoader.LoadHeroPoses is bypassed here so it does not clear AnimationPlayer or push unretargeted raw bone frames.
@@ -1200,7 +1336,7 @@ public partial class VpkLoaderTest : Node3D
 				}
 			}
 
-			if (materialPaths == null && meshName.Contains("jitter", StringComparison.OrdinalIgnoreCase))
+			if (!IsEnvironmentModelLoaded && materialPaths == null && meshName.Contains("jitter", StringComparison.OrdinalIgnoreCase))
 			{
 				foreach (var kvp in meshMaterialMap)
 				{
@@ -1216,8 +1352,9 @@ public partial class VpkLoaderTest : Node3D
 				}
 			}
 
-			// Wraith hand card: match mesh name, node parent hierarchy, or surface material names
-			bool isCardMesh = meshName.Contains("card", StringComparison.OrdinalIgnoreCase) ||
+			// Wraith hand card: match mesh name, node parent hierarchy, or surface material names (hero-only)
+			bool isCardMesh = !IsEnvironmentModelLoaded && (
+			                  meshName.Contains("card", StringComparison.OrdinalIgnoreCase) ||
 			                  meshName.Contains("deck", StringComparison.OrdinalIgnoreCase) ||
 			                  node.Name.ToString().Contains("card", StringComparison.OrdinalIgnoreCase) ||
 			                  (node.GetParent() != null && (
@@ -1227,9 +1364,9 @@ public partial class VpkLoaderTest : Node3D
 			                  (node.GetParent()?.GetParent() != null && (
 			                      node.GetParent().GetParent().Name.ToString().Contains("card", StringComparison.OrdinalIgnoreCase) ||
 			                      node.GetParent().GetParent().Name.ToString().Contains("wraith_card", StringComparison.OrdinalIgnoreCase)
-			                  ));
+			                  )));
 
-			if (!isCardMesh && meshInstance.Mesh != null)
+			if (!IsEnvironmentModelLoaded && !isCardMesh && meshInstance.Mesh != null)
 			{
 				for (int s = 0; s < meshInstance.Mesh.GetSurfaceCount(); s++)
 				{
@@ -1246,14 +1383,15 @@ public partial class VpkLoaderTest : Node3D
 				}
 			}
 
-			if (materialPaths == null && isCardMesh)
+			if (!IsEnvironmentModelLoaded && materialPaths == null && isCardMesh)
 			{
 				materialPaths = new List<string> { "models/heroes_wip/wraith/materials/wraith_cards.vmat" };
 				GD.Print($"  [MaterialMap] Mapped card mesh '{meshName}' (parent: '{node.GetParent()?.Name}') to 'models/heroes_wip/wraith/materials/wraith_cards.vmat'");
 			}
 
-			// Lady Geist shawl fur shells (ghost_shawl_fur01-05, geist_fur, etc.): match mesh name, node parent hierarchy, or surface materials
-			bool isFurOrShawlMesh = meshName.Contains("fur", StringComparison.OrdinalIgnoreCase) ||
+			// Lady Geist shawl fur shells (ghost_shawl_fur01-05, geist_fur, etc.): hero-only
+			bool isFurOrShawlMesh = !IsEnvironmentModelLoaded && (
+			                        meshName.Contains("fur", StringComparison.OrdinalIgnoreCase) ||
 			                        meshName.Contains("shawl", StringComparison.OrdinalIgnoreCase) ||
 			                        node.Name.ToString().Contains("fur", StringComparison.OrdinalIgnoreCase) ||
 			                        node.Name.ToString().Contains("shawl", StringComparison.OrdinalIgnoreCase) ||
@@ -1264,7 +1402,7 @@ public partial class VpkLoaderTest : Node3D
 			                        (node.GetParent()?.GetParent() != null && (
 			                            node.GetParent().GetParent().Name.ToString().Contains("fur", StringComparison.OrdinalIgnoreCase) ||
 			                            node.GetParent().GetParent().Name.ToString().Contains("shawl", StringComparison.OrdinalIgnoreCase)
-			                        ));
+			                        )));
 
 			bool isFurShellSubmesh = isFurOrShawlMesh && meshName.Contains("fur", StringComparison.OrdinalIgnoreCase);
 
@@ -1425,15 +1563,15 @@ public partial class VpkLoaderTest : Node3D
 						GD.Print($"  [FurShell] Resolved authentic fur material '{vmatPath}' for mesh '{meshName}'");
 					}
 
-					if (mat == null && (meshName.Contains("jitter", StringComparison.OrdinalIgnoreCase) || vmatPath.Contains("jitter", StringComparison.OrdinalIgnoreCase)))
+					if (!IsEnvironmentModelLoaded && mat == null && (meshName.Contains("jitter", StringComparison.OrdinalIgnoreCase) || vmatPath.Contains("jitter", StringComparison.OrdinalIgnoreCase)))
 					{
 						mat = Source2MaterialHelper.CreateMaterialFromVmat(package, "models/heroes_wip/punkgoat/materials/punkgoat_border_jitter01.vmat", meshName, addonPackage, heroName);
 					}
-					if (mat == null && isCardMesh)
+					if (!IsEnvironmentModelLoaded && mat == null && isCardMesh)
 					{
 						mat = Source2MaterialHelper.CreateMaterialFromVmat(package, "models/heroes_wip/wraith/materials/wraith_cards.vmat", meshName, addonPackage, heroName);
 					}
-					if (mat == null && (isFurOrShawlMesh || meshName.Contains("shawl", StringComparison.OrdinalIgnoreCase) || meshName.Contains("fur", StringComparison.OrdinalIgnoreCase)))
+					if (!IsEnvironmentModelLoaded && mat == null && (isFurOrShawlMesh || meshName.Contains("shawl", StringComparison.OrdinalIgnoreCase) || meshName.Contains("fur", StringComparison.OrdinalIgnoreCase)))
 					{
 						mat = DeadlockPlayground.Materials.Heroes.LadyGeistMaterialConfig.CreateShawlMaterial(package, vmatPath ?? "models/heroes_wip/geist/materials/geist_shawl.vmat", meshName, addonPackage);
 					}
@@ -1448,7 +1586,10 @@ public partial class VpkLoaderTest : Node3D
 							meshInstance.SetMeta("SourceAddonVpkPath", AddonVpkPath);
 						}
 
-						HeroMaterialManager.ConfigureMaterial(heroName, meshName, i, vmatPath, mat, package, addonPackage);
+						if (!IsEnvironmentModelLoaded)
+						{
+							HeroMaterialManager.ConfigureMaterial(heroName, meshName, i, vmatPath, mat, package, addonPackage);
+						}
 						meshInstance.SetSurfaceOverrideMaterial(i, mat);
 						if (meshInstance.Mesh is ArrayMesh arrMesh)
 						{
@@ -1647,5 +1788,20 @@ public partial class VpkLoaderTest : Node3D
 			if (res != null) return res;
 		}
 		return null;
+	}
+
+	private void SafeCallDeferredProgress(string msg)
+	{
+		try
+		{
+			if (GodotObject.IsInstanceValid(this) && !IsQueuedForDeletion())
+			{
+				CallDeferred(nameof(EmitLoadProgress), msg);
+			}
+		}
+		catch (ObjectDisposedException)
+		{
+			// Ignore late ThreadPool progress callbacks after node disposal.
+		}
 	}
 }

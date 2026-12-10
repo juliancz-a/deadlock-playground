@@ -337,8 +337,11 @@ namespace DeadlockPlayground.UI
 
             // Current 3D stage info
             var vpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as VpkLoaderTest;
-            string curHeroId = vpkLoader?.LastLoadedHeroEntry?.InternalCodename ?? "";
+            string curHeroId = vpkLoader?.IsEnvironmentModelLoaded == true
+                ? (vpkLoader.LastLoadedHeroKey ?? "")
+                : (vpkLoader?.LastLoadedHeroEntry?.InternalCodename ?? vpkLoader?.LastLoadedHeroKey ?? "");
             bool isExtraLoaded = vpkLoader?.IsExtraModelLoaded ?? false;
+            bool isEnvLoaded = vpkLoader?.IsEnvironmentModelLoaded ?? false;
 
             var pStage = GetTree()?.Root?.FindChild("ParticleStage3D", true, false) as DeadlockPlayground.Particles.ParticleStage3D;
             string curVpcf = pStage?.ActiveVpcfPath ?? "";
@@ -347,6 +350,8 @@ namespace DeadlockPlayground.UI
             foreach (var hero in session.Manifest.Heroes.Values)
             {
                 bool isCurrentActiveHero = string.Equals(hero.HeroId, curHeroId, StringComparison.OrdinalIgnoreCase);
+                bool isEnvEntry = string.Equals(hero.TargetKind, "EnvironmentProp", StringComparison.OrdinalIgnoreCase) ||
+                                  DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentKey(hero.HeroId);
 
                 var heroCard = new PanelContainer
                 {
@@ -357,16 +362,22 @@ namespace DeadlockPlayground.UI
                 var cardVBox = new VBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
                 cardVBox.AddThemeConstantOverride("separation", 8);
 
-                // Hero Header Row
+                // Hero / World Prop Header Row
                 var heroHeader = new HBoxContainer { SizeFlagsHorizontal = SizeFlags.ExpandFill };
                 heroHeader.AddThemeConstantOverride("separation", 8);
 
+                string headerPrefix = isEnvEntry ? "WORLD PROP" : "HERO";
+                string headerSub = isEnvEntry
+                    ? (!string.IsNullOrEmpty(hero.TargetVmdlPath) ? hero.TargetVmdlPath : DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(hero.HeroId))
+                    : hero.HeroId;
                 var heroTitle = new Label
                 {
-                    Text = isCurrentActiveHero 
-                        ? $"HERO: {hero.DisplayName.ToUpperInvariant()} ({hero.HeroId}) — [ACTIVE]"
-                        : $"HERO: {hero.DisplayName.ToUpperInvariant()} ({hero.HeroId})",
+                    Text = isCurrentActiveHero
+                        ? $"{headerPrefix}: {hero.DisplayName.ToUpperInvariant()} ({headerSub}) — [ACTIVE]"
+                        : $"{headerPrefix}: {hero.DisplayName.ToUpperInvariant()} ({headerSub})",
                     SizeFlagsHorizontal = SizeFlags.ExpandFill,
+                    ClipText = true,
+                    TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
                     ThemeTypeVariation = isCurrentActiveHero ? "SectionHeaderLabel" : "SubheaderLabel"
                 };
                 heroHeader.AddChild(heroTitle);
@@ -448,19 +459,34 @@ namespace DeadlockPlayground.UI
                             ThemeTypeVariation = "ToolbarButton"
                         };
                         string localCmHero = hero.HeroId;
+                        string localCmDisp = hero.DisplayName;
+                        string localCmEnvPath = hero.TargetVmdlPath;
+                        bool localCmIsEnv = isEnvEntry;
                         applyCmBtn.Pressed += async () =>
                         {
                             CloseModal();
                             var charTab = GetTree()?.Root?.FindChild("CharacterTab", true, false) as CharacterTabUI;
                             if (vpkLoader != null)
                             {
-                                string cur = vpkLoader.LastLoadedHeroEntry?.InternalCodename ?? "";
+                                string cur = vpkLoader.IsEnvironmentModelLoaded
+                                    ? (vpkLoader.LastLoadedHeroKey ?? "")
+                                    : (vpkLoader.LastLoadedHeroEntry?.InternalCodename ?? "");
                                 if (!string.Equals(cur, localCmHero, StringComparison.OrdinalIgnoreCase))
                                 {
-                                    var catEntry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(localCmHero)
-                                                ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(localCmHero);
-                                    if (catEntry != null) await vpkLoader.LoadHeroModelAsync(catEntry);
-                                    else await vpkLoader.LoadHeroAsync(localCmHero, localCmHero);
+                                    if (localCmIsEnv)
+                                    {
+                                        string envVmdl = !string.IsNullOrEmpty(localCmEnvPath)
+                                            ? localCmEnvPath
+                                            : DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(localCmHero);
+                                        await vpkLoader.LoadEnvironmentModelAsync(envVmdl, localCmDisp, localCmHero);
+                                    }
+                                    else
+                                    {
+                                        var catEntry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(localCmHero)
+                                                    ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(localCmHero);
+                                        if (catEntry != null) await vpkLoader.LoadHeroModelAsync(catEntry);
+                                        else await vpkLoader.LoadHeroAsync(localCmHero, localCmHero);
+                                    }
                                 }
                                 if (vpkLoader.CurrentHeroNode != null)
                                     charTab?.RestoreCustomModelFromWorkspace(vpkLoader.CurrentHeroNode, localCmHero);
@@ -563,19 +589,34 @@ namespace DeadlockPlayground.UI
                                 ThemeTypeVariation = "ToolbarButton"
                             };
                             string localAccHero = hero.HeroId;
+                            string localAccDisp = hero.DisplayName;
+                            string localAccEnvPath = hero.TargetVmdlPath;
+                            bool localAccIsEnv = isEnvEntry;
                             applyAccBtn.Pressed += async () =>
                             {
                                 CloseModal();
                                 var charTab = GetTree()?.Root?.FindChild("CharacterTab", true, false) as CharacterTabUI;
                                 if (vpkLoader != null)
                                 {
-                                    string cur = vpkLoader.LastLoadedHeroEntry?.InternalCodename ?? "";
+                                    string cur = vpkLoader.IsEnvironmentModelLoaded
+                                        ? (vpkLoader.LastLoadedHeroKey ?? "")
+                                        : (vpkLoader.LastLoadedHeroEntry?.InternalCodename ?? "");
                                     if (!string.Equals(cur, localAccHero, StringComparison.OrdinalIgnoreCase))
                                     {
-                                        var catEntry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(localAccHero)
-                                                    ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(localAccHero);
-                                        if (catEntry != null) await vpkLoader.LoadHeroModelAsync(catEntry);
-                                        else await vpkLoader.LoadHeroAsync(localAccHero, localAccHero);
+                                        if (localAccIsEnv)
+                                        {
+                                            string envVmdl = !string.IsNullOrEmpty(localAccEnvPath)
+                                                ? localAccEnvPath
+                                                : DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(localAccHero);
+                                            await vpkLoader.LoadEnvironmentModelAsync(envVmdl, localAccDisp, localAccHero);
+                                        }
+                                        else
+                                        {
+                                            var catEntry = DeadlockPlayground.Catalog.DeadlockHeroCatalog.GetByCodename(localAccHero)
+                                                        ?? DeadlockPlayground.Catalog.DeadlockHeroCatalog.ResolveHero(localAccHero);
+                                            if (catEntry != null) await vpkLoader.LoadHeroModelAsync(catEntry);
+                                            else await vpkLoader.LoadHeroAsync(localAccHero, localAccHero);
+                                        }
                                     }
                                     if (vpkLoader.CurrentHeroNode != null)
                                         charTab?.RestoreCustomModelFromWorkspace(vpkLoader.CurrentHeroNode, localAccHero);
@@ -611,8 +652,9 @@ namespace DeadlockPlayground.UI
                     }
                 }
 
-                // Group assets into Character Model, Extra Models, VFX
+                // Group assets into Character Model, Environment Models, Extra Models, VFX
                 var charModels = hero.Assets.Where(a => a.Category == "CharacterModel").ToList();
+                var envModels = hero.Assets.Where(a => a.Category == "EnvironmentModel").ToList();
                 var extraModels = hero.Assets.Where(a => a.Category == "ExtraModel").ToList();
                 var vfxAssets = hero.Assets.Where(a => a.Category == "ParticleVFX").ToList();
 
@@ -623,7 +665,19 @@ namespace DeadlockPlayground.UI
 
                     foreach (var a in charModels)
                     {
-                        bool isThisActive = string.Equals(hero.HeroId, curHeroId, StringComparison.OrdinalIgnoreCase) && !isExtraLoaded && !hasActiveParticle;
+                        bool isThisActive = string.Equals(hero.HeroId, curHeroId, StringComparison.OrdinalIgnoreCase) && !isExtraLoaded && !isEnvLoaded && !hasActiveParticle;
+                        cardVBox.AddChild(CreateAssetRow(hero.HeroId, a, isThisActive, isModel: true));
+                    }
+                }
+
+                // 1b. Environment / World Prop Model
+                if (envModels.Count > 0)
+                {
+                    cardVBox.AddChild(new Label { Text = "• Environment Model", ThemeTypeVariation = "HeaderLabel" });
+
+                    foreach (var a in envModels)
+                    {
+                        bool isThisActive = isEnvLoaded && string.Equals(hero.HeroId, curHeroId, StringComparison.OrdinalIgnoreCase) && !hasActiveParticle;
                         cardVBox.AddChild(CreateAssetRow(hero.HeroId, a, isThisActive, isModel: true));
                     }
                 }

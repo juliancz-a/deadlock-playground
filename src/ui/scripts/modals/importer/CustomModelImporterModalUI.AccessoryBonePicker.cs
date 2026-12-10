@@ -39,6 +39,7 @@ namespace DeadlockPlayground.UI
         private Label _lblAccAutoBoneBadge;
         private bool _isAccPickIn3DActive = false;
         private bool _accPickSavedShowBones = false;
+        private bool _accPickSavedBonesOnTop = true;
         private PopupPanel _accBonePickerPopup;
         private bool _accBonePickerShowUnweighted = false;
 
@@ -724,9 +725,11 @@ namespace DeadlockPlayground.UI
 
             if (active)
             {
-                // Automatically reveal ALL skeleton bones + joint dots in the 3D viewport while Pick in 3D is active!
+                // Automatically reveal ALL skeleton bones + joint dots on top (X-ray) while Pick in 3D is active!
                 _accPickSavedShowBones = _showBones;
+                _accPickSavedBonesOnTop = _bonesOnTop;
                 _showBones = true;
+                _bonesOnTop = true;
                 RedrawBoneWireframe();
                 if (_bonesDebugMesh != null && GodotObject.IsInstanceValid(_bonesDebugMesh))
                     _bonesDebugMesh.Visible = true;
@@ -737,6 +740,7 @@ namespace DeadlockPlayground.UI
             else
             {
                 _showBones = _accPickSavedShowBones;
+                _bonesOnTop = _accPickSavedBonesOnTop;
                 if (_bonesDebugMesh != null && GodotObject.IsInstanceValid(_bonesDebugMesh))
                     _bonesDebugMesh.Visible = _showBones;
                 if (_bonesJointPointsMesh != null && GodotObject.IsInstanceValid(_bonesJointPointsMesh))

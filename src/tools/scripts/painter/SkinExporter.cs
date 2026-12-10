@@ -463,7 +463,10 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     : (vpkLoader?.LastLoadedVmdlPath?.Replace('\\', '/').TrimStart('/') ?? "");
                 if (string.IsNullOrEmpty(resolvedHeroVmdlPath))
                 {
-                    resolvedHeroVmdlPath = DeadlockHeroCatalog.ResolveHero(config.HeroCodename)?.VmdlRelativePath;
+                    if (DeadlockEnvironmentCatalog.IsEnvironmentKey(config.HeroCodename))
+                        resolvedHeroVmdlPath = DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(config.HeroCodename);
+                    else
+                        resolvedHeroVmdlPath = DeadlockHeroCatalog.ResolveHero(config.HeroCodename)?.VmdlRelativePath;
                 }
                 if (string.IsNullOrEmpty(resolvedHeroVmdlPath))
                 {
@@ -1916,6 +1919,14 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         }
                     }
                 }
+            }
+
+            if (DeadlockEnvironmentCatalog.IsEnvironmentKey(cleanHero))
+            {
+                string envVmdl = DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(cleanHero);
+                string envDir = Path.GetDirectoryName(envVmdl)?.Replace('\\', '/');
+                if (!string.IsNullOrEmpty(envDir))
+                    return envDir;
             }
 
             var entry = DeadlockHeroCatalog.ResolveHero(cleanHero) ?? DeadlockHeroCatalog.GetByPath(cleanHero);

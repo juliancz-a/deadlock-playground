@@ -445,14 +445,27 @@ namespace DeadlockPlayground.UI
             RedrawAccAnchorVisualGuide();
         }
 
+        private bool IsEnvironmentPropTarget()
+        {
+            if (_liveHeroNode != null && GodotObject.IsInstanceValid(_liveHeroNode) &&
+                _liveHeroNode.HasMeta("ModelKind") &&
+                string.Equals(_liveHeroNode.GetMeta("ModelKind").AsString(), "EnvironmentProp", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentKey(_heroCodename);
+        }
+
         private bool IsNonHumanoidExtraModelTarget()
         {
+            if (IsEnvironmentPropTarget()) return true;
             if (!string.IsNullOrEmpty(_targetRigPrefix)) return false;
             return !CustomModelAutoRigger.IsHumanoidSkeleton(_previewHeroSkeleton);
         }
 
         private bool IsSmallOrNonHumanoidTarget(Vector3 heroMin, Vector3 heroMax, bool heroOk)
         {
+            if (IsEnvironmentPropTarget()) return true;
             if (!string.IsNullOrEmpty(_targetRigPrefix)) return false;
             if (_previewHeroSkeleton == null || _previewHeroSkeleton.GetBoneCount() == 0) return true;
             if (CustomModelAutoRigger.IsHumanoidSkeleton(_previewHeroSkeleton)) return false;

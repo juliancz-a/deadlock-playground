@@ -41,6 +41,7 @@ layout_mode = 2
 theme_override_constants/separation = 6
 
 [node name="BtnImportCustomModel" type="Button" parent="HeroSelectGroup" unique_id=739281050]
+visible = false
 custom_minimum_size = Vector2(0, 44)
 layout_mode = 2
 size_flags_horizontal = 3
@@ -70,6 +71,7 @@ autowrap_mode = 2
 tooltip_text = "Remove custom imported model and restore all authentic Deadlock hero meshes and visibility"
 
 [node name="BtnImportAccessory" type="Button" parent="HeroSelectGroup" unique_id=739281102]
+visible = false
 custom_minimum_size = Vector2(0, 40)
 layout_mode = 2
 size_flags_horizontal = 3
@@ -172,6 +174,61 @@ mouse_filter = 2
 theme_override_fonts/font = ExtResource("2_cxjk5")
 text = "MOD GALLERY..."
 horizontal_alignment = 1
+
+[node name="BtnBrowseEnvironmentModels" type="Button" parent="HeroSelectGroup" unique_id=739281120]
+custom_minimum_size = Vector2(0, 50)
+layout_mode = 2
+size_flags_horizontal = 3
+tooltip_text = "Browse and modify in-game environment & gameplay prop models (Urn, Shop, Vault, Soul Container, Basketball, Rejuvenator, Crates)"
+
+[node name="Margin" type="MarginContainer" parent="HeroSelectGroup/BtnBrowseEnvironmentModels"]
+layout_mode = 1
+anchors_preset = 15
+anchor_right = 1.0
+anchor_bottom = 1.0
+grow_horizontal = 2
+grow_vertical = 2
+mouse_filter = 2
+theme_override_constants/margin_left = 10
+theme_override_constants/margin_top = 6
+theme_override_constants/margin_right = 10
+theme_override_constants/margin_bottom = 6
+
+[node name="HBox" type="HBoxContainer" parent="HeroSelectGroup/BtnBrowseEnvironmentModels/Margin"]
+layout_mode = 2
+mouse_filter = 2
+alignment = 1
+theme_override_constants/separation = 10
+
+[node name="TexEnvironmentModels" type="TextureRect" parent="HeroSelectGroup/BtnBrowseEnvironmentModels/Margin/HBox"]
+custom_minimum_size = Vector2(26, 26)
+layout_mode = 2
+size_flags_vertical = 4
+mouse_filter = 2
+modulate = Color(0.95, 0.89, 0.74, 0.95)
+expand_mode = 1
+stretch_mode = 5
+
+[node name="TextVBox" type="VBoxContainer" parent="HeroSelectGroup/BtnBrowseEnvironmentModels/Margin/HBox"]
+layout_mode = 2
+size_flags_horizontal = 3
+size_flags_vertical = 4
+mouse_filter = 2
+theme_override_constants/separation = 0
+
+[node name="LblEnvironmentModels" type="Label" parent="HeroSelectGroup/BtnBrowseEnvironmentModels/Margin/HBox/TextVBox"]
+layout_mode = 2
+mouse_filter = 2
+theme_override_fonts/font = ExtResource("2_cxjk5")
+theme_override_font_sizes/font_size = 13
+text = "ENVIRONMENT MODELS..."
+
+[node name="LblEnvironmentHint" type="Label" parent="HeroSelectGroup/BtnBrowseEnvironmentModels/Margin/HBox/TextVBox"]
+layout_mode = 2
+mouse_filter = 2
+theme_override_colors/font_color = Color(0.68, 0.72, 0.74, 0.85)
+theme_override_font_sizes/font_size = 10
+text = "Urn · Shop · Vault · Crates · World Props"
 
 [node name="SecondaryActionButtons" type="HBoxContainer" parent="HeroSelectGroup" unique_id=739281044]
 visible = false

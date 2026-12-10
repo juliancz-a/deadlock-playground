@@ -1753,6 +1753,23 @@ namespace DeadlockPlayground.UI
             if (hasManualOffset)
                 return (new Color(1.0f, 0.72f, 0.18f, 1.0f), isSelected ? 1.95f : 1.48f, true);
 
+            // When Accessory "Pick in 3D" is active, bypass Modded-Only / category filters and reveal
+            // ALL vanilla hero bones (weighted bones bright cyan, unweighted sockets/helpers muted slate,
+            // current anchor gold) so the user can visually locate and click any bone on the hero.
+            if (_isAccPickIn3DActive)
+            {
+                if (boneIdx >= origCount || lower.StartsWith("$cloth", StringComparison.Ordinal))
+                    return (Colors.Transparent, 1f, false);
+                bool isAnchor = !string.IsNullOrEmpty(_selectedAccBoneName) &&
+                                bName.Equals(_selectedAccBoneName, StringComparison.OrdinalIgnoreCase);
+                if (isAnchor)
+                    return (new Color(1.0f, 0.88f, 0.28f, 1.0f), 1.95f, true);
+                bool isWeightedHeroBone = _heroBoneTotalWeight.TryGetValue(bName, out float hw) && hw > 0.05f;
+                if (isWeightedHeroBone)
+                    return (new Color(0.28f, 0.90f, 1.0f, 0.96f), 1.05f, true);
+                return (new Color(0.68f, 0.74f, 0.86f, 0.62f), 0.76f, true);
+            }
+
             if (_disabledSourceBones.Contains(bName))
                 return (new Color(0.95f, 0.25f, 0.25f, 0.98f), isSelected ? 1.85f : 1.35f, _chkBoneFilterDisabled?.ButtonPressed ?? true);
 

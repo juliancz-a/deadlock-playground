@@ -32,6 +32,7 @@ public partial class PaintTabUI : VBoxContainer
     private string _currentHeroId = "";
     private string _currentHeroDisplayName = "";
     private bool _currentHeroIsExtra = false;
+    private bool _currentHeroIsEnvironment = false;
     private string _currentHeroVmdlPath = "";
     private StudioUIManager _studioUI;
 
@@ -1149,7 +1150,7 @@ public partial class PaintTabUI : VBoxContainer
                         GD.PushWarning($"[PaintTabUI] Project references missing external mod VPK '{targetHeroMeta.SourceAddonVpkPath}' (not bundled in .dpp). Falling back to vanilla hero.");
                         _studioUI?.ShowToast(
                             "External Mod VPK Missing",
-                            $"Could not find '{System.IO.Path.GetFileName(targetHeroMeta.SourceAddonVpkPath)}'. Loaded vanilla hero instead.");
+                            $"Could not find '{System.IO.Path.GetFileName(targetHeroMeta.SourceAddonVpkPath)}' (re-save with 'Bundle external mod (.vpk) in .dpp' enabled). Loaded vanilla hero instead.");
                     }
                 }
 
@@ -1159,7 +1160,48 @@ public partial class PaintTabUI : VBoxContainer
                     stage.UnloadActiveParticle();
                 }
 
-                if (targetType == "ExtraModel" && !string.IsNullOrEmpty(targetPath))
+                if (targetType == "EnvironmentModel" ||
+                    DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentKey(targetHero) ||
+                    (manifest?.Heroes != null && manifest.Heroes.TryGetValue(targetHero, out var envChk) &&
+                     string.Equals(envChk?.TargetKind, "EnvironmentProp", StringComparison.OrdinalIgnoreCase)))
+                {
+                    bool targetPathIsVmdl = !string.IsNullOrEmpty(targetPath) &&
+                        (targetPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase) || targetPath.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase));
+                    string envVmdl = targetPathIsVmdl
+                        ? targetPath
+                        : (manifest?.Heroes != null && manifest.Heroes.TryGetValue(targetHero, out var eh) && !string.IsNullOrEmpty(eh?.TargetVmdlPath)
+                            ? eh.TargetVmdlPath
+                            : DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(targetHero));
+                    string envDisp = manifest?.Heroes != null && manifest.Heroes.TryGetValue(targetHero, out var eh2) && !string.IsNullOrEmpty(eh2?.DisplayName)
+                        ? eh2.DisplayName
+                        : null;
+                    await vpkLoader.LoadEnvironmentModelAsync(envVmdl, envDisp, targetHero);
+
+                    if (manifest?.Heroes != null &&
+                        manifest.Heroes.TryGetValue(targetHero, out var restoredEnvEntry) &&
+                        (restoredEnvEntry?.CustomModel != null || (restoredEnvEntry?.Accessories != null && restoredEnvEntry.Accessories.Count > 0)) &&
+                        vpkLoader.CurrentHeroNode != null)
+                    {
+                        var charTab = GetTree()?.Root?.FindChild("CharacterTab", true, false) as CharacterTabUI;
+                        bool restoredCustom = charTab != null
+                            ? await charTab.RestoreCustomModelFromWorkspaceAsync(vpkLoader.CurrentHeroNode, targetHero)
+                            : false;
+                        if (restoredCustom)
+                        {
+                            await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                            if (vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(vpkLoader.CurrentHeroNode))
+                            {
+                                SetHero(vpkLoader.CurrentHeroNode);
+                                _layerManager?.ApplyOverlayParametersToMeshes();
+                                if (!IsTabActive)
+                                {
+                                    _meshHierarchy?.ApplyToonShading(true);
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (targetType == "ExtraModel" && !string.IsNullOrEmpty(targetPath))
                 {
                     await vpkLoader.LoadExtraModelAsync(targetPath, targetHero, System.IO.Path.GetFileNameWithoutExtension(targetPath));
                 }
@@ -1558,6 +1600,7 @@ public partial class PaintTabUI : VBoxContainer
                                ?? vpkLoader?.LastLoadedDisplayName 
                                ?? _currentHeroId;
         _currentHeroIsExtra = vpkLoader?.IsExtraModelLoaded ?? false;
+        _currentHeroIsEnvironment = vpkLoader?.IsEnvironmentModelLoaded ?? false;
 
         string catalogVmdl = vpkLoader?.LastLoadedVmdlPath
                           ?? vpkLoader?.LastLoadedHeroEntry?.VmdlRelativePath
@@ -1795,7 +1838,7 @@ public partial class PaintTabUI : VBoxContainer
                 string heroId = !string.IsNullOrEmpty(_currentHeroId) ? _currentHeroId : _currentHero.Name.ToString().Replace("Hero_", "").ToLowerInvariant();
                 string heroDisplayName = !string.IsNullOrEmpty(_currentHeroDisplayName) ? _currentHeroDisplayName : heroId;
                 bool isExtra = _currentHeroIsExtra;
-                string category = isExtra ? "ExtraModel" : "CharacterModel";
+                string category = _currentHeroIsEnvironment ? "EnvironmentModel" : (isExtra ? "ExtraModel" : "CharacterModel");
                 string ownerPath = !string.IsNullOrEmpty(_currentHeroVmdlPath) ? _currentHeroVmdlPath : $"models/heroes_staging/{heroId}/{heroId}.vmdl_c";
 
                 foreach (var sm in _meshHierarchy.Submeshes)
@@ -1865,7 +1908,7 @@ public partial class PaintTabUI : VBoxContainer
                         ? _currentHeroDisplayName
                         : heroId;
                     bool isExtra = _currentHeroIsExtra;
-                    string category = isExtra ? "ExtraModel" : "CharacterModel";
+                    string category = _currentHeroIsEnvironment ? "EnvironmentModel" : (isExtra ? "ExtraModel" : "CharacterModel");
                     string ownerPath = !string.IsNullOrEmpty(_currentHeroVmdlPath)
                         ? _currentHeroVmdlPath
                         : $"models/heroes_staging/{heroId}/{heroId}.vmdl_c";
@@ -2333,6 +2376,7 @@ public partial class PaintTabUI : VBoxContainer
             const int grid = 48;
             int transparentChecked = 0;
             int differing = 0;
+            int emptyZeroBlack = 0;
 
             for (int gy = 0; gy < grid; gy++)
             {
@@ -2367,11 +2411,21 @@ public partial class PaintTabUI : VBoxContainer
                     int sx = Math.Clamp((int)(fx * sw), 0, sw - 1);
                     int vx = Math.Clamp((int)(fx * vw), 0, vw - 1);
                     Color sc = sCopy.GetPixel(sx, sy);
+                    if (sc.A <= 0.02f && sc.R <= 0.02f && sc.G <= 0.02f && sc.B <= 0.02f)
+                    {
+                        emptyZeroBlack++;
+                        continue;
+                    }
                     Color vc = vCopy.GetPixel(vx, vy);
                     float diff = MathF.Abs(sc.R - vc.R) + MathF.Abs(sc.G - vc.G) + MathF.Abs(sc.B - vc.B);
                     if (diff > 0.15f) differing++;
                 }
             }
+
+            // Self-heal projects previously saved with an overlay-only (missing base texture) staged composite:
+            // if the majority of unpainted pixels are transparent-black (0,0,0,0), do NOT adopt it as a custom base!
+            if (transparentChecked >= 8 && emptyZeroBlack >= transparentChecked * 0.50f)
+                return false;
 
             return transparentChecked >= 32 && differing > transparentChecked * 0.05f;
         }
