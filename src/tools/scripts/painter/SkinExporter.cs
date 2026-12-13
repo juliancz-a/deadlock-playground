@@ -83,6 +83,8 @@ namespace DeadlockPlayground.Painter
         public Dictionary<(string subKey, MaterialTextureChannel channel), Image> PreExtractedChannelOriginalsBySubmesh { get; set; } = new();
         public HashSet<string> ExcludedAssetVpkPaths { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool PreserveBaseAlpha { get; set; } = true;
+        public bool AutoShatterBreakPieces { get; set; } = false;
+        public bool SuppressVanillaBreakPieces { get; set; } = false;
         public HashSet<string> SubmeshesWithEditedAlpha { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> SubmeshesWithEditedBaseTexture { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
@@ -502,9 +504,12 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     deadlockGamePath: config.DeadlockGamePath,
                     preservedChains: exportedPhysicsChains
                 );
-                if (preExtractedCustomBundle != null && !string.IsNullOrWhiteSpace(config.SourceModVpkPath))
+                if (preExtractedCustomBundle != null)
                 {
-                    preExtractedCustomBundle.SourceModVpkPath = config.SourceModVpkPath;
+                    if (!string.IsNullOrWhiteSpace(config.SourceModVpkPath))
+                        preExtractedCustomBundle.SourceModVpkPath = config.SourceModVpkPath;
+                    preExtractedCustomBundle.AutoShatterBreakPieces = config.AutoShatterBreakPieces;
+                    preExtractedCustomBundle.SuppressVanillaBreakPieces = config.SuppressVanillaBreakPieces;
                 }
 
                 // Register kept visible vanilla props & split composite surfaces (e.g. shotgun, crossbow, stake)
@@ -4157,6 +4162,11 @@ $@"<!-- dmx encoding keyvalues2_noids 1 format vtex 1 -->
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            CsdkGameInfoHealthService.PrepareCompilerStartInfo(psi, compilerExe, arguments, out string healthDiag);
+            if (!string.IsNullOrEmpty(healthDiag))
+            {
+                progress?.Report(new ExportProgressReport(activeProgress, $"[INFO] {healthDiag}"));
+            }
 
             int exitCode = 0;
             using (var process = new Process { StartInfo = psi })

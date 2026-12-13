@@ -29,8 +29,10 @@ uniform sampler2D self_illum_mask : hint_default_white, filter_linear_mipmap;
 uniform bool use_self_illum_mask = false;
 
 group_uniforms Glass.Textures;
-uniform sampler2D albedo_texture : source_color, filter_linear_mipmap;
+uniform sampler2D albedo_texture : source_color, hint_default_white, filter_linear_mipmap;
 uniform sampler2D normal_texture : hint_normal, filter_linear_mipmap;
+uniform sampler2D glass_mask_texture : hint_default_white, filter_linear_mipmap;
+uniform bool use_glass_mask = false;
 uniform sampler2D screen_texture : hint_screen_texture, filter_linear_mipmap;
 
 void fragment() {
@@ -56,14 +58,18 @@ void fragment() {
     vec3 rim = fresnel_rim_color.rgb * (fresnel * fresnel_rim_strength);
 
     // 4. Tint & Texture Absorption
-    // Absorption darkens and colors transmitted light without adding opaque milky diffuse wash
+    // Route already-lit screen_texture transmission through EMISSION (not ALBEDO!) so Forward+ directional
+    // & sky lighting never double-illuminates the transmitted background into opaque milky white.
     vec4 alb_sample = texture(albedo_texture, alb_uv);
-    vec3 base_tint = glass_tint.rgb;
+    float glass_mask = use_glass_mask ? texture(glass_mask_texture, alb_uv).r : 1.0;
+    vec3 tint = clamp(glass_tint.rgb, vec3(0.05), vec3(1.0));
     if (length(alb_sample.rgb) > 0.01) {
-        base_tint = mix(base_tint, alb_sample.rgb, 0.35);
+        tint = mix(tint, alb_sample.rgb, 0.35);
     }
-    vec3 absorption = pow(base_tint, vec3(1.2));
-    vec3 transmitted = background * absorption;
+    // Keep clear/light glass highly transmissive (0.65..0.92) while smoked glass absorbs more light
+    float tint_luma = dot(tint, vec3(0.299, 0.587, 0.114));
+    vec3 absorption = mix(pow(tint, vec3(0.55)), vec3(0.88, 0.92, 0.95), smoothstep(0.15, 0.75, tint_luma) * 0.55);
+    vec3 transmitted = background * mix(vec3(1.0), absorption, clamp(glass_mask * glass_tint.a + 0.35, 0.25, 0.92));
 
     // 5. Self-Illumination and Animated Liquid/Bubbles in Glass (e.g. Viscous glowing liquid head)
     vec3 emissive = vec3(0.0);
@@ -75,11 +81,12 @@ void fragment() {
         }
         emissive = self_illum_tint.rgb * mask_val * self_illum_scale;
         if (self_illum_albedo_factor > 0.0) {
-            emissive = mix(emissive, emissive * base_tint, self_illum_albedo_factor);
+            emissive = mix(emissive, emissive * tint, self_illum_albedo_factor);
         }
     }
 
-    ALBEDO = transmitted + rim + emissive;
+    ALBEDO = tint * 0.12;
+    EMISSION = transmitted + rim * 0.55 + emissive;
     ALPHA = 1.0;
 
     ROUGHNESS = roughness;

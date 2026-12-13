@@ -43,6 +43,9 @@ public partial class VpkLoaderTest : Node3D
 	public bool IsExtraModelLoaded { get; private set; }
 	public bool IsEnvironmentModelLoaded { get; private set; }
 	public EnvironmentModelEntry LastLoadedEnvironmentEntry { get; private set; }
+	public List<EnvironmentModelEntry> CurrentPropBreakPieces { get; private set; } = new();
+	public EnvironmentModelEntry ParentFullPropEntry { get; private set; }
+	public List<string> CurrentPropAmbientParticles { get; private set; } = new();
 	public string LastLoadedVmdlPath { get; private set; }
 	public string LastLoadedHeroKey { get; private set; }
 	public string LastLoadedDisplayName { get; private set; }
@@ -406,6 +409,9 @@ public partial class VpkLoaderTest : Node3D
 		IsExtraModelLoaded = false;
 		IsEnvironmentModelLoaded = false;
 		LastLoadedEnvironmentEntry = null;
+		CurrentPropBreakPieces.Clear();
+		ParentFullPropEntry = null;
+		CurrentPropAmbientParticles.Clear();
 		LastLoadedVmdlPath = entry.VmdlRelativePath;
 		LastLoadedHeroKey = entry.InternalCodename;
 		LastLoadedDisplayName = entry.DisplayName;
@@ -432,6 +438,9 @@ public partial class VpkLoaderTest : Node3D
 		IsExtraModelLoaded = true;
 		IsEnvironmentModelLoaded = false;
 		LastLoadedEnvironmentEntry = null;
+		CurrentPropBreakPieces.Clear();
+		ParentFullPropEntry = null;
+		CurrentPropAmbientParticles.Clear();
 		HeroName = LastLoadedHeroKey;
 		HeroModelName = Path.GetFileNameWithoutExtension(vmdlPath);
 		return await LoadModelInternalAsync(vmdlPath, LastLoadedHeroKey, LastLoadedDisplayName);
@@ -463,6 +472,12 @@ public partial class VpkLoaderTest : Node3D
 		BaseHeroEntry = null;
 		IsExtraModelLoaded = false;
 		IsEnvironmentModelLoaded = true;
+		if (!resolvedEntry.IsBreakablePiece)
+		{
+			ParentFullPropEntry = null;
+		}
+		CurrentPropBreakPieces.Clear();
+		CurrentPropAmbientParticles.Clear();
 		LastLoadedEnvironmentEntry = resolvedEntry;
 		LastLoadedVmdlPath = normPath;
 		LastLoadedHeroKey = key;
@@ -470,7 +485,85 @@ public partial class VpkLoaderTest : Node3D
 		HeroName = key;
 		HeroModelName = Path.GetFileNameWithoutExtension(normPath);
 
-		return await LoadModelInternalAsync(normPath, key, title);
+		var loaded = await LoadModelInternalAsync(normPath, key, title);
+		if (loaded != null)
+		{
+			PopulateEnvironmentPropCompanions(_currentVrfResource, GetOrCreateBasePackage());
+		}
+		return loaded;
+	}
+
+	public async Task<Node3D> LoadEnvironmentBreakPieceAsync(EnvironmentModelEntry pieceEntry)
+	{
+		if (pieceEntry == null) return null;
+		if (LastLoadedEnvironmentEntry != null && !LastLoadedEnvironmentEntry.IsBreakablePiece)
+		{
+			ParentFullPropEntry = LastLoadedEnvironmentEntry;
+		}
+		return await LoadEnvironmentModelAsync(pieceEntry);
+	}
+
+	public async Task<Node3D> RestoreParentFullPropAsync()
+	{
+		if (ParentFullPropEntry == null) return null;
+		var target = ParentFullPropEntry;
+		ParentFullPropEntry = null;
+		return await LoadEnvironmentModelAsync(target);
+	}
+
+	private void PopulateEnvironmentPropCompanions(ValveResourceFormat.Resource vrfRes, Package basePkg)
+	{
+		CurrentPropBreakPieces.Clear();
+		CurrentPropAmbientParticles.Clear();
+		if (vrfRes == null || basePkg == null) return;
+
+		try
+		{
+			var extRefs = vrfRes.ExternalReferences?.ResourceRefInfoList;
+			if (extRefs == null) return;
+
+			var seenPieces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			var seenParticles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+			foreach (var r in extRefs)
+			{
+				string refPath = r.Name?.Replace('\\', '/').TrimStart('/');
+				if (string.IsNullOrWhiteSpace(refPath)) continue;
+
+				if (refPath.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase) ||
+				    refPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase))
+				{
+					string normC = refPath.EndsWith("_c", StringComparison.OrdinalIgnoreCase) ? refPath : refPath + "_c";
+					string leaf = Path.GetFileNameWithoutExtension(normC);
+					if ((leaf.StartsWith("piece", StringComparison.OrdinalIgnoreCase) || normC.Contains("/piece", StringComparison.OrdinalIgnoreCase)) &&
+					    seenPieces.Add(normC))
+					{
+						var pe = DeadlockEnvironmentCatalog.ResolveEntry(basePkg, normC)
+						      ?? DeadlockEnvironmentCatalog.CreateAdHocEntry(normC);
+						if (pe != null) CurrentPropBreakPieces.Add(pe);
+					}
+				}
+				else if (refPath.EndsWith(".vpcf", StringComparison.OrdinalIgnoreCase) ||
+				         refPath.EndsWith(".vpcf_c", StringComparison.OrdinalIgnoreCase))
+				{
+					string normC = refPath.EndsWith("_c", StringComparison.OrdinalIgnoreCase) ? refPath : refPath + "_c";
+					if (basePkg.FindEntry(normC) != null && seenParticles.Add(normC))
+					{
+						CurrentPropAmbientParticles.Add(normC);
+					}
+				}
+			}
+
+			CurrentPropBreakPieces.Sort((a, b) => string.Compare(a.FileName, b.FileName, StringComparison.OrdinalIgnoreCase));
+			if (CurrentPropBreakPieces.Count > 0 || CurrentPropAmbientParticles.Count > 0)
+			{
+				GD.Print($"[VpkLoader] Prop companions discovered: {CurrentPropBreakPieces.Count} breakable piece(s), {CurrentPropAmbientParticles.Count} ambient VFX.");
+			}
+		}
+		catch (Exception ex)
+		{
+			GD.PrintErr($"[VpkLoader] PopulateEnvironmentPropCompanions warning: {ex.Message}");
+		}
 	}
 
 	/// <summary>
@@ -757,6 +850,23 @@ public partial class VpkLoaderTest : Node3D
 
 						var selectedAnims = new List<ValveResourceFormat.ResourceTypes.ModelAnimation.AnimationBase>();
 
+						// Environment/gameplay props (e.g. Sinner's Sacrifice Vault with big_hit_*, light_hit_*, orb_drop_*,
+						// vault_death_*) do not use hero categories — preserve all distinct prop clips directly!
+						if (IsEnvironmentModelLoaded || validAnims.Count <= 36)
+						{
+							var seenPropClips = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+							foreach (var a in validAnims)
+							{
+								string cleanClip = DeadlockPlayground.Tools.DeadlockAnimLoader.SanitizePoseName(a.Name);
+								if (seenPropClips.Add(cleanClip))
+								{
+									selectedAnims.Add(a);
+									if (selectedAnims.Count >= 36) break;
+								}
+							}
+						}
+						else
+						{
 						// Idle clips (take up to 4, prioritized)
 						if (categorized.TryGetValue("Idles & Stances", out var idles) || categorized.TryGetValue("Idle", out idles))
 						{
@@ -817,6 +927,7 @@ public partial class VpkLoaderTest : Node3D
 						if (categorized.TryGetValue("Reactions & Status", out var reactions) || categorized.TryGetValue("Reactions", out reactions))
 						{
 							selectedAnims.AddRange(reactions.Take(2));
+						}
 						}
 
 						// Fallback if none matched

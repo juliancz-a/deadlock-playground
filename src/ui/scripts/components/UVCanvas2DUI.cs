@@ -1046,20 +1046,82 @@ namespace DeadlockPlayground.UI
             var uvs = arrays[(int)Mesh.ArrayType.TexUV].AsVector2Array();
             if (uvs == null || uvs.Length == 0) return;
 
+            var verts = arrays.Count > (int)Mesh.ArrayType.Vertex
+                ? arrays[(int)Mesh.ArrayType.Vertex].AsVector3Array()
+                : null;
             var indices = arrays[(int)Mesh.ArrayType.Index].AsInt32Array();
+
+            bool hasVerts = verts != null && verts.Length == uvs.Length;
+            int triCount = (indices != null && indices.Length >= 3) ? indices.Length / 3 : uvs.Length / 3;
+
+            // Pass 1: Collect candidate triangles and measure median UV-per-3D-meter density so we can
+            // reject whole seam-bridging / degenerate cross-island triangles cleanly (instead of dropping
+            // individual edges > 0.35 and leaving orphaned chords between separate UV islands).
+            var candidateTris = new List<(Vector2 Uv0, Vector2 Uv1, Vector2 Uv2, float D3d01, float D3d12, float D3d20)>(triCount);
+            var edgeDensities = hasVerts ? new List<float>(Math.Min(triCount * 3, 4096)) : null;
+            int densitySampleStride = Math.Max(1, triCount / 1200);
+
+            for (int t = 0; t < triCount; t++)
+            {
+                int i0 = (indices != null && indices.Length >= 3) ? indices[t * 3] : t * 3;
+                int i1 = (indices != null && indices.Length >= 3) ? indices[t * 3 + 1] : t * 3 + 1;
+                int i2 = (indices != null && indices.Length >= 3) ? indices[t * 3 + 2] : t * 3 + 2;
+                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= uvs.Length || i1 >= uvs.Length || i2 >= uvs.Length) continue;
+
+                Vector2 uv0 = uvs[i0];
+                Vector2 uv1 = uvs[i1];
+                Vector2 uv2 = uvs[i2];
+                MeshRaycaster.WrapTriangleUvsToUnitSquare(ref uv0, ref uv1, ref uv2);
+
+                // Reject the ENTIRE triangle if any edge jumps across the atlas (> 0.35 UV units)
+                if (Mathf.Abs(uv0.X - uv1.X) > 0.35f || Mathf.Abs(uv0.Y - uv1.Y) > 0.35f ||
+                    Mathf.Abs(uv1.X - uv2.X) > 0.35f || Mathf.Abs(uv1.Y - uv2.Y) > 0.35f ||
+                    Mathf.Abs(uv2.X - uv0.X) > 0.35f || Mathf.Abs(uv2.Y - uv0.Y) > 0.35f)
+                {
+                    continue;
+                }
+
+                float d3d01 = hasVerts ? verts[i0].DistanceTo(verts[i1]) : -1f;
+                float d3d12 = hasVerts ? verts[i1].DistanceTo(verts[i2]) : -1f;
+                float d3d20 = hasVerts ? verts[i2].DistanceTo(verts[i0]) : -1f;
+
+                if (hasVerts && (t % densitySampleStride == 0))
+                {
+                    float duv01 = uv0.DistanceTo(uv1);
+                    float duv12 = uv1.DistanceTo(uv2);
+                    float duv20 = uv2.DistanceTo(uv0);
+                    if (d3d01 > 1e-4f && duv01 > 1e-5f) edgeDensities.Add(duv01 / d3d01);
+                    if (d3d12 > 1e-4f && duv12 > 1e-5f) edgeDensities.Add(duv12 / d3d12);
+                    if (d3d20 > 1e-4f && duv20 > 1e-5f) edgeDensities.Add(duv20 / d3d20);
+                }
+
+                candidateTris.Add((uv0, uv1, uv2, d3d01, d3d12, d3d20));
+            }
+
+            float medianUvDensity = 0f;
+            if (edgeDensities != null && edgeDensities.Count >= 8)
+            {
+                edgeDensities.Sort();
+                medianUvDensity = edgeDensities[edgeDensities.Count / 2];
+            }
+
+            bool IsSeamBridgingEdge(float dUv, float d3d)
+            {
+                if (!hasVerts || d3d < 0f) return false;
+                // Coincident 3D vertices separated in UV space = UV seam weld artifact
+                if (d3d < 1e-4f && dUv > 0.02f) return true;
+                // Extreme UV-to-3D stretch (> 8x mesh median density and > 4% atlas width) = cross-island chord
+                if (medianUvDensity > 1e-4f && d3d > 1e-5f && dUv > 0.04f && (dUv / d3d) > medianUvDensity * 8.0f)
+                    return true;
+                return false;
+            }
 
             var edgeCounts = new Dictionary<EdgeKey, int>();
             var edgeCoords = new Dictionary<EdgeKey, (Vector2 p1, Vector2 p2)>();
 
-            void ProcessEdge(Vector2 uv1, Vector2 uv2)
+            void AddCleanEdge(Vector2 uv1, Vector2 uv2)
             {
-                // 1. Filter seam-crossing wrap jumps (chords across the entire texture)
-                if (Mathf.Abs(uv1.X - uv2.X) > 0.35f || Mathf.Abs(uv1.Y - uv2.Y) > 0.35f)
-                {
-                    return;
-                }
-
-                // 2. Quantize UV coordinates (1/8192) to match shared triangle edges
+                // Quantize UV coordinates (1/8192) to match shared triangle edges
                 int qx1 = Mathf.RoundToInt(uv1.X * 8192.0f);
                 int qy1 = Mathf.RoundToInt(uv1.Y * 8192.0f);
                 int qx2 = Mathf.RoundToInt(uv2.X * 8192.0f);
@@ -1088,31 +1150,21 @@ namespace DeadlockPlayground.UI
                 }
             }
 
-            void ProcessTriangle(int i0, int i1, int i2)
+            // Pass 2: Emit all 3 edges only for triangles free of UV-seam bridging artifacts
+            foreach (var tri in candidateTris)
             {
-                if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= uvs.Length || i1 >= uvs.Length || i2 >= uvs.Length) return;
-                Vector2 uv0 = uvs[i0];
-                Vector2 uv1 = uvs[i1];
-                Vector2 uv2 = uvs[i2];
-                MeshRaycaster.WrapTriangleUvsToUnitSquare(ref uv0, ref uv1, ref uv2);
-                ProcessEdge(uv0, uv1);
-                ProcessEdge(uv1, uv2);
-                ProcessEdge(uv2, uv0);
-            }
-
-            if (indices != null && indices.Length >= 3)
-            {
-                for (int i = 0; i < indices.Length - 2; i += 3)
+                float duv01 = tri.Uv0.DistanceTo(tri.Uv1);
+                float duv12 = tri.Uv1.DistanceTo(tri.Uv2);
+                float duv20 = tri.Uv2.DistanceTo(tri.Uv0);
+                if (IsSeamBridgingEdge(duv01, tri.D3d01) ||
+                    IsSeamBridgingEdge(duv12, tri.D3d12) ||
+                    IsSeamBridgingEdge(duv20, tri.D3d20))
                 {
-                    ProcessTriangle(indices[i], indices[i + 1], indices[i + 2]);
+                    continue;
                 }
-            }
-            else
-            {
-                for (int i = 0; i < uvs.Length - 2; i += 3)
-                {
-                    ProcessTriangle(i, i + 1, i + 2);
-                }
+                AddCleanEdge(tri.Uv0, tri.Uv1);
+                AddCleanEdge(tri.Uv1, tri.Uv2);
+                AddCleanEdge(tri.Uv2, tri.Uv0);
             }
 
             var allPoints = new List<Vector2>(edgeCoords.Count * 2);

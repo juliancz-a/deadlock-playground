@@ -26,6 +26,10 @@ public partial class CharacterTabUI : VBoxContainer
     [Export] private Button _btnBrowseModGallery;
     private Button _btnBrowseEnvironmentModels;
     private TextureRect _texEnvironmentModels;
+    private OptionButton _optPropBreakPieces;
+    private Button _btnRestoreFullProp;
+    private Button _btnTogglePropAmbientVfx;
+    private bool _isSyncingBreakPiecesUi = false;
     [Export] private Button _btnCloseParticle;
     [Export] private Button _btnRestoreCharacter;
     [Export] private Button _btnImportCustomModel;
@@ -265,6 +269,86 @@ public partial class CharacterTabUI : VBoxContainer
                     UpdateContextualButtonsVisibility();
                 }
             };
+
+            // Dynamically create Environment Prop companion controls (Breakable Pieces switcher, Restore Full Prop, Ambient VFX)
+            var ctxParent = _btnRestoreCharacter.GetParent();
+            if (ctxParent != null && _optPropBreakPieces == null)
+            {
+                _optPropBreakPieces = new OptionButton
+                {
+                    Name = "OptPropBreakPieces",
+                    Visible = false,
+                    FitToLongestItem = false,
+                    ClipText = true,
+                    TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+                    CustomMinimumSize = new Vector2(0, 30),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Switch to any breakable shatter piece belonging to this environment prop"
+                };
+                _optPropBreakPieces.ItemSelected += async (idx) =>
+                {
+                    if (_isSyncingBreakPiecesUi || idx <= 0 || _vpkLoader == null) return;
+                    int pieceIdx = (int)idx - 1;
+                    if (pieceIdx >= 0 && pieceIdx < _vpkLoader.CurrentPropBreakPieces.Count)
+                    {
+                        var piece = _vpkLoader.CurrentPropBreakPieces[pieceIdx];
+                        await _vpkLoader.LoadEnvironmentBreakPieceAsync(piece);
+                        UpdateContextualButtonsVisibility();
+                    }
+                };
+                ctxParent.AddChild(_optPropBreakPieces);
+
+                _btnRestoreFullProp = new Button
+                {
+                    Name = "BtnRestoreFullProp",
+                    Text = "Restore Full Prop Model",
+                    Visible = false,
+                    CustomMinimumSize = new Vector2(0, 30),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Return from this breakable piece back to the intact parent prop model"
+                };
+                _btnRestoreFullProp.Pressed += async () =>
+                {
+                    if (_vpkLoader != null && _vpkLoader.ParentFullPropEntry != null)
+                    {
+                        await _vpkLoader.RestoreParentFullPropAsync();
+                        UpdateContextualButtonsVisibility();
+                    }
+                };
+                ctxParent.AddChild(_btnRestoreFullProp);
+
+                _btnTogglePropAmbientVfx = new Button
+                {
+                    Name = "BtnTogglePropAmbientVfx",
+                    Text = "Show Prop Ambient VFX",
+                    ToggleMode = true,
+                    Visible = false,
+                    CustomMinimumSize = new Vector2(0, 30),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Preview this prop's in-game GameDataList ambient particle effect (e.g. Sinner's Sacrifice Vault souls)"
+                };
+                _btnTogglePropAmbientVfx.Toggled += (on) =>
+                {
+                    var st = GetOrCreateParticleStage();
+                    if (st == null || _vpkLoader == null) return;
+                    if (on && _vpkLoader.CurrentPropAmbientParticles.Count > 0)
+                    {
+                        string vpcf = _vpkLoader.CurrentPropAmbientParticles[0];
+                        string vName = Path.GetFileNameWithoutExtension(vpcf);
+                        LoadParticleInternal(vpcf, vName, "Prop Ambient VFX", _vpkLoader.LastLoadedHeroKey);
+                        // Keep the prop meshes visible alongside its ambient VFX (e.g. souls inside the vault)
+                        if (_vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode))
+                            _vpkLoader.CurrentHeroNode.Visible = true;
+                        _btnTogglePropAmbientVfx.Text = "Hide Prop Ambient VFX";
+                    }
+                    else
+                    {
+                        if (st.HasActiveParticle) st.UnloadActiveParticle();
+                        _btnTogglePropAmbientVfx.Text = "Show Prop Ambient VFX";
+                    }
+                };
+                ctxParent.AddChild(_btnTogglePropAmbientVfx);
+            }
         }
 
         if (_btnShowAll != null)
@@ -2254,6 +2338,41 @@ public partial class CharacterTabUI : VBoxContainer
         if (_btnRestoreCharacter != null && GodotObject.IsInstanceValid(_btnRestoreCharacter))
         {
             _btnRestoreCharacter.Visible = hasExtraModel;
+        }
+
+        // Environment prop breakable pieces switcher & ambient VFX controls
+        if (_optPropBreakPieces != null && GodotObject.IsInstanceValid(_optPropBreakPieces))
+        {
+            var pieces = isEnvModel ? _vpkLoader?.CurrentPropBreakPieces : null;
+            bool showPieces = pieces != null && pieces.Count > 0;
+            _optPropBreakPieces.Visible = showPieces;
+            if (showPieces)
+            {
+                _isSyncingBreakPiecesUi = true;
+                _optPropBreakPieces.Clear();
+                _optPropBreakPieces.AddItem($"Breakable Pieces ({pieces.Count})...", 0);
+                for (int i = 0; i < pieces.Count; i++)
+                    _optPropBreakPieces.AddItem(pieces[i].DisplayName, i + 1);
+                _optPropBreakPieces.Select(0);
+                _isSyncingBreakPiecesUi = false;
+            }
+        }
+        if (_btnRestoreFullProp != null && GodotObject.IsInstanceValid(_btnRestoreFullProp))
+        {
+            bool hasParentProp = isEnvModel && _vpkLoader?.ParentFullPropEntry != null;
+            _btnRestoreFullProp.Visible = hasParentProp;
+            if (hasParentProp)
+                _btnRestoreFullProp.Text = $"← Back to {_vpkLoader.ParentFullPropEntry.DisplayName}";
+        }
+        if (_btnTogglePropAmbientVfx != null && GodotObject.IsInstanceValid(_btnTogglePropAmbientVfx))
+        {
+            bool hasAmbientVfx = isEnvModel && _vpkLoader?.CurrentPropAmbientParticles != null && _vpkLoader.CurrentPropAmbientParticles.Count > 0;
+            _btnTogglePropAmbientVfx.Visible = hasAmbientVfx;
+            if (hasAmbientVfx)
+            {
+                _btnTogglePropAmbientVfx.SetPressedNoSignal(hasParticle);
+                _btnTogglePropAmbientVfx.Text = hasParticle ? "Hide Prop Ambient VFX" : "Show Prop Ambient VFX";
+            }
         }
 
         bool hasHero = (_currentHeroNode != null && GodotObject.IsInstanceValid(_currentHeroNode) && !_currentHeroNode.IsQueuedForDeletion())

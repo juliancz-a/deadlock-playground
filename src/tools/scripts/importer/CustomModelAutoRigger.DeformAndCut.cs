@@ -231,9 +231,25 @@ namespace DeadlockPlayground.Importer
                 // Explicit submesh replacement targets (including gun holster/hip companions)
                 if (options.SubmeshReplacementMap != null)
                 {
-                    foreach (var repTarget in options.SubmeshReplacementMap.Values)
+                    bool hasIncludedFilter = options.IncludedImportedSubmeshNames != null && options.IncludedImportedSubmeshNames.Count > 0;
+                    foreach (var kv in options.SubmeshReplacementMap)
                     {
+                        string srcSubmeshKey = kv.Key;
+                        string repTarget = kv.Value;
                         if (string.IsNullOrEmpty(repTarget) || repTarget == "[ None ]") continue;
+                        // If the imported submesh mapped to this weapon/part is disabled, do not hide the vanilla part.
+                        if (hasIncludedFilter && !string.IsNullOrEmpty(srcSubmeshKey) &&
+                            !options.IncludedImportedSubmeshNames.Any(inc => string.Equals(inc, srcSubmeshKey, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            continue;
+                        }
+                        // User's explicit "Keep Visible from Original Deadlock Hero" selection MUST always override
+                        // auto-guessed weapon/part SubmeshReplacementMap entries (e.g. keeping Shiv's default _gun).
+                        if (options.KeptOriginalSubmeshNames != null &&
+                            IsOriginalSurfaceKept(options.KeptOriginalSubmeshNames, repTarget, 0))
+                        {
+                            continue;
+                        }
                         slotHiddenTargets.Add(repTarget);
                         string repLower = repTarget.ToLowerInvariant();
                         if (repLower.Contains("gun"))
@@ -244,6 +260,9 @@ namespace DeadlockPlayground.Importer
                                 if (rawLower.Contains("gun") &&
                                     (rawLower.Contains("hip") || rawLower.Contains("holster") || rawLower.Contains("back") || rawLower.Contains("sheath")))
                                 {
+                                    if (options.KeptOriginalSubmeshNames != null &&
+                                        IsOriginalSurfaceKept(options.KeptOriginalSubmeshNames, origMi.Name.ToString(), 0))
+                                        continue;
                                     slotHiddenTargets.Add(origMi.Name.ToString());
                                 }
                             }

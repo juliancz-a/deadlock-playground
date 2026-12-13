@@ -2239,9 +2239,22 @@ public partial class PaintTabUI : VBoxContainer
                                 }
                                 if (editedBaseImg != null && !editedBaseImg.IsEmpty())
                                 {
-                                    restoredHasBaseEdits = true;
-                                    restoredHasAlphaEdits = matEntry.HasBaseAlphaEdits;
-                                    restoredEnableAlphaTrans = matEntry.EnableAlphaTransparency;
+                                    // Self-heal projects re-saved on older builds where a corrupted overlay-only
+                                    // transparent-black (0,0,0,0) composite was promoted into __base.png with
+                                    // has_base_alpha_edits=false & enable_alpha_transparency=false.
+                                    if (!matEntry.HasBaseAlphaEdits && !matEntry.EnableAlphaTransparency &&
+                                        IsCorruptedOverlayOnlyBaseImage(editedBaseImg))
+                                    {
+                                        GD.PushWarning($"[PaintTabUI] Ignored corrupted overlay-only __base.png for '{targetSubmesh.DisplayName}' — recovering authentic base texture + paint layers.");
+                                        editedBaseImg = null;
+                                        restoredHasBaseEdits = false;
+                                    }
+                                    else
+                                    {
+                                        restoredHasBaseEdits = true;
+                                        restoredHasAlphaEdits = matEntry.HasBaseAlphaEdits;
+                                        restoredEnableAlphaTrans = matEntry.EnableAlphaTransparency;
+                                    }
                                 }
                             }
 
@@ -2351,6 +2364,41 @@ public partial class PaintTabUI : VBoxContainer
         catch (Exception ex)
         {
             GD.PrintErr($"[PaintTabUI] Error restoring staged textures: {ex.Message}");
+        }
+    }
+
+    private static bool IsCorruptedOverlayOnlyBaseImage(Image img)
+    {
+        if (img == null || img.IsEmpty()) return false;
+        try
+        {
+            using var copy = (Image)img.Duplicate();
+            if (copy.IsCompressed()) copy.Decompress();
+            if (copy.HasMipmaps()) copy.ClearMipmaps();
+            if (copy.GetFormat() != Image.Format.Rgba8) copy.Convert(Image.Format.Rgba8);
+
+            int w = copy.GetWidth(), h = copy.GetHeight();
+            if (w <= 0 || h <= 0) return false;
+
+            const int grid = 48;
+            int total = 0, zeroBlack = 0;
+            for (int gy = 0; gy < grid; gy++)
+            {
+                int y = Math.Clamp((int)(((gy + 0.5f) / grid) * h), 0, h - 1);
+                for (int gx = 0; gx < grid; gx++)
+                {
+                    int x = Math.Clamp((int)(((gx + 0.5f) / grid) * w), 0, w - 1);
+                    Color c = copy.GetPixel(x, y);
+                    total++;
+                    if (c.A <= 0.02f && c.R <= 0.02f && c.G <= 0.02f && c.B <= 0.02f)
+                        zeroBlack++;
+                }
+            }
+            return total > 0 && zeroBlack >= total * 0.45f;
+        }
+        catch
+        {
+            return false;
         }
     }
 

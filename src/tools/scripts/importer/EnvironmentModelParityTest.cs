@@ -216,6 +216,57 @@ public partial class EnvironmentModelParityTest : SceneTree
                 var (uOk, uTris, uErr) = await CompileReplacementPropAsync(urnEntry, urnNode);
                 Check(uOk && uTris >= 12,
                     $"CSDK13 compiled Soul Urn replacement at '{urnEntry.VmdlRelativePath}' (ok={uOk}, tris={uTris}, err='{uErr}')");
+
+                // 6c. Sinner's Sacrifice Vault: AnimGraph 2 + Hit Anims + 15 Breakable Pieces + Ambient VFX + Auto-Shatter CSDK13
+                var vaultEntry = DeadlockEnvironmentCatalog.ResolveEntry(pkg, "models/props_gameplay/sinners_sacrifice_vault/sinners_sacrifice.vmdl_c");
+                var vaultNode = await loader.LoadEnvironmentModelAsync(vaultEntry);
+                bool hasHitAnims = loader.CurrentHeroAnimations != null &&
+                    loader.CurrentHeroAnimations.Any(a => a.IsCompatible && a.CleanName.Contains("big_hit", StringComparison.OrdinalIgnoreCase));
+                Check(hasHitAnims,
+                    $"Sinner's Sacrifice Vault indexes compatible hit animations (total={loader.CurrentHeroAnimations?.Count ?? 0}, hasBigHit={hasHitAnims})");
+                Check(loader.CurrentPropBreakPieces.Count >= 10,
+                    $"Sinner's Sacrifice Vault discovers BreakPieceList pieces (count={loader.CurrentPropBreakPieces.Count})");
+                Check(loader.CurrentPropAmbientParticles.Any(p => p.Contains("spirit_orb_vault_ambient", StringComparison.OrdinalIgnoreCase)),
+                    $"Sinner's Sacrifice Vault discovers GameDataList ambient VFX (count={loader.CurrentPropAmbientParticles.Count})");
+
+                // Compile custom Sinner's Sacrifice Vault with Auto-Shatter enabled and verify AnimGraph 2 + compiled pieces!
+                var vaultBox = new BoxMesh { Size = new Vector3(1.2f, 2.2f, 1.2f), SubdivideWidth = 4, SubdivideHeight = 6, SubdivideDepth = 4 };
+                var vaultArr = new ArrayMesh();
+                vaultArr.AddSurfaceFromArrays(Godot.Mesh.PrimitiveType.Triangles, vaultBox.GetMeshArrays());
+                var vaultMat = new StandardMaterial3D { AlbedoColor = new Color(0.75f, 0.35f, 0.25f) };
+                vaultArr.SurfaceSetMaterial(0, vaultMat);
+                var vaultMi = new MeshInstance3D { Name = "vault_custom_surf0", Mesh = vaultArr };
+                vaultMi.SetMeta("IsCustomImportedMesh", true);
+                vaultMi.SetMeta("OriginalMaterial_0", vaultMat);
+                Root.AddChild(vaultMi);
+
+                var vaultSkel = CustomModelAutoRigger.FindSkeleton(vaultNode);
+                var vaultBundle = CustomModelExporter.BuildExportBundle(
+                    new List<MeshInstance3D> { vaultMi },
+                    vaultSkel,
+                    vaultEntry.StableKey,
+                    heroModelVpkPath: vaultEntry.VmdlRelativePath,
+                    compilerExe: csdkRc,
+                    deadlockGamePath: deadlockRoot);
+                vaultBundle.AutoShatterBreakPieces = true;
+                var vaultRes = await CustomModelExporter.ExportAndCompileCustomModelAsync(vaultBundle);
+                bool vaultHasAg2 = false;
+                if (vaultRes.Success && File.Exists(vaultRes.CompiledVmdlCPath))
+                {
+                    using var vRes = new ValveResourceFormat.Resource { FileName = vaultRes.CompiledVmdlCPath };
+                    vRes.Read(vaultRes.CompiledVmdlCPath);
+                    vaultHasAg2 = vRes.ExternalReferences?.ResourceRefInfoList?
+                        .Any(r => r.Name != null && (r.Name.Contains(".vnmgraph", StringComparison.OrdinalIgnoreCase) || r.Name.Contains(".vnmskel", StringComparison.OrdinalIgnoreCase))) == true;
+                }
+                int compiledPieceCount = vaultRes.AllowlistedVpkFiles.Keys.Count(k => k.Contains("/piece", StringComparison.OrdinalIgnoreCase) && k.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase));
+                Check(vaultRes.Success && vaultHasAg2 && compiledPieceCount >= 4,
+                    $"CSDK13 compiled Sinner's Sacrifice Vault preserving AnimGraph 2 (ag2={vaultHasAg2}) + Auto-Shatter pieces (pieces={compiledPieceCount}, err='{vaultRes.ErrorMessage}')");
+                vaultMi.QueueFree();
+
+                // 6d. CsdkGameInfoHealthService validation check
+                bool giValid = CsdkGameInfoHealthService.EnsureHealthyCsdkGameInfo(csdkRc, out string giDir, out _);
+                Check(giValid && Directory.Exists(giDir),
+                    $"CsdkGameInfoHealthService validated CSDK13 gameinfo.gi at '{giDir}'");
             }
 
             thumbSvc.QueueFree();

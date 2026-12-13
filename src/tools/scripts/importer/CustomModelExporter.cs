@@ -178,6 +178,17 @@ namespace DeadlockPlayground.Importer
 
             /// <summary>True when exporting an in-game environment / gameplay prop (not a hero model).</summary>
             public bool IsEnvironmentProp { get; set; } = false;
+            /// <summary>
+            /// When true on a breakable environment prop (e.g. Sinner's Sacrifice Vault), spatially slices
+            /// the imported custom replacement model across the vanilla prop's <c>BreakPieceList</c> pieces
+            /// (Voronoi nearest-piece partitioning) and compiles each <c>piece*.vmdl_c</c> with convex physics.
+            /// </summary>
+            public bool AutoShatterBreakPieces { get; set; } = false;
+            /// <summary>
+            /// When true, sets <c>suppress_creation_on_death = true</c> on all vanilla <c>BreakPieceExternal</c>
+            /// entries so vanilla shards do not spawn when the replaced prop breaks.
+            /// </summary>
+            public bool SuppressVanillaBreakPieces { get; set; } = false;
         }
 
         public class ModelExportOptions
@@ -2198,8 +2209,13 @@ namespace DeadlockPlayground.Importer
                         out List<string> writtenVtexPaths,
                         out List<string> writtenVmatPaths);
 
-                    // 4. Generate patched .vmdl preserving AttachmentList, PhysicsShapeList, BreakPieceList, HitboxSetList, GameDataList, Skeleton
-                    // (and NmSkeletonList / AnimGraph2List for heroes; bypassed for environment props)
+                    // 4. Generate patched .vmdl preserving AttachmentList, PhysicsShapeList, BreakPieceList, HitboxSetList, GameDataList, Skeleton,
+                    // and preserving NmSkeletonList / AnimGraph2List whenever the vanilla .vmdl actually uses AnimGraph 2
+                    // (including animated gameplay props like Sinner's Sacrifice Vault, which drives big_hit_* / light_hit_* via AnimGraph 2!).
+                    bool vanillaHasAnimGraph2 = !string.IsNullOrEmpty(decompiledVmdlText) &&
+                        (decompiledVmdlText.Contains("_class = \"AnimGraph2List\"", StringComparison.Ordinal) ||
+                         decompiledVmdlText.Contains("_class = \"NmSkeletonList\"", StringComparison.Ordinal));
+                    bool includeAnimGraph2 = !bundle.IsEnvironmentProp || vanillaHasAnimGraph2;
                     string vmdlFullPath = Path.Combine(contentAddonRoot, vmdlRel.Replace('/', Path.DirectorySeparatorChar));
                     string vmdlContent = GeneratePatchedVmdl(
                         decompiledVmdlText,
@@ -2209,7 +2225,7 @@ namespace DeadlockPlayground.Importer
                         customRenderMeshes,
                         materialFiles.Keys.ToList(),
                         writtenSubfileNames,
-                        includeAnimGraph2Nodes: !bundle.IsEnvironmentProp,
+                        includeAnimGraph2Nodes: includeAnimGraph2,
                         replacedBodyGroupRedirects: replacedBodyGroupRedirects.Count > 0 ? replacedBodyGroupRedirects : null);
                     File.WriteAllText(vmdlFullPath, vmdlContent, new UTF8Encoding(false));
 
@@ -2303,6 +2319,29 @@ namespace DeadlockPlayground.Importer
                         result.CompiledVmdlCPath = expectedVmdlC;
                         string vmdlRelKey = (vmdlRel + "_c").Replace('\\', '/').TrimStart('/');
                         result.AllowlistedVpkFiles[vmdlRelKey] = expectedVmdlC;
+
+                        // Option A (Auto-Shatter): Spatially partition the custom replacement model across the vanilla
+                        // prop's BreakPieceList (piece*.vmdl_c) and compile each shard with convex physics!
+                        if (bundle.AutoShatterBreakPieces && !bundle.SuppressVanillaBreakPieces &&
+                            unifiedPrimarySubmeshes.Count > 0 && !string.IsNullOrEmpty(decompiledVmdlText) &&
+                            decompiledVmdlText.Contains("_class = \"BreakPieceList\"", StringComparison.Ordinal))
+                        {
+                            int shatteredCount = CompileAutoShatteredBreakPieces(
+                                decompiledVmdlText,
+                                bundle,
+                                unifiedPrimarySubmeshes,
+                                materialsFolderRel,
+                                contentAddonRoot,
+                                gameAddonRoot,
+                                compilerExe,
+                                result,
+                                progress,
+                                ct);
+                            if (shatteredCount > 0)
+                            {
+                                progress?.Report(new ExportProgressReport(0.89f, $"[SUCCESS] Auto-shattered custom prop into {shatteredCount} compiled breakable piece(s).", ExportLogLevel.Success));
+                            }
+                        }
 
                         // Check for any emitted child .vmesh_c inside gameAddonRoot/models/...
                         string gameModelDir = Path.Combine(gameAddonRoot, modelFolderRel.Replace('/', Path.DirectorySeparatorChar));
@@ -3015,8 +3054,8 @@ namespace DeadlockPlayground.Importer
             if (animationsToExtract == null || animationsToExtract.Count == 0)
                 return;
 
-            const int FullPreserveThreshold = 32;
-            const int LegacyFilteredCap = 24;
+            const int FullPreserveThreshold = 48;
+            const int LegacyFilteredCap = 28;
 
             if (animationsToExtract.Count <= FullPreserveThreshold)
             {
@@ -3028,11 +3067,11 @@ namespace DeadlockPlayground.Importer
             {
                 if (string.IsNullOrEmpty(name)) return 99;
                 string n = name.ToLowerInvariant();
-                if (n.Contains("respawn") || n.Contains("rebirth"))
+                if (n.Contains("respawn") || n.Contains("rebirth") || n.Contains("hit") || n.Contains("orb_drop") || n.Contains("vault_death"))
                     return 0;
                 if (n.StartsWith("ui_") || n.Contains("shop") || n.Contains("hero_select") ||
                     n.Contains("p_select") || n.Contains("loadout") || n.Contains("mvp") ||
-                    n.Contains("overview_sprint") || n.Contains("emote_idle"))
+                    n.Contains("overview_sprint") || n.Contains("emote_idle") || n == "idle")
                     return 1;
                 if (n == "bindpose" || n == "bind_pose" || n == "ref" || n.Contains("zipline_attached"))
                     return 2;
@@ -3488,6 +3527,17 @@ namespace DeadlockPlayground.Importer
                             outSb.AppendLine(mgSb.ToString() + ",");
                             wroteMaterialGroup = true;
                         }
+                        continue;
+                    }
+
+                    if (cls == "BreakPieceList" && bundle.SuppressVanillaBreakPieces)
+                    {
+                        string suppressedBg = Regex.Replace(
+                            blockText,
+                            @"suppress_creation_on_death\s*=\s*false",
+                            "suppress_creation_on_death = true",
+                            RegexOptions.IgnoreCase);
+                        outSb.AppendLine("\t\t\t" + suppressedBg.TrimStart() + ",");
                         continue;
                     }
 
@@ -8001,6 +8051,312 @@ namespace DeadlockPlayground.Importer
             glbWriter.Write(binChunkData);
         }
 
+        private static int CompileAutoShatteredBreakPieces(
+            string decompiledVmdlText,
+            CustomModelExportBundle bundle,
+            List<CustomModelExportBundle.SubmeshData> sourceSubmeshes,
+            string materialsFolderRel,
+            string contentAddonRoot,
+            string gameAddonRoot,
+            string compilerExe,
+            ModelExportResult result,
+            IProgress<ExportProgressReport> progress,
+            CancellationToken ct)
+        {
+            var pieceModels = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in Regex.Matches(decompiledVmdlText, @"model\s*=\s*resource:""([^""]+\.vmdl)""", RegexOptions.IgnoreCase))
+            {
+                string rel = m.Groups[1].Value.Replace('\\', '/').TrimStart('/');
+                if (!string.IsNullOrWhiteSpace(rel) && seen.Add(rel))
+                    pieceModels.Add(rel);
+            }
+            if (pieceModels.Count == 0) return 0;
+
+            string baseVpkPath = Path.Combine(bundle.DeadlockGamePath ?? "", "game", "citadel", "pak01_dir.vpk");
+            if (!File.Exists(baseVpkPath))
+            {
+                baseVpkPath = DeadlockPlayground.Particles.HeroParticleService.ResolveVpkPath();
+            }
+
+            // 1. Compute 3D centroids of each vanilla break piece in Source 2 inches
+            var pieceCentroids = new List<(string VmdlRel, Vector3 Centroid)>();
+            if (File.Exists(baseVpkPath))
+            {
+                using var basePkg = new ValvePak.Package();
+                using var vpkStream = new FileStream(baseVpkPath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                basePkg.SetFileName(baseVpkPath);
+                basePkg.Read(vpkStream);
+
+                foreach (string rel in pieceModels)
+                {
+                    var entry = basePkg.FindEntry(rel + "_c");
+                    if (entry == null) continue;
+                    var centroid = ComputeVanillaPieceCentroidSourceInches(basePkg, entry);
+                    pieceCentroids.Add((rel, centroid));
+                }
+            }
+
+            if (pieceCentroids.Count == 0) return 0;
+
+            // If vanilla break pieces have degenerate/coincident centroids (e.g. centered at origin or external .vmesh_c),
+            // distribute Voronoi seeds evenly across the custom model's actual Source-space 3D bounding box so every piece gets a chunk!
+            bool centroidsDistinct = false;
+            for (int i = 1; i < pieceCentroids.Count; i++)
+            {
+                if (pieceCentroids[i].Centroid.DistanceSquaredTo(pieceCentroids[0].Centroid) > 1.0f)
+                {
+                    centroidsDistinct = true;
+                    break;
+                }
+            }
+            if (!centroidsDistinct && pieceCentroids.Count > 1)
+            {
+                var minS = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
+                var maxS = new Vector3(float.MinValue, float.MinValue, float.MinValue);
+                foreach (var sm in sourceSubmeshes)
+                {
+                    if (sm?.Vertices == null) continue;
+                    foreach (var v in sm.Vertices)
+                    {
+                        var sv = GodotToSourcePosition(v);
+                        minS = new Vector3(MathF.Min(minS.X, sv.X), MathF.Min(minS.Y, sv.Y), MathF.Min(minS.Z, sv.Z));
+                        maxS = new Vector3(MathF.Max(maxS.X, sv.X), MathF.Max(maxS.Y, sv.Y), MathF.Max(maxS.Z, sv.Z));
+                    }
+                }
+                int n = pieceCentroids.Count;
+                int cols = Math.Max(2, (int)MathF.Round(MathF.Pow(n, 1f / 3f)));
+                int rows = Math.Max(2, (int)MathF.Ceiling((float)n / (cols * cols)));
+                for (int i = 0; i < n; i++)
+                {
+                    float fx = ((i % cols) + 0.5f) / cols;
+                    float fy = (((i / cols) % cols) + 0.5f) / cols;
+                    float fz = ((i / (cols * cols)) + 0.5f) / rows;
+                    var seed = new Vector3(
+                        Mathf.Lerp(minS.X, maxS.X, fx),
+                        Mathf.Lerp(minS.Y, maxS.Y, fy),
+                        Mathf.Lerp(minS.Z, maxS.Z, Math.Clamp(fz, 0.05f, 0.95f)));
+                    pieceCentroids[i] = (pieceCentroids[i].VmdlRel, seed);
+                }
+            }
+
+            // 2. Partition every triangle of sourceSubmeshes to its nearest vanilla piece centroid (Voronoi)
+            var pieceTriangles = new List<(string MatName, Vector3 V0, Vector3 N0, Vector2 Uv0,
+                                           Vector3 V1, Vector3 N1, Vector2 Uv1,
+                                           Vector3 V2, Vector3 N2, Vector2 Uv2)>[pieceCentroids.Count];
+            for (int i = 0; i < pieceCentroids.Count; i++)
+                pieceTriangles[i] = new();
+
+            static Vector3 ToSourceNormal(Vector3 n)
+            {
+                var sn = new Vector3(n.Z, n.X, n.Y);
+                return sn.LengthSquared() > 1e-8f ? sn.Normalized() : new Vector3(0f, 0f, 1f);
+            }
+
+            foreach (var sm in sourceSubmeshes)
+            {
+                if (sm?.Vertices == null || sm.Indices == null || sm.Indices.Length < 3) continue;
+                string matName = string.IsNullOrWhiteSpace(sm.MaterialName) ? "custom_mat" : sm.MaterialName;
+                bool hasNormals = sm.Normals != null && sm.Normals.Length == sm.Vertices.Length;
+                bool hasUvs = sm.UVs != null && sm.UVs.Length == sm.Vertices.Length;
+
+                for (int t = 0; t + 2 < sm.Indices.Length; t += 3)
+                {
+                    int i0 = sm.Indices[t], i1 = sm.Indices[t + 1], i2 = sm.Indices[t + 2];
+                    if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= sm.Vertices.Length || i1 >= sm.Vertices.Length || i2 >= sm.Vertices.Length)
+                        continue;
+
+                    var p0 = GodotToSourcePosition(sm.Vertices[i0]);
+                    var p1 = GodotToSourcePosition(sm.Vertices[i1]);
+                    var p2 = GodotToSourcePosition(sm.Vertices[i2]);
+                    var triCenter = (p0 + p1 + p2) * (1f / 3f);
+
+                    int bestPiece = 0;
+                    float bestDistSq = float.MaxValue;
+                    for (int pIdx = 0; pIdx < pieceCentroids.Count; pIdx++)
+                    {
+                        float dSq = triCenter.DistanceSquaredTo(pieceCentroids[pIdx].Centroid);
+                        if (dSq < bestDistSq)
+                        {
+                            bestDistSq = dSq;
+                            bestPiece = pIdx;
+                        }
+                    }
+
+                    var n0 = hasNormals ? ToSourceNormal(sm.Normals[i0]) : new Vector3(0, 0, 1);
+                    var n1 = hasNormals ? ToSourceNormal(sm.Normals[i1]) : new Vector3(0, 0, 1);
+                    var n2 = hasNormals ? ToSourceNormal(sm.Normals[i2]) : new Vector3(0, 0, 1);
+                    var uv0 = hasUvs ? sm.UVs[i0] : Vector2.Zero;
+                    var uv1 = hasUvs ? sm.UVs[i1] : Vector2.Zero;
+                    var uv2 = hasUvs ? sm.UVs[i2] : Vector2.Zero;
+
+                    pieceTriangles[bestPiece].Add((matName, p0, n0, uv0, p1, n1, uv1, p2, n2, uv2));
+                }
+            }
+
+            // 3. Emit + compile each non-empty shatter piece .vmdl -> .vmdl_c
+            int compiledPieces = 0;
+            for (int pIdx = 0; pIdx < pieceCentroids.Count; pIdx++)
+            {
+                ct.ThrowIfCancellationRequested();
+                var tris = pieceTriangles[pIdx];
+                if (tris.Count == 0) continue;
+
+                string pieceVmdlRel = pieceCentroids[pIdx].VmdlRel;
+                string pieceFolderRel = Path.GetDirectoryName(pieceVmdlRel)?.Replace('\\', '/') ?? "";
+                string pieceBase = Path.GetFileNameWithoutExtension(pieceVmdlRel);
+                string pieceContentDir = Path.Combine(contentAddonRoot, pieceFolderRel.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(pieceContentDir);
+
+                string smdFileName = $"{pieceBase}_shatter.smd";
+                string smdFullPath = Path.Combine(pieceContentDir, smdFileName);
+                string smdRelPath = string.IsNullOrEmpty(pieceFolderRel) ? smdFileName : $"{pieceFolderRel}/{smdFileName}";
+
+                var usedMats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var smdSb = new StringBuilder(tris.Count * 160);
+                smdSb.AppendLine("version 1");
+                smdSb.AppendLine("nodes");
+                smdSb.AppendLine("0 \"root\" -1");
+                smdSb.AppendLine("end");
+                smdSb.AppendLine("skeleton");
+                smdSb.AppendLine("time 0");
+                smdSb.AppendLine("0 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000");
+                smdSb.AppendLine("end");
+                smdSb.AppendLine("triangles");
+                foreach (var tri in tris)
+                {
+                    usedMats.Add(tri.MatName);
+                    smdSb.AppendLine(tri.MatName);
+                    smdSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "0 {0:F6} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} 0",
+                        tri.V0.X, tri.V0.Y, tri.V0.Z, tri.N0.X, tri.N0.Y, tri.N0.Z, tri.Uv0.X, 1.0f - tri.Uv0.Y));
+                    smdSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "0 {0:F6} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} 0",
+                        tri.V2.X, tri.V2.Y, tri.V2.Z, tri.N2.X, tri.N2.Y, tri.N2.Z, tri.Uv2.X, 1.0f - tri.Uv2.Y));
+                    smdSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "0 {0:F6} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} 0",
+                        tri.V1.X, tri.V1.Y, tri.V1.Z, tri.N1.X, tri.N1.Y, tri.N1.Z, tri.Uv1.X, 1.0f - tri.Uv1.Y));
+                }
+                smdSb.AppendLine("end");
+                File.WriteAllText(smdFullPath, smdSb.ToString(), new UTF8Encoding(false));
+
+                var remapSb = new StringBuilder();
+                foreach (string mn in usedMats)
+                {
+                    remapSb.AppendLine($"\t\t\t\t\t\t\t{{ from = \"{mn}.vmat\" to = \"{materialsFolderRel}/{mn}.vmat\" }},");
+                }
+
+                string pieceVmdlContent =
+$@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format:modeldoc39:version{{1ceecb0d-4093-4729-ab18-b76886c64cde}} -->
+{{
+	rootNode =
+	{{
+		_class = ""RootNode""
+		children =
+		[
+			{{
+				_class = ""MaterialGroupList""
+				children =
+				[
+					{{
+						_class = ""DefaultMaterialGroup""
+						remaps =
+						[
+{remapSb}						]
+						use_global_default = false
+						global_default_material = """"
+					}},
+				]
+			}},
+			{{
+				_class = ""PhysicsShapeList""
+				children =
+				[
+					{{
+						_class = ""PhysicsHullFromRender""
+						parent_bone = """"
+						surface_prop = ""default""
+						collision_tags = ""solid""
+						faceMergeAngle = 20.0
+						maxHullVertices = 24
+					}},
+				]
+			}},
+			{{
+				_class = ""RenderMeshList""
+				children =
+				[
+					{{
+						_class = ""RenderMeshFile""
+						name = ""{pieceBase}""
+						filename = ""{smdRelPath}""
+					}},
+				]
+			}},
+		]
+	}}
+}}
+";
+                string pieceVmdlFull = Path.Combine(contentAddonRoot, pieceVmdlRel.Replace('/', Path.DirectorySeparatorChar));
+                File.WriteAllText(pieceVmdlFull, pieceVmdlContent, new UTF8Encoding(false));
+
+                progress?.Report(new ExportProgressReport(0.86f + 0.03f * ((float)pIdx / pieceCentroids.Count),
+                    $"[INFO] Compiling auto-shatter piece ({pIdx + 1}/{pieceCentroids.Count}): {pieceBase}.vmdl ({tris.Count} tris)..."));
+
+                if (RunResourceCompiler(compilerExe, pieceVmdlFull, out _))
+                {
+                    string compiledPieceC = Path.Combine(gameAddonRoot, (pieceVmdlRel + "_c").Replace('/', Path.DirectorySeparatorChar));
+                    if (File.Exists(compiledPieceC))
+                    {
+                        string relKey = (pieceVmdlRel + "_c").Replace('\\', '/').TrimStart('/');
+                        result.AllowlistedVpkFiles[relKey] = compiledPieceC;
+                        compiledPieces++;
+                    }
+                }
+            }
+
+            return compiledPieces;
+        }
+
+        private static Vector3 ComputeVanillaPieceCentroidSourceInches(ValvePak.Package pkg, ValvePak.PackageEntry entry)
+        {
+            try
+            {
+                pkg.ReadEntry(entry, out byte[] data);
+                using var res = new ValveResourceFormat.Resource { FileName = entry.GetFullPath() };
+                using var ms = new MemoryStream(data, writable: false);
+                res.Read(ms);
+                if (res.DataBlock is ValveResourceFormat.ResourceTypes.Model mdl)
+                {
+                    var minV = new System.Numerics.Vector3(float.MaxValue);
+                    var maxV = new System.Numerics.Vector3(float.MinValue);
+                    bool any = false;
+                    foreach (var em in mdl.GetEmbeddedMeshes())
+                    {
+                        var vbib = em.Mesh?.VBIB;
+                        if (vbib?.VertexBuffers == null) continue;
+                        foreach (var vb in vbib.VertexBuffers)
+                        {
+                            var posAttr = vb.InputLayoutFields.FirstOrDefault(a => a.SemanticName == "POSITION");
+                            if (string.IsNullOrEmpty(posAttr.SemanticName)) continue;
+                            float[] floats = ValveResourceFormat.Blocks.VBIB.GetScalarAttributeArray(vb, posAttr);
+                            for (int i = 0; i + 2 < floats.Length; i += 3)
+                            {
+                                var pt = new System.Numerics.Vector3(floats[i], floats[i + 1], floats[i + 2]);
+                                minV = System.Numerics.Vector3.Min(minV, pt);
+                                maxV = System.Numerics.Vector3.Max(maxV, pt);
+                                any = true;
+                            }
+                        }
+                    }
+                    if (any)
+                    {
+                        var c = (minV + maxV) * 0.5f;
+                        return new Vector3(c.X, c.Y, c.Z);
+                    }
+                }
+            }
+            catch { /* fallback to origin */ }
+            return Vector3.Zero;
+        }
+
         private static bool RunResourceCompiler(string compilerExe, string inputFilePath, out string logOutput)
         {
             logOutput = "";
@@ -8016,6 +8372,11 @@ namespace DeadlockPlayground.Importer
                     CreateNoWindow = true,
                     WorkingDirectory = Path.GetDirectoryName(compilerExe) ?? ""
                 };
+                CsdkGameInfoHealthService.PrepareCompilerStartInfo(psi, compilerExe, psi.Arguments, out string healthDiag);
+                if (!string.IsNullOrEmpty(healthDiag))
+                {
+                    GD.Print($"[CustomModelExporter] {healthDiag}");
+                }
 
                 using var proc = Process.Start(psi);
                 if (proc == null) return false;
