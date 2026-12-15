@@ -115,7 +115,7 @@ text = "CSDK13 Root (Opt):"
 [node name="TxtCsdkPath" type="LineEdit" parent="DialogPanel/Margin/VBox/HBoxCsdk" unique_id=987123424]
 layout_mode = 2
 size_flags_horizontal = 3
-placeholder_text = "Optional CSDK13 root folder (auto-derived if empty)"
+placeholder_text = "Auto-synced from Compiler (.exe) path"
 
 [node name="BtnBrowseCsdkPath" type="Button" parent="DialogPanel/Margin/VBox/HBoxCsdk" unique_id=987123425]
 layout_mode = 2

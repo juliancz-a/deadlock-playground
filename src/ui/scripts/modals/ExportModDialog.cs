@@ -204,21 +204,18 @@ public partial class ExportModDialog : CanvasLayer
         {
             _compilerFileDialog.FileSelected += (file) =>
             {
+                string cleanFile = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(file);
                 if (_txtCompilerPath != null)
                 {
-                    _txtCompilerPath.Text = file;
+                    _txtCompilerPath.Text = cleanFile;
                 }
-                UpdateCompilerValidationStatus(file);
-                _pathManager?.SaveResourceCompilerPath(file);
+                UpdateCompilerValidationStatus(cleanFile);
+                _pathManager?.SaveResourceCompilerPath(cleanFile);
 
-                if (string.IsNullOrEmpty(_txtCsdkPath?.Text))
+                string autoRoot = AutoDeriveCsdkRoot(cleanFile);
+                if (!string.IsNullOrEmpty(autoRoot) && _txtCsdkPath != null)
                 {
-                    string autoRoot = AutoDeriveCsdkRoot(file);
-                    if (!string.IsNullOrEmpty(autoRoot) && _txtCsdkPath != null)
-                    {
-                        _txtCsdkPath.Text = autoRoot;
-                        _pathManager?.SaveCsdkPath(autoRoot);
-                    }
+                    _txtCsdkPath.Text = autoRoot;
                 }
             };
         }
@@ -227,10 +224,39 @@ public partial class ExportModDialog : CanvasLayer
         {
             _txtCompilerPath.TextChanged += (text) =>
             {
-                UpdateCompilerValidationStatus(text);
-                if (File.Exists(text))
+                string cleanText = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(text);
+                UpdateCompilerValidationStatus(cleanText);
+                if (!string.IsNullOrEmpty(cleanText) && File.Exists(cleanText))
                 {
-                    _pathManager?.SaveResourceCompilerPath(text);
+                    _pathManager?.SaveResourceCompilerPath(cleanText);
+                    string autoRoot = AutoDeriveCsdkRoot(cleanText);
+                    if (!string.IsNullOrEmpty(autoRoot) && _txtCsdkPath != null &&
+                        !string.Equals(_txtCsdkPath.Text?.Trim(), autoRoot, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _txtCsdkPath.Text = autoRoot;
+                    }
+                }
+            };
+        }
+
+        if (_txtCsdkPath != null)
+        {
+            _txtCsdkPath.TextChanged += (text) =>
+            {
+                string normRoot = DeadlockPlayground.Importer.CsdkGameInfoHealthService.NormalizeCsdkRootDirectory(text);
+                if (!string.IsNullOrEmpty(normRoot))
+                {
+                    _pathManager?.SaveCsdkPath(normRoot);
+                    string matchedCompiler = DeadlockPlayground.Importer.CsdkGameInfoHealthService.FindCompilerInsideCsdkRoot(normRoot);
+                    if (!string.IsNullOrEmpty(matchedCompiler))
+                    {
+                        string currentCompRoot = DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveCsdkRootFromCompilerExe(_txtCompilerPath?.Text);
+                        if (string.IsNullOrEmpty(currentCompRoot) || !string.Equals(currentCompRoot, normRoot, StringComparison.OrdinalIgnoreCase))
+                        {
+                            if (_txtCompilerPath != null) _txtCompilerPath.Text = matchedCompiler;
+                            UpdateCompilerValidationStatus(matchedCompiler);
+                        }
+                    }
                 }
             };
         }
@@ -273,8 +299,20 @@ public partial class ExportModDialog : CanvasLayer
             {
                 if (_isBrowsingCsdk)
                 {
-                    if (_txtCsdkPath != null) _txtCsdkPath.Text = dir;
-                    _pathManager?.SaveCsdkPath(dir);
+                    string normRoot = DeadlockPlayground.Importer.CsdkGameInfoHealthService.NormalizeCsdkRootDirectory(dir);
+                    string effectiveDir = !string.IsNullOrEmpty(normRoot) ? normRoot : dir;
+                    if (_txtCsdkPath != null) _txtCsdkPath.Text = effectiveDir;
+                    _pathManager?.SaveCsdkPath(effectiveDir);
+
+                    if (!string.IsNullOrEmpty(normRoot))
+                    {
+                        string matchedCompiler = DeadlockPlayground.Importer.CsdkGameInfoHealthService.FindCompilerInsideCsdkRoot(normRoot);
+                        if (!string.IsNullOrEmpty(matchedCompiler))
+                        {
+                            if (_txtCompilerPath != null) _txtCompilerPath.Text = matchedCompiler;
+                            UpdateCompilerValidationStatus(matchedCompiler);
+                        }
+                    }
                 }
                 else
                 {
@@ -321,16 +359,38 @@ public partial class ExportModDialog : CanvasLayer
                 };
                 btnRepair.Pressed += () =>
                 {
-                    string compilerExe = _txtCompilerPath?.Text?.Trim() ?? _pathManager?.ResolveResourceCompilerExe() ?? "";
-                    bool csdkOk = DeadlockPlayground.Importer.CsdkGameInfoHealthService.EnsureHealthyCsdkGameInfo(compilerExe, out _, out string csdkMsg);
+                    string rawComp = _txtCompilerPath?.Text?.Trim() ?? "";
+                    string rawCsdk = _txtCsdkPath?.Text?.Trim() ?? "";
                     string steamRoot = _pathManager?.CurrentGamePath ?? "";
+
+                    if (DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveSynchronizedCompilerAndRoot(
+                            rawComp,
+                            rawCsdk,
+                            steamRoot,
+                            out string syncedComp,
+                            out string syncedRoot,
+                            out _))
+                    {
+                        rawComp = syncedComp;
+                        if (_txtCompilerPath != null && !string.IsNullOrEmpty(syncedComp)) _txtCompilerPath.Text = syncedComp;
+                        if (_txtCsdkPath != null && !string.IsNullOrEmpty(syncedRoot)) _txtCsdkPath.Text = syncedRoot;
+                        _pathManager?.SaveResourceCompilerPath(syncedComp);
+                    }
+
+                    bool csdkOk = DeadlockPlayground.Importer.CsdkGameInfoHealthService.EnsureHealthyCsdkGameInfo(rawComp, out string csdkCitadelDir, out string csdkMsg);
+                    if (csdkOk && string.IsNullOrEmpty(csdkMsg))
+                    {
+                        csdkMsg = $"CSDK gameinfo.gi is healthy at '{Path.Combine(csdkCitadelDir, "gameinfo.gi")}'.";
+                    }
                     bool steamOk = DeadlockPlayground.Importer.CsdkGameInfoHealthService.RepairSteamDeadlockGameInfo(steamRoot, out string steamMsg);
                     string combined = string.IsNullOrEmpty(csdkMsg) ? steamMsg : $"{csdkMsg} | {steamMsg}";
                     if (_lblCompilerStatus != null)
                     {
-                        _lblCompilerStatus.Text = (csdkOk || steamOk) ? $"✓ {combined}" : $"⚠ {combined}";
+                        _isCompilerFound = csdkOk;
+                        _lblCompilerStatus.Text = csdkOk ? $"✓ {combined}" : $"⚠ {combined}";
+                        ApplyCompilerStatusColor();
                     }
-                    GD.Print($"[ExportModDialog] Repair gameinfo.gi: {combined}");
+                    GD.Print($"[ExportModDialog] Repair gameinfo.gi (csdkOk={csdkOk}, steamOk={steamOk}): {combined}");
                 };
                 parentRow.AddChild(btnRepair);
             }
@@ -424,17 +484,25 @@ public partial class ExportModDialog : CanvasLayer
         }
 
         string compilerPath = _pathManager?.ResolveResourceCompilerExe();
+        string csdk = _pathManager?.ResolveSynchronizedCsdkRoot();
+        if (string.IsNullOrEmpty(csdk) && !string.IsNullOrEmpty(compilerPath))
+        {
+            csdk = AutoDeriveCsdkRoot(compilerPath);
+        }
+
+        // Self-heal stale wrapper paths saved in settings.cfg from older versions
+        if (_pathManager != null && !string.IsNullOrEmpty(compilerPath) && !string.IsNullOrEmpty(csdk) &&
+            !string.Equals(_pathManager.CurrentCsdkPath?.TrimEnd('\\', '/'), csdk.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
+        {
+            _pathManager.SaveResourceCompilerPath(compilerPath);
+        }
+
         if (_txtCompilerPath != null)
         {
             _txtCompilerPath.Text = compilerPath ?? "";
         }
         UpdateCompilerValidationStatus(compilerPath);
 
-        string csdk = _pathManager?.CurrentCsdkPath;
-        if (string.IsNullOrEmpty(csdk) && !string.IsNullOrEmpty(compilerPath))
-        {
-            csdk = AutoDeriveCsdkRoot(compilerPath);
-        }
         if (_txtCsdkPath != null)
         {
             _txtCsdkPath.Text = csdk ?? "";
@@ -548,21 +616,8 @@ public partial class ExportModDialog : CanvasLayer
 
     private static string AutoDeriveCsdkRoot(string compilerExePath)
     {
-        if (string.IsNullOrEmpty(compilerExePath)) return "";
-        try
-        {
-            string norm = compilerExePath.Replace('\\', '/');
-            int idx = norm.IndexOf("/game/bin/win64", StringComparison.OrdinalIgnoreCase);
-            if (idx > 0)
-            {
-                return norm.Substring(0, idx);
-            }
-            return Path.GetDirectoryName(compilerExePath)?.Replace('\\', '/') ?? "";
-        }
-        catch
-        {
-            return "";
-        }
+        string derived = DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveCsdkRootFromCompilerExe(compilerExePath);
+        return !string.IsNullOrEmpty(derived) ? derived : "";
     }
 
     private void PopulateSubmeshChecklist()
@@ -1050,8 +1105,20 @@ public partial class ExportModDialog : CanvasLayer
             modName = modName.Substring(0, modName.Length - 4);
         }
 
-        string compilerPath = _txtCompilerPath?.Text.Trim() ?? "";
-        string csdkPath = _txtCsdkPath?.Text.Trim() ?? "";
+        string compilerPath = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(_txtCompilerPath?.Text);
+        string csdkPath = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(_txtCsdkPath?.Text);
+
+        if (DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveSynchronizedCompilerAndRoot(
+                compilerPath,
+                csdkPath,
+                _pathManager?.CurrentGamePath,
+                out string syncedCompiler,
+                out string syncedCsdkRoot,
+                out _))
+        {
+            compilerPath = syncedCompiler;
+            csdkPath = syncedCsdkRoot;
+        }
 
         var activeVpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
         var config = new ModExportConfig
@@ -1079,9 +1146,10 @@ public partial class ExportModDialog : CanvasLayer
 
         if (!string.IsNullOrEmpty(compilerPath))
         {
+            // SaveResourceCompilerPath automatically derives and persists the matching CsdkPath
             _pathManager?.SaveResourceCompilerPath(compilerPath);
         }
-        if (!string.IsNullOrEmpty(csdkPath))
+        else if (!string.IsNullOrEmpty(csdkPath))
         {
             _pathManager?.SaveCsdkPath(csdkPath);
         }
