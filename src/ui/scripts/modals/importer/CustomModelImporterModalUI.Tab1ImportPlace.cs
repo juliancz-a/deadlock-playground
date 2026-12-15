@@ -83,33 +83,133 @@ namespace DeadlockPlayground.UI
             _boxTargetSubRigRow.AddChild(_lblTargetSubRigHint);
             modeBody.AddChild(_boxTargetSubRigRow);
 
-            // Accessory Setup Card (shown in Accessory or Weapon mode)
-            var (accCard, accBody) = CreateInspectorCard("Accessory & Bone Mode Setup", "Add a standalone accessory (hat, glasses, cape) or swap specific hero parts.");
+            // Accessory Setup Card (shown in Accessory or Weapon mode) — clean 3-step visual flow
+            var (accCard, accBody) = CreateInspectorCard("Accessory & Weapon Setup", "Step 1: Choose Add or Replace. Step 2: Pick bone & fit.");
             accCard.Visible = false;
             _boxAccessorySetupCard = accCard;
 
-            var accNameRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            accNameRow.AddThemeConstantOverride("separation", 6);
-            accNameRow.AddChild(new Label { Text = "Slot / Mesh Name:", CustomMinimumSize = new Vector2(115, 0) });
-            _txtAccName = new LineEdit
+            // STEP 1 — Intent (Add on Top vs Replace Hero Part) + Inline Replace List immediately below
+            var intentRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            intentRow.AddThemeConstantOverride("separation", 6);
+            _btnAccIntentAdd = new Button
             {
-                PlaceholderText = "Accessory display name...",
+                Text = "Add on Top",
+                ThemeTypeVariation = "ToolbarButton",
+                ToggleMode = true,
+                ButtonPressed = true,
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                TooltipText = "Display name shown in Active Accessories list and Mod Export changes"
+                CustomMinimumSize = new Vector2(0, 32),
+                TooltipText = "Keep all original hero parts visible and attach this accessory on top."
             };
-            accNameRow.AddChild(_txtAccName);
-            accBody.AddChild(accNameRow);
+            SetButtonIcon(_btnAccIntentAdd, "res://assets/at-icons/eye.svg", 16, StatusTone.Success);
+            _btnAccIntentReplace = new Button
+            {
+                Text = "Replace Hero Part",
+                ThemeTypeVariation = "ToolbarButton",
+                ToggleMode = true,
+                ButtonPressed = false,
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(0, 32),
+                TooltipText = "Pick a vanilla hero part (weapon, hat, prop) to hide — its real driving bone is auto-detected."
+            };
+            SetButtonIcon(_btnAccIntentReplace, "res://assets/at-icons/layers.svg", 16);
+            _btnAccIntentAdd.Pressed += () =>
+            {
+                SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.AddAccessory);
+                RedrawAccAnchorVisualGuide();
+            };
+            _btnAccIntentReplace.Pressed += () =>
+            {
+                SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.ReplacePart);
+                RedrawAccAnchorVisualGuide();
+            };
+            intentRow.AddChild(_btnAccIntentAdd);
+            intentRow.AddChild(_btnAccIntentReplace);
+            accBody.AddChild(intentRow);
+
+            var replacePanel = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, Visible = false };
+            replacePanel.AddThemeConstantOverride("separation", 5);
+            _boxAccReplacePanel = replacePanel;
+            var lblRep = new Label
+            {
+                Text = "Select hero part(s) to hide & replace (auto-detects bone):",
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            ImporterStyle.ApplyHintStyle(lblRep);
+            _secondaryLabels.Add(lblRep);
+            replacePanel.AddChild(lblRep);
+
+            var repScroll = new ScrollContainer
+            {
+                CustomMinimumSize = new Vector2(0, 125),
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+            };
+            _boxAccReplaceList = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            repScroll.AddChild(_boxAccReplaceList);
+            replacePanel.AddChild(repScroll);
+            accBody.AddChild(replacePanel);
+
+            accBody.AddChild(new HSeparator());
+
+            // STEP 2 — Attachment & Rigging (Searchable Categorized Bone Picker + Pick in 3D + Rigging Mode + Action Bar)
+            var lblAttach = new Label { Text = "Attach To (Hero Bone):", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            ImporterStyle.ApplyFontSize(lblAttach, ImporterStyle.FontHint);
+            _secondaryLabels.Add(lblAttach);
+            accBody.AddChild(lblAttach);
+
+            var bonePickRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            bonePickRow.AddThemeConstantOverride("separation", 6);
+            _btnAccBonePicker = new Button
+            {
+                Text = "★ Head (head)  ▾",
+                Alignment = HorizontalAlignment.Left,
+                ClipText = true,
+                ThemeTypeVariation = "ToolbarButton",
+                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(0, 32),
+                TooltipText = "Click to search & pick any bone on this hero (grouped by verified weapon & weighted bones)."
+            };
+            _btnAccBonePicker.Pressed += OpenAccBonePickerPopup;
+            bonePickRow.AddChild(_btnAccBonePicker);
+
+            _btnAccPickIn3D = new Button
+            {
+                Text = "Pick in 3D",
+                ToggleMode = true,
+                ButtonPressed = false,
+                ThemeTypeVariation = "ToolbarButton",
+                CustomMinimumSize = new Vector2(96, 32),
+                TooltipText = "Click any joint or weapon directly on the hero in the 3D viewport to attach."
+            };
+            SetButtonIcon(_btnAccPickIn3D, "res://assets/at-icons/crosshair.svg", 15);
+            _btnAccPickIn3D.Toggled += (on) => SetAccPickIn3DActive(on);
+            bonePickRow.AddChild(_btnAccPickIn3D);
+            accBody.AddChild(bonePickRow);
+
+            _lblAccAutoBoneBadge = new Label
+            {
+                Text = "",
+                Visible = false,
+                AutowrapMode = TextServer.AutowrapMode.WordSmart
+            };
+            ImporterStyle.ApplyFontSize(_lblAccAutoBoneBadge, ImporterStyle.FontHint);
+            _lblAccAutoBoneBadge.AddThemeColorOverride("font_color", new Color(0.55f, 0.90f, 0.68f));
+            accBody.AddChild(_lblAccAutoBoneBadge);
 
             var accBoneModeRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             accBoneModeRow.AddThemeConstantOverride("separation", 6);
-            accBoneModeRow.AddChild(new Label { Text = "Accessory Bones:", CustomMinimumSize = new Vector2(115, 0) });
+            var lblRigMode = new Label { Text = "Rigging:", CustomMinimumSize = new Vector2(62, 0) };
+            ImporterStyle.ApplyFontSize(lblRigMode, ImporterStyle.FontHint);
+            _secondaryLabels.Add(lblRigMode);
+            accBoneModeRow.AddChild(lblRigMode);
             _optAccBoneMode = new OptionButton
             {
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
                 TooltipText = "Rigid: attaches whole mesh to 1 hero bone.\nKeep Own Bones: preserves accessory skeleton chains (e.g. cape/tail physics) under the chosen hero bone.\nSkin to Hero: binds accessory vertices to the hero skeleton."
             };
             ConfigureOptionButton(_optAccBoneMode);
-            _optAccBoneMode.AddItem("Rigid to One Bone (Hats / Props)", (int)AccessoryBoneMode.RigidToOneBone);
+            _optAccBoneMode.AddItem("Rigid to One Bone (Weapons / Props)", (int)AccessoryBoneMode.RigidToOneBone);
             _optAccBoneMode.AddItem("Keep Own Bones (Physics / Cape / Tail)", (int)AccessoryBoneMode.KeepOwnBones);
             _optAccBoneMode.AddItem("Skin to Hero Skeleton (Clothing / Armor)", (int)AccessoryBoneMode.SkinToHero);
             _optAccBoneMode.Select(0);
@@ -136,64 +236,18 @@ namespace DeadlockPlayground.UI
             accBoneModeRow.AddChild(_optAccBoneMode);
             accBody.AddChild(accBoneModeRow);
 
-            var intentRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            intentRow.AddThemeConstantOverride("separation", 6);
-            _btnAccIntentAdd = new Button
-            {
-                Text = "Keep All Hero Parts",
-                ThemeTypeVariation = "ToolbarButton",
-                ToggleMode = true,
-                ButtonPressed = true,
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                CustomMinimumSize = new Vector2(0, 34),
-                TooltipText = "Keep all original vanilla hero meshes visible and layer this accessory on top.\n(To import another accessory file, use 'Import Accessory' on the main Character tab.)"
-            };
-            SetButtonIcon(_btnAccIntentAdd, "res://assets/at-icons/eye.svg", 18, StatusTone.Success);
-            _btnAccIntentReplace = new Button
-            {
-                Text = "Hide / Replace Hero Parts",
-                ThemeTypeVariation = "ToolbarButton",
-                ToggleMode = true,
-                ButtonPressed = false,
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                CustomMinimumSize = new Vector2(0, 34),
-                TooltipText = "Choose specific vanilla hero meshes/surfaces to hide and replace with this accessory."
-            };
-            SetButtonIcon(_btnAccIntentReplace, "res://assets/at-icons/layers.svg", 18);
-            _btnAccIntentAdd.Pressed += () => SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.AddAccessory);
-            _btnAccIntentReplace.Pressed += () => SetAccessoryIntent(CustomModelAutoRigger.AccessoryIntent.ReplacePart);
-            intentRow.AddChild(_btnAccIntentAdd);
-            intentRow.AddChild(_btnAccIntentReplace);
-            accBody.AddChild(intentRow);
-
-            var boneHdrRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            boneHdrRow.AddChild(new Label { Text = "Attachment / Anchor Bone:", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill });
-            _chkAccAllBones = new CheckBox
-            {
-                Text = "Show all skeleton bones",
-                ButtonPressed = false,
-                TooltipText = "Toggle between curated quick-pick bones (Head, Chest, Hands, Pelvis) and the full hero skeleton."
-            };
-            _chkAccAllBones.Toggled += (_) => PopulateAccQuickBonePicker();
-            boneHdrRow.AddChild(_chkAccAllBones);
-            accBody.AddChild(boneHdrRow);
-
-            _optAccQuickBone = new OptionButton { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            ConfigureOptionButton(_optAccQuickBone);
-            _optAccQuickBone.ItemSelected += OnAccQuickBoneSelected;
-            accBody.AddChild(_optAccQuickBone);
-
+            // Compact 1-row quick action bar: Auto-Fit | 3D Gizmo | Mirror L <-> R
             var accToolsRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             accToolsRow.AddThemeConstantOverride("separation", 6);
             _btnAccSnapBone = new Button
             {
-                Text = "Auto-Fit to Selected Bone",
+                Text = "Auto-Fit",
                 ThemeTypeVariation = "ToolbarButton",
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                CustomMinimumSize = new Vector2(0, 34),
-                TooltipText = "Normalizes model size and snaps it onto the selected bone in 3D space."
+                CustomMinimumSize = new Vector2(0, 32),
+                TooltipText = "Snaps and fits the accessory onto the replaced hero part (or selected bone origin)."
             };
-            SetButtonIcon(_btnAccSnapBone, "res://assets/at-icons/magnet.svg", 18, StatusTone.Warning);
+            SetButtonIcon(_btnAccSnapBone, "res://assets/at-icons/magnet.svg", 16, StatusTone.Warning);
             _btnAccSnapBone.Pressed += () => SnapAccessoryToSelectedBone(preserveCurrentScale: true);
             accToolsRow.AddChild(_btnAccSnapBone);
 
@@ -203,57 +257,47 @@ namespace DeadlockPlayground.UI
                 ThemeTypeVariation = "ToolbarButton",
                 ToggleMode = true,
                 ButtonPressed = true,
-                CustomMinimumSize = new Vector2(106, 34),
+                CustomMinimumSize = new Vector2(92, 32),
                 TooltipText = "Show/hide interactive 3D move & rotate gizmo right on this accessory."
             };
-            SetButtonIcon(_btnAccGizmoToggle, "res://assets/at-icons/move.svg", 18);
+            SetButtonIcon(_btnAccGizmoToggle, "res://assets/at-icons/move.svg", 16);
             _btnAccGizmoToggle.Toggled += (on) =>
             {
                 if (_optGizmoTarget != null) SelectGizmoTargetById(on ? 3 : 0);
             };
             accToolsRow.AddChild(_btnAccGizmoToggle);
-            accBody.AddChild(accToolsRow);
 
-            var accFlipRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            accFlipRow.AddThemeConstantOverride("separation", 6);
             _btnAccMirrorLr = new Button
             {
-                Text = "Mirror L <-> R (Flip X + Swap Bone)",
+                Text = "Mirror L ↔ R",
                 ThemeTypeVariation = "ToolbarButton",
-                SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                CustomMinimumSize = new Vector2(0, 32),
-                TooltipText = "Flips accessory geometry across X (e.g. left shoe -> right shoe), swaps _L <-> _R bone if applicable, and mirrors its X offset & yaw/roll across the hero."
+                CustomMinimumSize = new Vector2(102, 32),
+                TooltipText = "Flips accessory geometry across X and swaps _L <-> _R bone if applicable."
             };
-            SetButtonIcon(_btnAccMirrorLr, "res://assets/at-icons/mirror_horizontally.svg", 18);
+            SetButtonIcon(_btnAccMirrorLr, "res://assets/at-icons/mirror_horizontally.svg", 16);
             _btnAccMirrorLr.Pressed += MirrorAccessoryLeftRight;
-            accFlipRow.AddChild(_btnAccMirrorLr);
-            accBody.AddChild(accFlipRow);
+            accToolsRow.AddChild(_btnAccMirrorLr);
+            accBody.AddChild(accToolsRow);
 
-            var replacePanel = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, Visible = false };
-            replacePanel.AddThemeConstantOverride("separation", 6);
-            _boxAccReplacePanel = replacePanel;
-            replacePanel.AddChild(new HSeparator());
-            var lblRep = new Label
-            {
-                Text = "Hero Part(s) to Hide & Replace (checked parts disappear on hero):",
-                AutowrapMode = TextServer.AutowrapMode.WordSmart
-            };
-            _secondaryLabels.Add(lblRep);
-            replacePanel.AddChild(lblRep);
+            // STEP 3 — Optional / Advanced (Slot Name & Hero Mesh Fit-Deform tucked cleanly in a collapsible foldout)
+            var (accAdvCard, accAdvBody) = CreateInspectorCard(
+                "Optional: Slot Name & Hero Fit-Deform",
+                "Rename accessory slot or flatten hero hair/mesh under hats.",
+                collapsible: true,
+                startExpanded: false);
 
-            var repScroll = new ScrollContainer
+            var accNameRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            accNameRow.AddThemeConstantOverride("separation", 6);
+            accNameRow.AddChild(new Label { Text = "Slot Name:", CustomMinimumSize = new Vector2(78, 0) });
+            _txtAccName = new LineEdit
             {
-                CustomMinimumSize = new Vector2(0, 145),
+                PlaceholderText = "Accessory display name...",
                 SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
-                HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled
+                TooltipText = "Display name shown in Active Accessories list and Mod Export changes"
             };
-            _boxAccReplaceList = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            repScroll.AddChild(_boxAccReplaceList);
-            replacePanel.AddChild(repScroll);
-            accBody.AddChild(replacePanel);
+            accNameRow.AddChild(_txtAccName);
+            accAdvBody.AddChild(accNameRow);
 
-            // Hero Mesh Fit-Deform Section
-            accBody.AddChild(new HSeparator());
             _chkDeformEnabled = new CheckBox
             {
                 Text = "Deform Original Hero Mesh (e.g. Flatten Hair for Hat)",
@@ -267,7 +311,7 @@ namespace DeadlockPlayground.UI
                     _btnDeformBrushToggle.ButtonPressed = false;
                 ApplyPreviewHeroDeformation();
             };
-            accBody.AddChild(_chkDeformEnabled);
+            accAdvBody.AddChild(_chkDeformEnabled);
 
             var deformControls = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, Visible = false };
             deformControls.AddThemeConstantOverride("separation", 5);
@@ -349,7 +393,8 @@ namespace DeadlockPlayground.UI
             ImporterStyle.ApplyHintStyle(_lblDeformBrushStatus);
             _secondaryLabels.Add(_lblDeformBrushStatus);
             deformControls.AddChild(_lblDeformBrushStatus);
-            accBody.AddChild(deformControls);
+            accAdvBody.AddChild(deformControls);
+            accBody.AddChild(accAdvCard);
             vBox.AddChild(accCard);
 
             // Card A: Placement & Scale (Common Controls)

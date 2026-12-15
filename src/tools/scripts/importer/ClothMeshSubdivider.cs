@@ -90,8 +90,9 @@ namespace DeadlockPlayground.Importer
 
             bool anyRequested = activeChains.Any(c =>
                 c != null &&
+                !c.IsSynthetic &&
                 c.Policy == ChainPolicy.PreservePhysicsChain &&
-                c.Simulation == SimulationKind.ProxyCloth &&
+                PhysicsParamResolver.ResolveEffectiveSimulationKind(c) == SimulationKind.ProxyCloth &&
                 c.ClothSubdivisionLevel > 1 &&
                 c.AppendedHeroBoneNames != null &&
                 c.AppendedHeroBoneNames.Count >= 2);
@@ -123,8 +124,9 @@ namespace DeadlockPlayground.Importer
             foreach (var ch in activeChains)
             {
                 if (ch == null) continue;
-                bool eligible = ch.Policy == ChainPolicy.PreservePhysicsChain &&
-                                ch.Simulation == SimulationKind.ProxyCloth &&
+                bool eligible = !ch.IsSynthetic &&
+                                ch.Policy == ChainPolicy.PreservePhysicsChain &&
+                                PhysicsParamResolver.ResolveEffectiveSimulationKind(ch) == SimulationKind.ProxyCloth &&
                                 ch.ClothSubdivisionLevel > 1 &&
                                 ch.AppendedHeroBoneNames != null &&
                                 ch.AppendedHeroBoneNames.Count >= 2;

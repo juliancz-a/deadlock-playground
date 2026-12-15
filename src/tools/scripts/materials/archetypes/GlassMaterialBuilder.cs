@@ -93,6 +93,18 @@ public static class GlassMaterialBuilder
             if (colorTex != null) shaderMat.SetShaderParameter("albedo_texture", colorTex);
         }
 
+        string glassMaskPath = Source2TextureLoader.GetTextureParam(matResource, "g_tGlass")
+                            ?? Source2TextureLoader.GetTextureParam(matResource, "TextureGlass");
+        if (!string.IsNullOrEmpty(glassMaskPath))
+        {
+            var glassMaskTex = Source2TextureLoader.GetOrLoadTexture(package, glassMaskPath, forceOpaque: true, addonPackage);
+            if (glassMaskTex != null)
+            {
+                shaderMat.SetShaderParameter("glass_mask_texture", glassMaskTex);
+                shaderMat.SetShaderParameter("use_glass_mask", true);
+            }
+        }
+
         string glassNormalPath = Source2TextureLoader.GetTextureParam(matResource, "g_tNormal")
                               ?? Source2TextureLoader.GetTextureParam(matResource, "g_tNormalRoughness")
                               ?? Source2TextureLoader.GetTextureParam(matResource, "TextureNormalRoughness")

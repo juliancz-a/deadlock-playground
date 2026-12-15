@@ -640,10 +640,16 @@ public static class DeadlockAnimLoader
             bool isCompatible = true;
             string incompReason = null;
 
+            bool modelIsProp = !string.IsNullOrEmpty(vrfModel?.Name) &&
+                (vrfModel.Name.Contains("props", StringComparison.OrdinalIgnoreCase) ||
+                 vrfModel.Name.Contains("items/", StringComparison.OrdinalIgnoreCase) ||
+                 vrfModel.Name.Contains("hideout/", StringComparison.OrdinalIgnoreCase));
+
             if (!string.IsNullOrEmpty(anim.TargetSkeletonName))
             {
                 string tSkel = anim.TargetSkeletonName.ToLowerInvariant();
-                if (tSkel.Contains("weapon") || tSkel.Contains("props/") || tSkel.Contains("/props") ||
+                bool isExternalPropSkel = !modelIsProp && (tSkel.Contains("props/") || tSkel.Contains("/props"));
+                if (tSkel.Contains("weapon") || isExternalPropSkel ||
                     tSkel.Contains("viewmodel") || tSkel.Contains("/v_") || tSkel.StartsWith("v_") ||
                     tSkel.Contains("generic_human"))
                 {

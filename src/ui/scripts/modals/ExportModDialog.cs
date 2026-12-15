@@ -30,6 +30,8 @@ public partial class ExportModDialog : CanvasLayer
     [Export] private Button _btnCancel;
     [Export] private Label _lblCommunityModWarning;
     [Export] private Button _btnDownloadCsdk;
+    private CheckBox _chkAutoShatterPieces;
+    private CheckBox _chkSuppressBreakPieces;
     [Export] private FileDialog _folderDialog;
     [Export] private FileDialog _compilerFileDialog;
 
@@ -305,6 +307,33 @@ public partial class ExportModDialog : CanvasLayer
         {
             _btnDownloadCsdk.Pressed += () =>
                 OS.ShellOpen("https://deadlockmodding.pages.dev/modding-tools/csdk-13");
+
+            // Option B: One-click "Repair Steam gameinfo.gi" button alongside CSDK download helper
+            var parentRow = _btnDownloadCsdk.GetParent();
+            if (parentRow != null && parentRow.FindChild("BtnRepairGameInfo", false, false) == null)
+            {
+                var btnRepair = new Button
+                {
+                    Name = "BtnRepairGameInfo",
+                    Text = "Repair gameinfo.gi",
+                    ThemeTypeVariation = "SecondaryButton",
+                    TooltipText = "Validate and repair CSDK13 and Steam Deadlock game\\citadel\\gameinfo.gi if resourcecompiler fails with 'unable to load gameinfo.gi'."
+                };
+                btnRepair.Pressed += () =>
+                {
+                    string compilerExe = _txtCompilerPath?.Text?.Trim() ?? _pathManager?.ResolveResourceCompilerExe() ?? "";
+                    bool csdkOk = DeadlockPlayground.Importer.CsdkGameInfoHealthService.EnsureHealthyCsdkGameInfo(compilerExe, out _, out string csdkMsg);
+                    string steamRoot = _pathManager?.CurrentGamePath ?? "";
+                    bool steamOk = DeadlockPlayground.Importer.CsdkGameInfoHealthService.RepairSteamDeadlockGameInfo(steamRoot, out string steamMsg);
+                    string combined = string.IsNullOrEmpty(csdkMsg) ? steamMsg : $"{csdkMsg} | {steamMsg}";
+                    if (_lblCompilerStatus != null)
+                    {
+                        _lblCompilerStatus.Text = (csdkOk || steamOk) ? $"✓ {combined}" : $"⚠ {combined}";
+                    }
+                    GD.Print($"[ExportModDialog] Repair gameinfo.gi: {combined}");
+                };
+                parentRow.AddChild(btnRepair);
+            }
         }
     }
 
@@ -417,6 +446,7 @@ public partial class ExportModDialog : CanvasLayer
         if (_chkCustomFolder != null) _chkCustomFolder.ButtonPressed = false;
         UpdateInstallModeUI();
         UpdateTargetVpkInfo();
+        EnsureBreakPieceExportOptionsUI();
         ApplyThemeStyling();
 
         Visible = true;
@@ -444,6 +474,76 @@ public partial class ExportModDialog : CanvasLayer
             _lblCompilerStatus.Text = "⚠ resourcecompiler.exe not found! Please browse to the executable file.";
         }
         ApplyCompilerStatusColor();
+    }
+
+    private void EnsureBreakPieceExportOptionsUI()
+    {
+        var activeVpkLoader = global::VpkLoaderTest.ActiveInstance
+                           ?? GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
+        int pieceCount = (activeVpkLoader != null && activeVpkLoader.IsEnvironmentModelLoaded && activeVpkLoader.CurrentPropBreakPieces != null)
+            ? activeVpkLoader.CurrentPropBreakPieces.Count
+            : 0;
+        bool hasCustomMesh = (_allSubmeshes != null && _allSubmeshes.Any(s =>
+            s != null && (s.IsCustomImportedMesh ||
+            (s.Mesh != null && GodotObject.IsInstanceValid(s.Mesh) &&
+             s.Mesh.HasMeta("IsCustomImportedMesh") && s.Mesh.GetMeta("IsCustomImportedMesh").AsBool()))))
+            || (ModWorkspaceSession.Instance?.Manifest?.Heroes != null &&
+                !string.IsNullOrWhiteSpace(_heroCodename) &&
+                ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(_heroCodename, out var wsPropHero) &&
+                wsPropHero?.CustomModel != null);
+        bool show = pieceCount > 0 && hasCustomMesh;
+
+        if (_chkAutoShatterPieces == null)
+        {
+            var installBox = _chkInstallCitadel?.GetParent() as Container
+                          ?? GetNodeOrNull<Container>("DialogPanel/Margin/VBox/VBoxInstall")
+                          ?? _btnDownloadCsdk?.GetParent()?.GetParent() as Container;
+            if (installBox != null)
+            {
+                var box = new VBoxContainer { Name = "VBoxBreakPieceOptions" };
+                box.AddThemeConstantOverride("separation", 4);
+
+                _chkAutoShatterPieces = new CheckBox
+                {
+                    Name = "ChkAutoShatterPieces",
+                    Text = $"Auto-Shatter into Breakable Pieces ({pieceCount})",
+                    ButtonPressed = true,
+                    AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                    TooltipText = "Automatically slices your custom 3D prop into each vanilla breakable piece (piece*.vmdl_c) with convex physics hulls so it shatters cleanly in-game."
+                };
+                _chkSuppressBreakPieces = new CheckBox
+                {
+                    Name = "ChkSuppressBreakPieces",
+                    Text = "Hide Vanilla Break Pieces on Death (Clean Vanish)",
+                    ButtonPressed = false,
+                    AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                    TooltipText = "Suppresses vanilla breakable shards on death (clean vanish) without compiling separate piece*.vmdl_c files."
+                };
+                _chkAutoShatterPieces.Toggled += (on) =>
+                {
+                    if (on && _chkSuppressBreakPieces != null) _chkSuppressBreakPieces.SetPressedNoSignal(false);
+                };
+                _chkSuppressBreakPieces.Toggled += (on) =>
+                {
+                    if (on && _chkAutoShatterPieces != null) _chkAutoShatterPieces.SetPressedNoSignal(false);
+                };
+                box.AddChild(_chkAutoShatterPieces);
+                box.AddChild(_chkSuppressBreakPieces);
+                installBox.AddChild(box);
+                installBox.MoveChild(box, 0);
+            }
+        }
+
+        if (_chkAutoShatterPieces != null)
+        {
+            _chkAutoShatterPieces.Text = $"Auto-Shatter into Breakable Pieces ({pieceCount})";
+            _chkAutoShatterPieces.Visible = show;
+            if (_chkAutoShatterPieces.GetParent() is Control parentBox) parentBox.Visible = show;
+        }
+        if (_chkSuppressBreakPieces != null)
+        {
+            _chkSuppressBreakPieces.Visible = show;
+        }
     }
 
     private static string AutoDeriveCsdkRoot(string compilerExePath)
@@ -960,6 +1060,8 @@ public partial class ExportModDialog : CanvasLayer
             HeroCodename = _heroCodename,
             HeroDisplayName = _heroDisplayName,
             TargetModelVmdlPath = activeVpkLoader?.LastLoadedVmdlPath ?? "",
+            AutoShatterBreakPieces = _chkAutoShatterPieces != null && _chkAutoShatterPieces.Visible && _chkAutoShatterPieces.ButtonPressed,
+            SuppressVanillaBreakPieces = _chkSuppressBreakPieces != null && _chkSuppressBreakPieces.Visible && _chkSuppressBreakPieces.ButtonPressed,
             TargetSubmeshes = selectedSubmeshes,
             Resolution = resolution,
             InstallDirectlyToGame = _chkInstallCitadel?.ButtonPressed == true,

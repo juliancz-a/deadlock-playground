@@ -59,6 +59,7 @@ namespace DeadlockPlayground.Tests
                 TestProxyClothSkirtAndCoatCsdk13Parity();
                 TestSkirtAndNonShortHairPreviewFidelity();
                 TestGeometricSubdivisionSlitAutoHealAndKneeOverlap();
+                TestSyntheticEarsDupinsCsdk13Parity();
                 await TestHandleWrapLayerHierarchyAndHazeExportAsync();
             }
             catch (Exception ex)
@@ -2129,6 +2130,378 @@ namespace DeadlockPlayground.Tests
 
             hierarchy.QueueFree();
             heroRoot.QueueFree();
+        }
+
+        private void TestSyntheticEarsDupinsCsdk13Parity()
+        {
+            GD.Print("--- Synthetic Ears (dupinsnew.dpp) ClothChain & Jiggle 1:1 CSDK13 Parity ---");
+
+            // Exact 5-point bent synthetic ear geometry modeled on dupinsnew.dpp (J3->J4 is 0.294m = 11.58 in, bent 18° vs J2->J3 = 5.95 in)
+            Vector3 headOrig = new Vector3(0.0f, 1.56f, 0.0f);
+            Vector3 j0 = headOrig + new Vector3(0.090f, 0.120f, 0.000f);
+            Vector3 j1 = j0 + new Vector3(0.030f, 0.145f, -0.015f);
+            Vector3 j2 = j1 + new Vector3(0.025f, 0.150f, -0.020f);
+            Vector3 j3 = j2 + new Vector3(0.020f, 0.148f, -0.022f); // seg J2->J3 ~0.151m (5.95 in)
+            // Bent J3->J4: 18° backward/outward bend, 0.294m (11.58 in) long
+            Vector3 seg23Dir = (j3 - j2).Normalized();
+            Vector3 seg34Dir = (new Quaternion(Vector3.Right, Mathf.DegToRad(-18.0f)) * seg23Dir).Normalized();
+            Vector3 j4 = j3 + seg34Dir * 0.294f;
+            var earPoints = new List<Vector3> { j0, j1, j2, j3, j4 };
+
+            BoneChainDef MakeEarChain(SimulationKind sim) => new BoneChainDef
+            {
+                ChainId = "syn_ear_l",
+                Name = "c_ear_l",
+                RootSourceBone = "c_ear_l_0",
+                AnchorHeroBone = "head",
+                Policy = ChainPolicy.PreservePhysicsChain,
+                Simulation = sim,
+                IsSynthetic = true,
+                SyntheticSegmentCount = 4,
+                SyntheticOriginHeroSpace = j0,
+                SyntheticDirectionHeroSpace = (j1 - j0).Normalized(),
+                SyntheticJointPositionsHeroSpace = new List<Vector3>(earPoints),
+                SourceBoneNames = new List<string> { "c_ear_l_0", "c_ear_l_1", "c_ear_l_2", "c_ear_l_3" },
+                AppendedHeroBoneNames = new List<string> { "c_ear_l_0", "c_ear_l_1", "c_ear_l_2", "c_ear_l_3" },
+                StiffnessRoot = 0.452f,
+                StiffnessTip = 0.388f,
+                GoalTaperPower = 2.5f,
+                Damping = 0.40f,
+                Gravity = 0.0f,
+                CollisionRadiusTipInches = 1.52f,
+                StrayRadiusInches = 1.5f,
+                TwistRelax = 0.0f, // Intentionally 0.0 as in dupinsnew.dpp to verify 0.05 floor prevents Twists=0
+                AngleLimitDeg = 5.0f, // Intentionally 5° to verify NO phantom cone clamp on 1D ClothChain
+                EnableRibbonExtrude = false,
+                PlanarizeBackBarrier = true,
+                FloorCollision = true
+            };
+
+            // 1. Option A Routing: ProxyCloth on synthetic chain routes identically to Cloth everywhere
+            var synProxy = MakeEarChain(SimulationKind.ProxyCloth);
+            Check(PhysicsParamResolver.ResolveEffectiveSimulationKind(synProxy) == SimulationKind.Cloth,
+                "Option A: ResolveEffectiveSimulationKind routes synthetic ProxyCloth -> Cloth");
+            PhysicsPresetCatalog.ApplyPresetToChain(synProxy, PhysicsPresetCatalog.MediumHairId, resetMacros: true);
+            Check(synProxy.Simulation == SimulationKind.Cloth,
+                "Option A: Applying ProxyCloth preset (MediumHairId) onto synthetic chain keeps Simulation=Cloth");
+
+            // 2. EarsStiffAppendageId preset exists and configures JiggleBone defaults cleanly
+            var earsPreset = PhysicsPresetCatalog.Find(PhysicsPresetCatalog.EarsStiffAppendageId);
+            Check(earsPreset != null && earsPreset.Simulation == SimulationKind.Jiggle && MathF.Abs(earsPreset.Gravity) < 1e-4f && earsPreset.AngleLimitDeg >= 12f,
+                $"Ears / Stiff Appendage preset present in catalog (sim={earsPreset?.Simulation}, angle={earsPreset?.AngleLimitDeg:F0} deg, grav={earsPreset?.Gravity:F1})");
+
+            // Build test skeleton with head + c_ear_l_0..3
+            (Node3D RootNode, Skeleton3D Skel) BuildEarSkeleton()
+            {
+                var r = new Node3D { Name = "SyntheticEarTestRoot" };
+                var sk = new Skeleton3D { Name = "Skeleton3D" };
+                r.AddChild(sk);
+                int bRoot = sk.AddBone("root_motion");
+                sk.SetBoneRest(bRoot, Transform3D.Identity);
+                int bPel = sk.AddBone("pelvis");
+                sk.SetBoneParent(bPel, bRoot);
+                sk.SetBoneRest(bPel, new Transform3D(Basis.Identity, new Vector3(0f, 1.0f, 0f)));
+                int bSp3 = sk.AddBone("spine_3");
+                sk.SetBoneParent(bSp3, bPel);
+                sk.SetBoneRest(bSp3, new Transform3D(Basis.Identity, new Vector3(0f, 0.36f, 0f)));
+                int bHead = sk.AddBone("head");
+                sk.SetBoneParent(bHead, bSp3);
+                sk.SetBoneRest(bHead, new Transform3D(Basis.Identity, headOrig - new Vector3(0f, 1.36f, 0f)));
+
+                int parent = bHead;
+                Vector3 parentPos = headOrig;
+                for (int k = 0; k < 4; k++)
+                {
+                    int bi = sk.AddBone($"c_ear_l_{k}");
+                    sk.SetBoneParent(bi, parent);
+                    sk.SetBoneRest(bi, new Transform3D(Basis.Identity, earPoints[k] - parentPos));
+                    parent = bi;
+                    parentPos = earPoints[k];
+                }
+                sk.ResetBonePoses();
+                return (r, sk);
+            }
+
+            // 3. ClothChain preview parity: NO phantom 5°/12° cone clamp when EnableRibbonExtrude=false, PointDamping=0, exact J4 leaf tip
+            var (earRootCloth, earSkelCloth) = BuildEarSkeleton();
+            Root.AddChild(earRootCloth);
+            var clothEar = MakeEarChain(SimulationKind.Cloth);
+            // Explicitly toggle root Simulate = true to verify pinScalpRoot invariant is never broken
+            clothEar.GetOrCreateJointOverride("c_ear_l_0").Simulate = true;
+            // Apply lateral gravity + low stiffness so an unclamped 1D ClothChain bends well past 12°
+            var freeSwingEar = clothEar.Clone();
+            freeSwingEar.StiffnessRoot = 0.08f;
+            freeSwingEar.StiffnessTip = 0.02f;
+            freeSwingEar.Gravity = 2.0f;
+            freeSwingEar.StrayRadiusInches = -1f;
+            freeSwingEar.AngleLimitDeg = 5.0f; // Must NOT clamp 1D ClothChain!
+            freeSwingEar.EnableRibbonExtrude = false;
+
+            var prevClothParam = PhysicsParamResolver.ResolvePreviewBone(clothEar, 1.0f, null, 4);
+            Check(prevClothParam.PointDamping == 0.0f,
+                $"ClothChain ResolvePreviewBone sets PointDamping=0.000 matching CSDK13 (got {prevClothParam.PointDamping:F4})");
+
+            var (resolvedDir, resolvedLen) = PhysicsParamResolver.ResolveLeafTipHeroSpace(
+                clothEar, 4, j3, j2, headOrig, SimulationKind.Cloth);
+            Check(MathF.Abs(resolvedLen - 0.294f) < 0.002f && resolvedDir.Dot(seg34Dir) > 0.999f,
+                $"ResolveLeafTipHeroSpace honors exact sculpted J4 tip (len={resolvedLen:F3}m == 0.294m, dot={resolvedDir.Dot(seg34Dir):F4})");
+
+            var drvCloth = CustomJiggleBoneDriver.GetOrAttach(earRootCloth, earSkelCloth);
+            drvCloth.RegisterChains("ears_cloth", new[] { freeSwingEar });
+            for (int f = 0; f < 90; f++) drvCloth.StepSimulation(1f / 60f);
+            float ear0SwingDeg = Mathf.RadToDeg(earSkelCloth.GetBonePoseRotation(earSkelCloth.FindBone("c_ear_l_0")).AngleTo(Quaternion.Identity));
+            Check(ear0SwingDeg > 18.0f,
+                $"1D Synthetic ClothChain (EnableRibbonExtrude=false, AngleLimit=5°) swings freely past old phantom 8.64°/12° clamp (got {ear0SwingDeg:F1} deg)");
+
+            // Verify 3D child joint writeback on ClothChain under oversized head collider pushout
+            drvCloth.RegisterCollisionCapsules(new[]
+            {
+                new BodyCollisionCapsuleDef
+                {
+                    BoneName = "head",
+                    Enabled = true,
+                    Point0Local = new Vector3(0f, 0f, 0f),
+                    Point1Local = new Vector3(0f, 0.20f, 0f),
+                    Radius0Meters = 0.22f,
+                    Radius1Meters = 0.22f
+                }
+            });
+            for (int f = 0; f < 20; f++) drvCloth.StepSimulation(1f / 60f);
+            int bEar1 = earSkelCloth.FindBone("c_ear_l_1");
+            Vector3 ear1PoseOrigin = earSkelCloth.GetBonePosePosition(bEar1);
+            Check(ear1PoseOrigin.IsFinite(), "ClothChain child joint 3D writeback remains finite under head collision");
+
+            // 4. Multi-bone Jiggle (Ears / Stiff Appendage) preview stability & cone limit
+            var (earRootJig, earSkelJig) = BuildEarSkeleton();
+            Root.AddChild(earRootJig);
+            var jigEar = MakeEarChain(SimulationKind.Jiggle);
+            PhysicsPresetCatalog.ApplyPresetToChain(jigEar, PhysicsPresetCatalog.EarsStiffAppendageId, resetMacros: true);
+            var drvJig = CustomJiggleBoneDriver.GetOrAttach(earRootJig, earSkelJig);
+            drvJig.RegisterChains("ears_jiggle", new[] { jigEar });
+            for (int f = 0; f < 30; f++) drvJig.StepSimulation(1f / 60f);
+            float jigRestDeg = Mathf.RadToDeg(earSkelJig.GetBonePoseRotation(earSkelJig.FindBone("c_ear_l_3")).AngleTo(Quaternion.Identity));
+            Check(jigRestDeg < 0.05f,
+                $"EarsStiffAppendageId (Jiggle, 0g) holds exact rest pose with zero sag (got {jigRestDeg:F3} deg)");
+
+            // Shake hero horizontally at 20 m/s to confirm multi-bone Jiggle cascades bounce while honoring AngleLimitDeg
+            drvJig.SetVirtualHeroVelocity(new Vector3(20f, 0f, 0f), active: true);
+            float maxJigBounceDeg = 0f;
+            float maxPerBoneAngleDeg = 0f;
+            for (int f = 0; f < 25; f++)
+            {
+                drvJig.StepSimulation(1f / 60f);
+                for (int k = 0; k < 4; k++)
+                {
+                    float a = Mathf.RadToDeg(earSkelJig.GetBonePoseRotation(earSkelJig.FindBone($"c_ear_l_{k}")).AngleTo(Quaternion.Identity));
+                    if (a > maxPerBoneAngleDeg) maxPerBoneAngleDeg = a;
+                }
+                if (maxPerBoneAngleDeg > maxJigBounceDeg) maxJigBounceDeg = maxPerBoneAngleDeg;
+            }
+            drvJig.SetVirtualHeroVelocity(Vector3.Zero, active: false);
+            Check(maxJigBounceDeg > 2.0f && maxPerBoneAngleDeg <= 22.0f,
+                $"EarsStiffAppendageId multi-bone Jiggle bounces smoothly within per-bone cone limit (max={maxPerBoneAngleDeg:F1} deg)");
+
+            // 5. CSDK13 live compilation parity for BOTH ClothChain and Jiggle modes on the exact bent ear chain
+            string csdkRc = @"D:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe";
+            if (File.Exists(csdkRc))
+            {
+                var ic = System.Globalization.CultureInfo.InvariantCulture;
+                Vector3 pelSrc = CustomModelExporter.GodotToSourcePosition(new Vector3(0f, 1.0f, 0f));
+                Vector3 sp3Src = CustomModelExporter.GodotToSourcePosition(new Vector3(0f, 1.36f, 0f)) - pelSrc;
+                Vector3 hdSrc = CustomModelExporter.GodotToSourcePosition(headOrig) - CustomModelExporter.GodotToSourcePosition(new Vector3(0f, 1.36f, 0f));
+                string vmdlTpl =
+                    "<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:modeldoc39:version{1ceecb0d-4093-4729-ab18-b76886c64cde} -->\r\n" +
+                    "{\r\n\trootNode = \r\n\t{\r\n\t\t_class = \"RootNode\"\r\n\t\tchildren = \r\n\t\t[\r\n" +
+                    "\t\t\t{\r\n\t\t\t\t_class = \"Skeleton\"\r\n\t\t\t\tchildren = \r\n\t\t\t\t[\r\n" +
+                    "\t\t\t\t\t{\r\n\t\t\t\t\t\t_class = \"Bone\"\r\n\t\t\t\t\t\tname = \"root_motion\"\r\n\t\t\t\t\t\torigin = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\tangles = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\tchildren = \r\n\t\t\t\t\t\t[\r\n" +
+                    "\t\t\t\t\t\t\t{\r\n\t\t\t\t\t\t\t\t_class = \"Bone\"\r\n\t\t\t\t\t\t\t\tname = \"pelvis\"\r\n" +
+                    string.Format(ic, "\t\t\t\t\t\t\t\torigin = [ {0:F4}, {1:F4}, {2:F4} ]\r\n", pelSrc.X, pelSrc.Y, pelSrc.Z) +
+                    "\t\t\t\t\t\t\t\tangles = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\t\t\tchildren = \r\n\t\t\t\t\t\t\t\t[\r\n" +
+                    "\t\t\t\t\t\t\t\t\t{\r\n\t\t\t\t\t\t\t\t\t\t_class = \"Bone\"\r\n\t\t\t\t\t\t\t\t\t\tname = \"spine_3\"\r\n" +
+                    string.Format(ic, "\t\t\t\t\t\t\t\t\t\torigin = [ {0:F4}, {1:F4}, {2:F4} ]\r\n", sp3Src.X, sp3Src.Y, sp3Src.Z) +
+                    "\t\t\t\t\t\t\t\t\t\tangles = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\t\t\t\t\tchildren = \r\n\t\t\t\t\t\t\t\t\t\t[\r\n" +
+                    "\t\t\t\t\t\t\t\t\t\t\t{\r\n\t\t\t\t\t\t\t\t\t\t\t\t_class = \"Bone\"\r\n\t\t\t\t\t\t\t\t\t\t\t\tname = \"head\"\r\n" +
+                    string.Format(ic, "\t\t\t\t\t\t\t\t\t\t\t\torigin = [ {0:F4}, {1:F4}, {2:F4} ]\r\n", hdSrc.X, hdSrc.Y, hdSrc.Z) +
+                    "\t\t\t\t\t\t\t\t\t\t\t\tangles = [ 0.0, 0.0, 0.0 ]\r\n\t\t\t\t\t\t\t\t\t\t\t},\r\n" +
+                    "\t\t\t\t\t\t\t\t\t\t]\r\n\t\t\t\t\t\t\t\t\t},\r\n" +
+                    "\t\t\t\t\t\t\t\t]\r\n\t\t\t\t\t\t\t},\r\n" +
+                    "\t\t\t\t\t\t]\r\n\t\t\t\t\t},\r\n" +
+                    "\t\t\t\t]\r\n\t\t\t},\r\n\t\t]\r\n\t}\r\n}\r\n";
+
+                // 5a. Compile ClothChain ear (with TwistRelax=0.0 & explicit root Simulate=true)
+                string tmpClothSrc = @"D:\Reduced_CSDK_13\content\citadel_addons\_dp_verify_syn_ear_cloth\models\test_ear_cloth";
+                string tmpClothDst = @"D:\Reduced_CSDK_13\game\citadel_addons\_dp_verify_syn_ear_cloth\models\test_ear_cloth";
+                try
+                {
+                    Directory.CreateDirectory(tmpClothSrc);
+                    earSkelCloth.ResetBonePoses();
+                    var clothBundle = CustomModelExporter.BuildExportBundle(
+                        new List<MeshInstance3D>(), earSkelCloth, "magician", preservedChains: new[] { clothEar });
+                    int b0 = earSkelCloth.FindBone("c_ear_l_0");
+                    int b3 = earSkelCloth.FindBone("c_ear_l_3");
+                    clothBundle.Submeshes.Add(new CustomModelExporter.CustomModelExportBundle.SubmeshData
+                    {
+                        SubmeshName = "ear_mesh",
+                        MaterialName = "mat",
+                        Vertices = new[] { j0, j2, j4 },
+                        Normals = new[] { Vector3.Back, Vector3.Back, Vector3.Back },
+                        UVs = new[] { Vector2.Zero, Vector2.Right, Vector2.One },
+                        Indices = new[] { 0, 1, 2 },
+                        BoneIndices = new[] { b0, 0, 0, 0, b3, 0, 0, 0, b3, 0, 0, 0 },
+                        BoneWeights = new[] { 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f }
+                    });
+                    string vmdlCloth = CustomModelExporter.GeneratePatchedVmdl(
+                        vmdlTpl, clothBundle, "models/test_ear_cloth", "materials/test_ear_cloth",
+                        new List<(string, string)> { ("body", "models/test_ear_cloth/body.smd") },
+                        new List<string> { "mat" }, new HashSet<string>(), includeAnimGraph2Nodes: false);
+                    Check(vmdlCloth.Contains("lock_translation = true") && vmdlCloth.Contains("twist_relax = 0.05"),
+                        "ClothChain VMDL enforces lock_translation=true (despite root Simulate=true) and twist_relax >= 0.05");
+
+                    var clothBones = CustomModelExporter.ParseSkeletonBonesFromVmdlText(vmdlCloth);
+                    CustomModelExporter.WriteSourceSpaceSmd(Path.Combine(tmpClothSrc, "body.smd"), clothBundle, clothBundle.Submeshes, clothBones);
+                    CustomModelExporter.WriteRestBindAnimationSmd(Path.Combine(tmpClothSrc, "magician_anim_bind.smd"), clothBundle, clothBones);
+                    string vmdlClothPath = Path.Combine(tmpClothSrc, "magician.vmdl");
+                    File.WriteAllText(vmdlClothPath, vmdlCloth);
+
+                    var procC = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = csdkRc,
+                        Arguments = $"-i \"{vmdlClothPath}\"",
+                        WorkingDirectory = Path.GetDirectoryName(csdkRc),
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false
+                    });
+                    string rcClothOut = procC.StandardOutput.ReadToEnd() + "\n" + procC.StandardError.ReadToEnd();
+                    procC.WaitForExit();
+                    string vmdlClothC = Path.Combine(tmpClothDst, "magician.vmdl_c");
+                    bool okC = procC.ExitCode == 0 && File.Exists(vmdlClothC);
+                    if (!okC) GD.PrintErr($"[CSDK13 EAR CLOTH FAIL]\n{rcClothOut}");
+
+                    static System.Numerics.Matrix4x4 GetCompiledWorldBindPose(ValveResourceFormat.ResourceTypes.ModelAnimation.Skeleton skel, int idx)
+                    {
+                        var mat = skel.Bones[idx].BindPose;
+                        var p = skel.Bones[idx].Parent;
+                        while (p != null)
+                        {
+                            mat = mat * p.BindPose;
+                            p = p.Parent;
+                        }
+                        return mat;
+                    }
+
+                    int twists = 0, hinges = 0;
+                    bool hasEndBoneAtJ4 = false;
+                    string endDiag = "endIdx=-1";
+                    if (okC)
+                    {
+                        using var resC = new ValveResourceFormat.Resource { FileName = vmdlClothC };
+                        resC.Read(vmdlClothC);
+                        var mdlC = resC.DataBlock as Model;
+                        var feC = mdlC?.GetEmbeddedPhys()?.FeModel;
+                        twists = feC?.Twists?.Length ?? 0;
+                        hinges = feC?.HingeLimits?.Length ?? 0;
+                        int endIdx = mdlC != null ? Array.FindIndex(mdlC.Skeleton.Bones, b => b.Name.Equals("c_ear_l_3_end", StringComparison.OrdinalIgnoreCase)) : -1;
+                        if (endIdx >= 0)
+                        {
+                            var bp = GetCompiledWorldBindPose(mdlC.Skeleton, endIdx);
+                            var compiledEnd = new Vector3(bp.M41, bp.M42, bp.M43);
+                            var expectedEnd = CustomModelExporter.GodotToSourcePosition(j4);
+                            float errIn = compiledEnd.DistanceTo(expectedEnd);
+                            hasEndBoneAtJ4 = errIn < 0.05f;
+                            endDiag = $"compiled={compiledEnd} expected={expectedEnd} errIn={errIn:F3}";
+                        }
+                    }
+                    Check(okC && twists > 0 && hinges == 0 && hasEndBoneAtJ4,
+                        $"CSDK13 compiled synthetic ClothChain ear with Twists={twists} (>0), Hinges={hinges} (==0), c_ear_l_3_end at exact J4 ({hasEndBoneAtJ4}; {endDiag})");
+                }
+                finally
+                {
+                    try { Directory.Delete(@"D:\Reduced_CSDK_13\content\citadel_addons\_dp_verify_syn_ear_cloth", true); } catch { }
+                    try { Directory.Delete(@"D:\Reduced_CSDK_13\game\citadel_addons\_dp_verify_syn_ear_cloth", true); } catch { }
+                }
+
+                // 5b. Compile Jiggle (EarsStiffAppendageId) ear and verify leaf c_ear_l_3 +X aims directly at J4
+                string tmpJigSrc = @"D:\Reduced_CSDK_13\content\citadel_addons\_dp_verify_syn_ear_jiggle\models\test_ear_jiggle";
+                string tmpJigDst = @"D:\Reduced_CSDK_13\game\citadel_addons\_dp_verify_syn_ear_jiggle\models\test_ear_jiggle";
+                try
+                {
+                    Directory.CreateDirectory(tmpJigSrc);
+                    earSkelJig.ResetBonePoses();
+                    var jigBundle = CustomModelExporter.BuildExportBundle(
+                        new List<MeshInstance3D>(), earSkelJig, "magician", preservedChains: new[] { jigEar });
+                    int b0 = earSkelJig.FindBone("c_ear_l_0");
+                    int b3 = earSkelJig.FindBone("c_ear_l_3");
+                    jigBundle.Submeshes.Add(new CustomModelExporter.CustomModelExportBundle.SubmeshData
+                    {
+                        SubmeshName = "ear_mesh",
+                        MaterialName = "mat",
+                        Vertices = new[] { j0, j2, j4 },
+                        Normals = new[] { Vector3.Back, Vector3.Back, Vector3.Back },
+                        UVs = new[] { Vector2.Zero, Vector2.Right, Vector2.One },
+                        Indices = new[] { 0, 1, 2 },
+                        BoneIndices = new[] { b0, 0, 0, 0, b3, 0, 0, 0, b3, 0, 0, 0 },
+                        BoneWeights = new[] { 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f }
+                    });
+                    string vmdlJig = CustomModelExporter.GeneratePatchedVmdl(
+                        vmdlTpl, jigBundle, "models/test_ear_jiggle", "materials/test_ear_jiggle",
+                        new List<(string, string)> { ("body", "models/test_ear_jiggle/body.smd") },
+                        new List<string> { "mat" }, new HashSet<string>(), includeAnimGraph2Nodes: false);
+                    var jigBones = CustomModelExporter.ParseSkeletonBonesFromVmdlText(vmdlJig);
+                    CustomModelExporter.WriteSourceSpaceSmd(Path.Combine(tmpJigSrc, "body.smd"), jigBundle, jigBundle.Submeshes, jigBones);
+                    CustomModelExporter.WriteRestBindAnimationSmd(Path.Combine(tmpJigSrc, "magician_anim_bind.smd"), jigBundle, jigBones);
+                    string vmdlJigPath = Path.Combine(tmpJigSrc, "magician.vmdl");
+                    File.WriteAllText(vmdlJigPath, vmdlJig);
+
+                    var procJ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                    {
+                        FileName = csdkRc,
+                        Arguments = $"-i \"{vmdlJigPath}\"",
+                        WorkingDirectory = Path.GetDirectoryName(csdkRc),
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        UseShellExecute = false
+                    });
+                    string rcJigOut = procJ.StandardOutput.ReadToEnd() + "\n" + procJ.StandardError.ReadToEnd();
+                    procJ.WaitForExit();
+                    string vmdlJigC = Path.Combine(tmpJigDst, "magician.vmdl_c");
+                    bool okJ = procJ.ExitCode == 0 && File.Exists(vmdlJigC);
+                    if (!okJ) GD.PrintErr($"[CSDK13 EAR JIGGLE FAIL]\n{rcJigOut}");
+
+                    int compiledJiggles = 0;
+                    float leafAimDot = -1f;
+                    string jigDiag = "";
+                    if (okJ)
+                    {
+                        using var resJ = new ValveResourceFormat.Resource { FileName = vmdlJigC };
+                        resJ.Read(vmdlJigC);
+                        var mdlJ = resJ.DataBlock as Model;
+                        var feJ = mdlJ?.GetEmbeddedPhys()?.FeModel;
+                        compiledJiggles = feJ?.JiggleBones?.Length ?? 0;
+                        int leafIdx = mdlJ != null ? Array.FindIndex(mdlJ.Skeleton.Bones, b => b.Name.Equals("c_ear_l_3", StringComparison.OrdinalIgnoreCase)) : -1;
+                        if (leafIdx >= 0)
+                        {
+                            var wm = mdlJ.Skeleton.Bones[leafIdx].BindPose;
+                            var p = mdlJ.Skeleton.Bones[leafIdx].Parent;
+                            while (p != null) { wm = wm * p.BindPose; p = p.Parent; }
+                            var actualX = System.Numerics.Vector3.Normalize(new System.Numerics.Vector3(wm.M11, wm.M12, wm.M13));
+                            Vector3 expSrc = CustomModelExporter.GodotToSourcePosition(seg34Dir).Normalized();
+                            leafAimDot = System.Numerics.Vector3.Dot(actualX, new System.Numerics.Vector3(expSrc.X, expSrc.Y, expSrc.Z));
+                            jigDiag = $"actualX={actualX} exp={expSrc}";
+                        }
+                    }
+                    Check(okJ && compiledJiggles == 4 && leafAimDot > 0.99f,
+                        $"CSDK13 compiled 4 JiggleBones for bent ear with c_ear_l_3 +X aimed at exact J4 (count={compiledJiggles}, dot={leafAimDot:F4}; {jigDiag})");
+                }
+                finally
+                {
+                    try { Directory.Delete(@"D:\Reduced_CSDK_13\content\citadel_addons\_dp_verify_syn_ear_jiggle", true); } catch { }
+                    try { Directory.Delete(@"D:\Reduced_CSDK_13\game\citadel_addons\_dp_verify_syn_ear_jiggle", true); } catch { }
+                }
+            }
+
+            earRootCloth.QueueFree();
+            earRootJig.QueueFree();
         }
     }
 }

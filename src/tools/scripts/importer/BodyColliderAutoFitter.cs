@@ -366,21 +366,23 @@ namespace DeadlockPlayground.Importer
             return result;
         }
 
-        private static void ApplyClothBindPoseClearance(
+        public static void ApplyClothBindPoseClearance(
             Skeleton3D skeleton,
             List<BodyCollisionCapsuleDef> capsules,
             IReadOnlyList<BoneChainDef> physicsChains)
         {
-            const float InchesToMeters = 0.0254f;
+            const float InchesToMeters = PhysicsParamResolver.InchesToMeters;
             var dynamicNodes = new List<(Vector3 PosHero, float NodeColRMeters, string AnchorBone)>();
             bool hasClosedSkirtPlanarizeWrap = false;
 
             foreach (var ch in physicsChains)
             {
-                if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain ||
-                    ch.Simulation == SimulationKind.Jiggle)
+                if (ch == null || ch.Policy != ChainPolicy.PreservePhysicsChain)
                     continue;
-                if (ch.Simulation == SimulationKind.ProxyCloth && !ch.OpenSheet)
+                var effSim = PhysicsParamResolver.ResolveEffectiveSimulationKind(ch);
+                if (effSim == SimulationKind.Jiggle)
+                    continue;
+                if (effSim == SimulationKind.ProxyCloth && !ch.OpenSheet)
                 {
                     string anc = ch.AnchorHeroBone ?? "";
                     bool isHeadAnc = anc.Equals("head", StringComparison.OrdinalIgnoreCase) ||
@@ -393,12 +395,28 @@ namespace DeadlockPlayground.Importer
                     : ch.SourceBoneNames;
                 if (names == null || names.Count == 0) continue;
 
-                float tipColM = MathF.Max(0.006f, ch.CollisionRadiusTipInches * InchesToMeters);
                 int count = names.Count;
                 // Both Valve-style ClothChain (pinned scalp bone[0]) and ProxyCloth (pinned waistband/collar bone[0])
                 // pin bone 0 and simulate bone 1..end plus a tip row past the leaf bone.
-                int startJ = count > 1 ? 1 : 0;
-                int dynTotal = Math.Max(1, count - startJ + 1);
+                // Check if user explicitly locked root rigid (pins bone[0] rigid and bone[1] free-rot static on >=3 bones).
+                string rootSrcName = (ch.SourceBoneNames != null && ch.SourceBoneNames.Count > 0) ? ch.SourceBoneNames[0] : names[0];
+                var rootOv = ch.FindJointOverride(names[0], rootSrcName);
+                bool userLockedRootRigid = count >= 2 && rootOv?.Simulate == false;
+                int startJ = count > 1 ? (userLockedRootRigid && count >= 3 ? 2 : 1) : 0;
+
+                // Count simulating joints identically to PhysicsParamResolver / CustomJiggleBoneDriver / CustomModelExporter
+                int dynTotal = 1; // +1 for synthesized leaf tip node
+                for (int j = startJ; j < count; j++)
+                {
+                    string bn = names[j];
+                    if (string.IsNullOrWhiteSpace(bn)) continue;
+                    string srcBn = (ch.SourceBoneNames != null && j < ch.SourceBoneNames.Count) ? ch.SourceBoneNames[j] : null;
+                    var jOv = ch.FindJointOverride(bn, srcBn);
+                    if (jOv != null && jOv.Simulate.HasValue && !jOv.Simulate.Value) continue;
+                    if (FindBoneCaseInsensitive(skeleton, bn) >= 0) dynTotal++;
+                }
+
+                int dynCursor = 0;
                 int prevBIdx = -1;
                 int lastBIdx = -1;
                 for (int j = startJ; j < count; j++)
@@ -412,10 +430,10 @@ namespace DeadlockPlayground.Importer
                     int bIdx = FindBoneCaseInsensitive(skeleton, bn);
                     if (bIdx < 0) continue;
 
-                    float frac = (float)(j - startJ + 1) / dynTotal;
-                    float colM = (jOv != null && jOv.CollisionRadiusInches.HasValue)
-                        ? MathF.Max(0.005f, jOv.CollisionRadiusInches.Value * InchesToMeters)
-                        : Mathf.Lerp(MathF.Min(0.011f, tipColM * 0.45f), tipColM, frac);
+                    float frac = (dynCursor + 1) / (float)Math.Max(1, dynTotal);
+                    dynCursor++;
+                    float colIn = PhysicsParamResolver.ResolveClothNode(ch, frac, isPinned: false, jOv).CollisionRadiusInches;
+                    float colM = MathF.Max(0.005f, colIn * InchesToMeters);
 
                     Vector3 posHero = skeleton.GetBoneGlobalRest(bIdx).Origin;
                     if (j > 0 || count == 1)
@@ -423,21 +441,26 @@ namespace DeadlockPlayground.Importer
                     prevBIdx = lastBIdx;
                     lastBIdx = bIdx;
                 }
-                // Include the synthetic hem/leaf tip position for BOTH ClothChain and ProxyCloth so clearance matches export & preview 1:1.
+                if (lastBIdx < 0 && count > 0)
+                {
+                    lastBIdx = FindBoneCaseInsensitive(skeleton, names[count - 1]);
+                }
+                // Include the exact leaf tip position (using SyntheticJointPositionsHeroSpace[^1] when present)
+                // so clearance matches CustomJiggleBoneDriver and CustomModelExporter 1:1.
                 if (lastBIdx >= 0)
                 {
                     Vector3 leafPos = skeleton.GetBoneGlobalRest(lastBIdx).Origin;
-                    int refPrevIdx = prevBIdx >= 0 ? prevBIdx : (count >= 2 ? FindBoneCaseInsensitive(skeleton, names[count - 2]) : skeleton.GetBoneParent(lastBIdx));
-                    if (refPrevIdx >= 0)
-                    {
-                        Vector3 seg = leafPos - skeleton.GetBoneGlobalRest(refPrevIdx).Origin;
-                        float segLen = seg.Length();
-                        if (segLen > 1e-4f)
-                        {
-                            float tipLen = Mathf.Clamp(segLen * 0.85f, 0.035f, 0.12f);
-                            dynamicNodes.Add((leafPos + (seg / segLen) * tipLen, tipColM, ch.AnchorHeroBone ?? ""));
-                        }
-                    }
+                    int refPrevIdx = prevBIdx >= 0 ? prevBIdx : (count >= 2 ? FindBoneCaseInsensitive(skeleton, names[count - 2]) : -1);
+                    int ancIdx = !string.IsNullOrWhiteSpace(ch.AnchorHeroBone)
+                        ? FindBoneCaseInsensitive(skeleton, ch.AnchorHeroBone)
+                        : skeleton.GetBoneParent(lastBIdx);
+                    Vector3? prevPos = refPrevIdx >= 0 ? skeleton.GetBoneGlobalRest(refPrevIdx).Origin : (Vector3?)null;
+                    Vector3? ancPos = ancIdx >= 0 ? skeleton.GetBoneGlobalRest(ancIdx).Origin : (Vector3?)null;
+                    var (tipDir, tipLen) = PhysicsParamResolver.ResolveLeafTipHeroSpace(
+                        ch, count, leafPos, prevPos, ancPos, effSim);
+                    float tipColIn = PhysicsParamResolver.ResolveClothNode(ch, 1.0f, isPinned: false, null).CollisionRadiusInches;
+                    float tipColM = MathF.Max(0.005f, tipColIn * InchesToMeters);
+                    dynamicNodes.Add((leafPos + tipDir * tipLen, tipColM, ch.AnchorHeroBone ?? ""));
                 }
             }
 

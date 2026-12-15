@@ -36,6 +36,14 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("display_name")]
         public string DisplayName { get; set; } = "";
 
+        /// <summary>"Hero" (default) or "EnvironmentProp" for world/gameplay prop targets.</summary>
+        [JsonPropertyName("target_kind")]
+        public string TargetKind { get; set; } = "Hero";
+
+        /// <summary>Authoritative VPK .vmdl_c path when TargetKind == "EnvironmentProp" (optional for Heroes).</summary>
+        [JsonPropertyName("target_vmdl_path")]
+        public string TargetVmdlPath { get; set; } = "";
+
         [JsonPropertyName("source_addon_vpk_path")]
         public string SourceAddonVpkPath { get; set; } = "";
 
@@ -468,6 +476,9 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("custom_reference_pose_positions")]
         public Dictionary<string, float[]> CustomReferencePosePositions { get; set; } = new();
 
+        [JsonPropertyName("breakable_shatter")]
+        public WorkspaceBreakableShatterEntry BreakableShatter { get; set; } = null;
+
         public static WorkspaceCustomModelEntry FromRiggingOptions(
             string relativeModelPath,
             string originalFileName,
@@ -853,6 +864,10 @@ namespace DeadlockPlayground.Workspace
                         DeltasXyz = deltaArr
                     };
                 }
+            }
+            if (o.BreakableShatter != null)
+            {
+                entry.BreakableShatter = WorkspaceBreakableShatterEntry.FromConfig(o.BreakableShatter);
             }
             return entry;
         }
@@ -1288,7 +1303,100 @@ namespace DeadlockPlayground.Workspace
                     if (kv.Value != null && kv.Value.Length == 3)
                         o.FingerLandmarks[kv.Key] = new Vector3(kv.Value[0], kv.Value[1], kv.Value[2]);
             }
+            if (BreakableShatter != null)
+            {
+                o.BreakableShatter = BreakableShatter.ToConfig();
+            }
             return o;
+        }
+    }
+
+    public class WorkspaceBreakableShatterEntry
+    {
+        [JsonPropertyName("enabled")] public bool Enabled { get; set; } = true;
+        [JsonPropertyName("pattern")] public int Pattern { get; set; } = 0;
+        [JsonPropertyName("random_seed")] public int RandomSeed { get; set; } = 1337;
+        [JsonPropertyName("jitter")] public float Jitter { get; set; } = 0.35f;
+        [JsonPropertyName("clean_plane_clip")] public bool CleanPlaneClip { get; set; } = true;
+        [JsonPropertyName("cap_cut_faces")] public bool CapCutFaces { get; set; } = true;
+        [JsonPropertyName("custom_seed_positions")] public List<float[]> CustomSeedPositions { get; set; } = new();
+        [JsonPropertyName("island_piece_overrides")] public Dictionary<string, int> IslandPieceOverrides { get; set; } = new();
+        [JsonPropertyName("custom_piece_model_paths")] public Dictionary<int, string> CustomPieceModelPaths { get; set; } = new();
+        [JsonPropertyName("hidden_piece_indices")] public List<int> HiddenPieceIndices { get; set; } = new();
+
+        public static WorkspaceBreakableShatterEntry FromConfig(DeadlockPlayground.Importer.BreakableShatterConfig cfg)
+        {
+            if (cfg == null) return null;
+            return new WorkspaceBreakableShatterEntry
+            {
+                Enabled = cfg.Enabled,
+                Pattern = (int)cfg.Pattern,
+                RandomSeed = cfg.RandomSeed,
+                Jitter = cfg.Jitter,
+                CleanPlaneClip = cfg.CleanPlaneClip,
+                CapCutFaces = cfg.CapCutFaces,
+                CustomSeedPositions = cfg.CustomSeedPositions != null
+                    ? cfg.CustomSeedPositions.Select(v => new[] { v.X, v.Y, v.Z }).ToList()
+                    : new List<float[]>(),
+                IslandPieceOverrides = cfg.IslandPieceOverrides != null
+                    ? new Dictionary<string, int>(cfg.IslandPieceOverrides, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase),
+                CustomPieceModelPaths = cfg.CustomPieceModelPaths != null
+                    ? new Dictionary<int, string>(cfg.CustomPieceModelPaths)
+                    : new Dictionary<int, string>(),
+                HiddenPieceIndices = cfg.HiddenPieceIndices != null
+                    ? cfg.HiddenPieceIndices.OrderBy(x => x).ToList()
+                    : new List<int>()
+            };
+        }
+
+        public DeadlockPlayground.Importer.BreakableShatterConfig ToConfig()
+        {
+            var cfg = new DeadlockPlayground.Importer.BreakableShatterConfig
+            {
+                Enabled = Enabled,
+                Pattern = Enum.IsDefined(typeof(DeadlockPlayground.Importer.BreakableShatterPattern), Pattern)
+                    ? (DeadlockPlayground.Importer.BreakableShatterPattern)Pattern
+                    : DeadlockPlayground.Importer.BreakableShatterPattern.Voronoi,
+                RandomSeed = RandomSeed,
+                Jitter = Mathf.Clamp(Jitter, 0f, 1f),
+                CleanPlaneClip = CleanPlaneClip,
+                CapCutFaces = CapCutFaces
+            };
+            if (CustomSeedPositions != null)
+            {
+                foreach (var arr in CustomSeedPositions)
+                    if (arr is { Length: >= 3 })
+                        cfg.CustomSeedPositions.Add(new Vector3(arr[0], arr[1], arr[2]));
+            }
+            if (IslandPieceOverrides != null)
+            {
+                foreach (var kv in IslandPieceOverrides)
+                    if (!string.IsNullOrWhiteSpace(kv.Key))
+                        cfg.IslandPieceOverrides[kv.Key] = kv.Value;
+            }
+            if (CustomPieceModelPaths != null)
+            {
+                string sessDir = ModWorkspaceSession.Instance?.SessionDir;
+                foreach (var kv in CustomPieceModelPaths)
+                {
+                    if (string.IsNullOrWhiteSpace(kv.Value)) continue;
+                    string resolved = kv.Value;
+                    if (!Path.IsPathRooted(resolved) && !string.IsNullOrEmpty(sessDir))
+                    {
+                        string candidate = Path.Combine(sessDir, resolved.Replace('/', Path.DirectorySeparatorChar));
+                        if (File.Exists(candidate))
+                            resolved = candidate;
+                    }
+                    cfg.CustomPieceModelPaths[kv.Key] = resolved;
+                }
+            }
+            if (HiddenPieceIndices != null)
+            {
+                foreach (int idx in HiddenPieceIndices)
+                    cfg.HiddenPieceIndices.Add(idx);
+            }
+            return cfg;
         }
     }
 
@@ -2055,6 +2163,7 @@ namespace DeadlockPlayground.Workspace
                     };
                     Manifest.Heroes[heroId] = heroEntry;
                 }
+                PopulateEnvironmentTargetMetadata(heroEntry, ownerAssetPath);
 
                 // Ensure asset entry
                 string assetVpkPath = !string.IsNullOrEmpty(ownerAssetPath) ? ownerAssetPath : materialPath;
@@ -2131,6 +2240,7 @@ namespace DeadlockPlayground.Workspace
                     };
                     Manifest.Heroes[heroId] = heroEntry;
                 }
+                PopulateEnvironmentTargetMetadata(heroEntry, ownerAssetPath);
 
                 // Ensure asset entry
                 string assetVpkPath = !string.IsNullOrEmpty(ownerAssetPath) ? ownerAssetPath : materialPath;
@@ -3239,6 +3349,22 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
             return true;
         }
 
+        public static void PopulateEnvironmentTargetMetadata(WorkspaceHeroEntry entry, string explicitVmdlPath = null)
+        {
+            if (entry == null || string.IsNullOrWhiteSpace(entry.HeroId)) return;
+            if (DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentKey(entry.HeroId) ||
+                (!string.IsNullOrWhiteSpace(explicitVmdlPath) && DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.IsEnvironmentVmdlPath(explicitVmdlPath)))
+            {
+                entry.TargetKind = "EnvironmentProp";
+                if (string.IsNullOrWhiteSpace(entry.TargetVmdlPath))
+                {
+                    entry.TargetVmdlPath = !string.IsNullOrWhiteSpace(explicitVmdlPath)
+                        ? DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.NormalizeVmdlPath(explicitVmdlPath)
+                        : DeadlockPlayground.Catalog.DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(entry.HeroId);
+                }
+            }
+        }
+
         public void StageCustomModel(
             string heroId,
             string heroDisplayName,
@@ -3280,10 +3406,44 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                         HeroId = heroId,
                         DisplayName = !string.IsNullOrEmpty(heroDisplayName) ? heroDisplayName : heroId
                     };
+                    PopulateEnvironmentTargetMetadata(heroEntry);
                     Manifest.Heroes[heroId] = heroEntry;
+                }
+                else
+                {
+                    PopulateEnvironmentTargetMetadata(heroEntry);
                 }
 
                 heroEntry.CustomModel = WorkspaceCustomModelEntry.FromRiggingOptions(relPath, cleanLeaf, options);
+                if (heroEntry.CustomModel.BreakableShatter?.CustomPieceModelPaths != null &&
+                    heroEntry.CustomModel.BreakableShatter.CustomPieceModelPaths.Count > 0)
+                {
+                    var stagedPieces = new Dictionary<int, string>();
+                    foreach (var (pIdx, srcPiecePath) in heroEntry.CustomModel.BreakableShatter.CustomPieceModelPaths)
+                    {
+                        if (string.IsNullOrWhiteSpace(srcPiecePath)) continue;
+                        if (!Path.IsPathRooted(srcPiecePath))
+                        {
+                            stagedPieces[pIdx] = srcPiecePath.Replace('\\', '/');
+                            continue;
+                        }
+                        if (File.Exists(srcPiecePath))
+                        {
+                            string pieceLeaf = $"{safeHero}_breakpiece_{pIdx}_{Path.GetFileName(srcPiecePath)}";
+                            string pieceDest = Path.Combine(CustomModelsDir, pieceLeaf);
+                            if (!string.Equals(Path.GetFullPath(srcPiecePath), Path.GetFullPath(pieceDest), StringComparison.OrdinalIgnoreCase))
+                            {
+                                File.Copy(srcPiecePath, pieceDest, overwrite: true);
+                            }
+                            stagedPieces[pIdx] = Path.Combine("custom_models", pieceLeaf).Replace('\\', '/');
+                        }
+                        else
+                        {
+                            stagedPieces[pIdx] = srcPiecePath;
+                        }
+                    }
+                    heroEntry.CustomModel.BreakableShatter.CustomPieceModelPaths = stagedPieces;
+                }
                 if (stagedOverrides != null && stagedOverrides.Count > 0)
                     heroEntry.CustomModel.CustomMaterialAlbedoOverrides = stagedOverrides;
                 heroEntry.CustomModel.SlotId = "";
@@ -3335,7 +3495,12 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                         HeroId = heroId,
                         DisplayName = !string.IsNullOrEmpty(heroDisplayName) ? heroDisplayName : heroId
                     };
+                    PopulateEnvironmentTargetMetadata(heroEntry);
                     Manifest.Heroes[heroId] = heroEntry;
+                }
+                else
+                {
+                    PopulateEnvironmentTargetMetadata(heroEntry);
                 }
 
                 heroEntry.Accessories ??= new List<WorkspaceAccessoryEntry>();
@@ -3798,6 +3963,12 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                     string sessionRootFull = Path.GetFullPath(SessionDir).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
                     foreach (string filePath in Directory.EnumerateFiles(sessionRootFull, "*", SearchOption.AllDirectories))
                     {
+                        string leafName = Path.GetFileName(filePath);
+                        if (string.Equals(leafName, "session.lock", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(leafName, "session.lock.tmp", StringComparison.OrdinalIgnoreCase))
+                        {
+                            continue;
+                        }
                         string relPath = Path.GetRelativePath(sessionRootFull, filePath).Replace('\\', '/');
                         var level = filePath.EndsWith(".vpk", StringComparison.OrdinalIgnoreCase)
                             ? CompressionLevel.NoCompression
@@ -3827,17 +3998,45 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                     return false;
                 }
 
-                // Limpiar caché en RAM y carpeta de sesión actual
+                // Limpiar caché en RAM y carpeta de sesión actual sin fallar por session.lock
                 _stagedImagesInMemory.Clear();
                 if (Directory.Exists(SessionDir))
                 {
-                    Directory.Delete(SessionDir, true);
+                    foreach (string subDir in Directory.EnumerateDirectories(SessionDir))
+                    {
+                        Directory.Delete(subDir, true);
+                    }
+                    foreach (string f in Directory.EnumerateFiles(SessionDir))
+                    {
+                        string leaf = Path.GetFileName(f);
+                        if (string.Equals(leaf, "session.lock", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(leaf, "session.lock.tmp", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        try { File.Delete(f); } catch { /* retry via overwrite */ }
+                    }
                 }
                 Directory.CreateDirectory(SessionDir);
 
                 if (File.Exists(sourceZipOrDirPath))
                 {
-                    ZipFile.ExtractToDirectory(sourceZipOrDirPath, SessionDir);
+                    using var archive = ZipFile.OpenRead(sourceZipOrDirPath);
+                    string sessionRootFull = Path.GetFullPath(SessionDir);
+                    foreach (var entry in archive.Entries)
+                    {
+                        if (string.IsNullOrEmpty(entry.Name)) continue; // directory entry
+                        if (string.Equals(entry.Name, "session.lock", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(entry.Name, "session.lock.tmp", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string destPath = Path.GetFullPath(Path.Combine(sessionRootFull, entry.FullName));
+                        if (!destPath.StartsWith(sessionRootFull, StringComparison.OrdinalIgnoreCase))
+                            continue; // zip-slip guard
+
+                        string destParent = Path.GetDirectoryName(destPath);
+                        if (!string.IsNullOrEmpty(destParent))
+                            Directory.CreateDirectory(destParent);
+                        entry.ExtractToFile(destPath, overwrite: true);
+                    }
                 }
                 else if (Directory.Exists(sourceZipOrDirPath))
                 {

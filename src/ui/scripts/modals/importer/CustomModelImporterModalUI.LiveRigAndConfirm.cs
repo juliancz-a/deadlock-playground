@@ -400,7 +400,8 @@ namespace DeadlockPlayground.UI
                     : null,
                 CustomSkinWeightOverrides = _customSkinOverrides.Count > 0
                     ? new Dictionary<string, CustomModelAutoRigger.SkinWeightOverride>(_customSkinOverrides, StringComparer.OrdinalIgnoreCase)
-                    : null
+                    : null,
+                BreakableShatter = GetBreakableShatterConfigForOptions()
             };
         }
 
@@ -704,6 +705,7 @@ namespace DeadlockPlayground.UI
                 RefreshBodyCollidersPanel();
                 _collidersDirty = true;
                 if (_showColliders) RedrawColliderWireframe();
+                NotifyBreakableLiveRigRebuilt();
                 UpdateFooterMemoryIndicator();
                 DeadlockPlayground.Core.SessionCrashGuard.ScheduleImporterDraftSave(
                     _heroCodename,

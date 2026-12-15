@@ -6376,17 +6376,27 @@ namespace DeadlockPlayground.Painter
             _hasPopulatedBaseAtlasBuffer = false;
         }
 
-        public void RebuildBaseAtlasBuffer(MaterialTextureChannel? channelOverride = null, MeshInstance3D meshOverride = null)
+        public void RebuildBaseAtlasBuffer(
+            MaterialTextureChannel? channelOverride = null,
+            MeshInstance3D meshOverride = null,
+            int widthOverride = 0,
+            int heightOverride = 0,
+            bool updateActiveContextAndGpu = true)
         {
-            // In the per-submesh atlas model the buffer only needs to represent the ACTIVE submesh.
+            // In the per-submesh atlas model the buffer only needs to represent the target submesh.
             var targetMesh = meshOverride ?? _targetMesh;
-            if (_activeAtlasManager == null || !GodotObject.IsInstanceValid(_activeAtlasManager)) return;
+            if (updateActiveContextAndGpu && (_activeAtlasManager == null || !GodotObject.IsInstanceValid(_activeAtlasManager))) return;
             if (targetMesh == null || !GodotObject.IsInstanceValid(targetMesh)) return;
 
             MaterialTextureChannel resolvedChannel = channelOverride ?? ActiveTextureChannel;
 
-            int atlasW = (int)_activeAtlasManager.Get("atlas_width");
-            int atlasH = (int)_activeAtlasManager.Get("atlas_height");
+            int atlasW = widthOverride;
+            int atlasH = heightOverride;
+            if ((atlasW <= 0 || atlasH <= 0) && _activeAtlasManager != null && GodotObject.IsInstanceValid(_activeAtlasManager))
+            {
+                atlasW = (int)_activeAtlasManager.Get("atlas_width");
+                atlasH = (int)_activeAtlasManager.Get("atlas_height");
+            }
             if (atlasW <= 0 || atlasH <= 0)
             {
                 atlasW = CanvasSize.X > 0 ? CanvasSize.X : 2048;
@@ -6515,6 +6525,12 @@ namespace DeadlockPlayground.Painter
             }
 
             _hasPopulatedBaseAtlasBuffer = true;
+            if (!updateActiveContextAndGpu)
+            {
+                // Rebuilding an inactive material's CPU base buffer for workspace flush / VPK export:
+                // never overwrite the currently active material's _currentContext or GPU base_texture_rid!
+                return;
+            }
             if (_pristineBaseAtlasBuffer == null || _pristineBaseAtlasBuffer.Length != bufferLen)
             {
                 _pristineBaseAtlasBuffer = (byte[])_baseAtlasBuffer.Clone();
@@ -7303,8 +7319,8 @@ namespace DeadlockPlayground.Painter
                         _baseAtlasBuffer = null;
                         _hasPopulatedBaseAtlasBuffer = false;
                         _activeMaterialKey = ctx.MaterialKey;
-                        RebuildBaseAtlasBuffer(MaterialTextureChannel.Color, _targetMesh);
-                        if (_hasPopulatedBaseAtlasBuffer && _baseAtlasBuffer != null)
+                        RebuildBaseAtlasBuffer(MaterialTextureChannel.Color, _targetMesh, widthOverride: cw, heightOverride: ch, updateActiveContextAndGpu: false);
+                        if (_hasPopulatedBaseAtlasBuffer && _baseAtlasBuffer != null && _baseAtlasBuffer.Length == cw * ch * 8)
                         {
                             ctx.BaseAtlasBuffer = _baseAtlasBuffer;
                         }
@@ -7546,7 +7562,8 @@ namespace DeadlockPlayground.Painter
             // En personajes empezamos con la textura base; en partículas empezamos transparente para permitir borrar con Eraser
             if (!IsStandaloneTextureMode && (_baseAtlasBuffer == null || _baseAtlasBuffer.Length != bufferLen))
             {
-                RebuildBaseAtlasBuffer();
+                bool matchesActive = width == CanvasSize.X && height == CanvasSize.Y;
+                RebuildBaseAtlasBuffer(widthOverride: width, heightOverride: height, updateActiveContextAndGpu: matchesActive);
             }
             if (_baseAtlasBuffer != null && _baseAtlasBuffer.Length == bufferLen && !IsStandaloneTextureMode)
             {

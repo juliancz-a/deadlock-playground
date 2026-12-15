@@ -10,6 +10,7 @@ using DeadlockPlayground.Importer;
 using DeadlockPlayground.Materials;
 using DeadlockPlayground.Painter;
 using DeadlockPlayground.Workspace;
+using ValveResourceFormat.Serialization.KeyValues;
 
 namespace DeadlockPlayground.Tests
 {
@@ -738,6 +739,97 @@ namespace DeadlockPlayground.Tests
                 else
                 {
                     GD.Print("PASS [Scenario F]: Disposed VPK safety, 8-bone sculpt deltas + .dpp round-trip + restoration, and material channel discovery visibility verified.");
+                }
+
+                // =========================================================================
+                // SCENARIO G: Venator 'stake_only' BodyGroup-Preserving Replacement (CSDK13 Live Compile)
+                // =========================================================================
+                if (!string.IsNullOrEmpty(compilerExe) && File.Exists(compilerExe))
+                {
+                    // Reload clean Venator so no prior test slots remain
+                    var stakeHero = await vpkLoader.LoadHeroModelAsync(priestEntry);
+                    var stakeSkel = CustomModelAutoRigger.FindSkeleton(stakeHero);
+
+                    var customStakeScene = CreateSyntheticHatScene("CustomStakeMesh", new Color(0.85f, 0.72f, 0.2f), false);
+                    var stakeOpts = new CustomModelAutoRigger.RiggingOptions
+                    {
+                        SlotId = "acc_stake_bg",
+                        AccessoryName = "Golden Stake",
+                        Intent = CustomModelAutoRigger.AccessoryIntent.ReplacePart,
+                        Mode = CustomModelAutoRigger.ReplaceMode.PartialAccessory,
+                        Method = CustomModelAutoRigger.RiggingMethod.RigidSingleBone,
+                        RigidBoneName = "weapon_stake",
+                        ExplicitReplacedTargets = new List<string> { "_stake_only" },
+                        IsPreviewOnly = false
+                    };
+                    var stakeRig = CustomModelAutoRigger.RigAndBind(customStakeScene, stakeHero, stakeOpts);
+
+                    // Also stack an always-visible Add-on-Top hat to verify both coexist with distinct BodyGroup masks!
+                    var topHatScene2 = CreateSyntheticHatScene("AlwaysOnHat", new Color(0.25f, 0.45f, 0.9f), false);
+                    var topHatOpts2 = new CustomModelAutoRigger.RiggingOptions
+                    {
+                        SlotId = "acc_always_hat",
+                        AccessoryName = "Always On Hat",
+                        Intent = CustomModelAutoRigger.AccessoryIntent.AddAccessory,
+                        Mode = CustomModelAutoRigger.ReplaceMode.PartialAccessory,
+                        Method = CustomModelAutoRigger.RiggingMethod.RigidSingleBone,
+                        RigidBoneName = "head",
+                        IsPreviewOnly = false
+                    };
+                    var hatRig2 = CustomModelAutoRigger.RigAndBind(topHatScene2, stakeHero, topHatOpts2);
+
+                    hierarchy.ScanHero(stakeHero);
+                    var customMeshesG = hierarchy.Submeshes
+                        .Where(s => s?.Mesh != null && GodotObject.IsInstanceValid(s.Mesh) && s.IsCustomImportedMesh && s.Mesh.Visible)
+                        .Select(s => s.Mesh).Distinct().ToList();
+                    var keptVanillaStandaloneG = CustomModelAutoRigger.CollectOriginalHeroMeshes(stakeHero)
+                        .Where(m => m != null && GodotObject.IsInstanceValid(m) &&
+                                    !(m.HasMeta("UserHiddenByCustomModel") && m.GetMeta("UserHiddenByCustomModel").AsBool()))
+                        .Select(m => m.Name.ToString()).ToList();
+
+                    var bundleG = CustomModelExporter.BuildExportBundle(
+                        customMeshesG,
+                        stakeSkel,
+                        "priest",
+                        heroModelVpkPath: priestEntry.VmdlRelativePath,
+                        compilerExe: compilerExe,
+                        deadlockGamePath: gamePath);
+                    CustomModelExporter.AddPreservedVanillaMeshes(bundleG, new List<MeshInstance3D>(), keptVanillaStandaloneG, stakeSkel);
+
+                    var exportResG = await CustomModelExporter.ExportAndCompileCustomModelAsync(bundleG);
+                    long stakeMask = -1;
+                    long accMask = -1;
+                    if (exportResG.Success && File.Exists(exportResG.CompiledVmdlCPath))
+                    {
+                        using var vRes = new ValveResourceFormat.Resource { FileName = exportResG.CompiledVmdlCPath };
+                        vRes.Read(exportResG.CompiledVmdlCPath);
+                        if (vRes.DataBlock is ValveResourceFormat.ResourceTypes.Model mdlG)
+                        {
+                            var embNames = mdlG.GetEmbeddedMeshes().Select(m => m.Name).ToList();
+                            var masks = mdlG.Data.GetArray("m_refMeshGroupMasks");
+                            for (int i = 0; i < embNames.Count && masks != null && i < masks.Count; i++)
+                            {
+                                long maskVal = long.TryParse(masks[i].ToString(), out long parsed) ? parsed : -1;
+                                if (embNames[i].Equals("stake_only", StringComparison.OrdinalIgnoreCase))
+                                    stakeMask = maskVal;
+                                if (embNames[i].Equals("priest_custom_accessories", StringComparison.OrdinalIgnoreCase))
+                                    accMask = maskVal;
+                            }
+                        }
+                    }
+
+                    // Vanilla priest.vmdl_c: stake_only mask == 18 (bit 1 'stake_visible' | bit 4 'crossbow_reload', bit 0 'base' == 0).
+                    // Always-on hat priest_custom_accessories mask == 31 (all 5 'default' choices).
+                    bool gOk = stakeRig.Success && hatRig2.Success && exportResG.Success && stakeMask == 18 && accMask == 31;
+                    if (!gOk)
+                    {
+                        GD.PrintErr($"FAIL [Scenario G]: stakeRig={stakeRig.Success}, hatRig={hatRig2.Success}, export={exportResG.Success} ('{exportResG.ErrorMessage}'), stakeMask={stakeMask} (expected 18), accMask={accMask} (expected 31)");
+                        allPassed = false;
+                    }
+                    else
+                    {
+                        GD.Print($"PASS [Scenario G]: Venator 'stake_only' compiled via CSDK13 with exact vanilla BodyGroup mask={stakeMask} (stake_visible + crossbow_reload ONLY, hidden in base), while Add-on-Top hat kept mask={accMask} (always visible).");
+                    }
                 }
             }
             catch (Exception ex)

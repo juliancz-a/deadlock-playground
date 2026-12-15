@@ -24,6 +24,7 @@ namespace DeadlockPlayground.Importer
         public const string ScarfRibbonSashId = "scarf_ribbon_sash";
         public const string TailFlexibleId = "tail_flexible";
         public const string ChainsKeysJewelryId = "chains_keys_jewelry";
+        public const string EarsStiffAppendageId = "ears_stiff_appendage";
         public const string RigidJiggleId = "rigid_jiggle";
 
         public sealed class PhysicsPresetDef
@@ -343,6 +344,32 @@ namespace DeadlockPlayground.Importer
             },
             new()
             {
+                Id = EarsStiffAppendageId,
+                DisplayName = "Ears / Stiff Appendage",
+                HeroReference = "Bouncy Ears / Horns / Tails",
+                ShortTag = "JiggleBone · 0× Grav · 18° Cone",
+                Description = "Responsive springy ears, horns, antennas, or stiff appendages with a strict angular cone limit, zero gravity sag, and 1:1 Source 2 FeJiggleBone parity.",
+                Category = "Accessory",
+                ThumbnailPath = "",
+                FallbackIconPath = "res://assets/at-icons/bone.svg",
+                Simulation = SimulationKind.Jiggle,
+                StiffnessRoot = 0.82f,
+                StiffnessTip = 0.62f,
+                GoalTaperPower = 1.00f,
+                Damping = 0.45f,
+                Gravity = 0.0f,
+                CollisionRadiusTipInches = 0.8f,
+                Friction = 0.0f,
+                StrayRadiusInches = 2.0f,
+                PlanarizeBackBarrier = false,
+                FloorCollision = false,
+                OpenSheet = true,
+                AnchorFreeRotate = false,
+                AngleLimitDeg = 18.0f,
+                TwistRelax = 1.0f
+            },
+            new()
+            {
                 Id = RigidJiggleId,
                 DisplayName = "Rigid Jiggle (Anatomy / Props)",
                 HeroReference = "Soft-Tissue / Badges",
@@ -456,6 +483,9 @@ namespace DeadlockPlayground.Importer
 
             ch.PresetId = preset.Id;
             ch.Simulation = preset.Simulation;
+            // Enforce single-source-of-truth effective simulation routing (Option A: standalone synthetic chains
+            // stay on ClothChain or JiggleBounce so UI, preview, and Source 2 export match 1:1).
+            ch.Simulation = PhysicsParamResolver.ResolveEffectiveSimulationKind(ch);
             ch.GoalTaperPower = preset.GoalTaperPower;
             ch.Friction = preset.Friction;
             ch.StrayRadiusInches = preset.StrayRadiusInches;

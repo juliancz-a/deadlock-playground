@@ -614,13 +614,27 @@ namespace DeadlockPlayground.Importer
                     modified = true;
                 }
 
-                // 1. If baseColorTexture is missing but emissiveTexture is present, promote emissiveTexture to baseColorTexture!
+                // 1. If baseColorTexture is missing but emissiveTexture is present, promote emissiveTexture to baseColorTexture
+                //    and strip the redundant emissiveTexture/emissiveFactor so Godot doesn't double-add fullbright Emission
+                //    on top of lit Albedo (e.g. Blender Emission-shader / 2XKO / Unreal anime GLBs with BC=[0,0,0,1] + emTex).
                 if (pbr["baseColorTexture"] == null && matObj["emissiveTexture"] is System.Text.Json.Nodes.JsonObject emTex)
                 {
                     var clonedTex = System.Text.Json.Nodes.JsonNode.Parse(emTex.ToJsonString()) as System.Text.Json.Nodes.JsonObject;
                     if (clonedTex != null)
                     {
+                        if (clonedTex["texCoord"] != null && clonedTex["texCoord"].GetValue<int>() == 1)
+                        {
+                            clonedTex["texCoord"] = 0;
+                            clonedTex["wasTexCoord1"] = true;
+                            materialsUsingTexCoord1.Add(i);
+                        }
                         pbr["baseColorTexture"] = clonedTex;
+                        matObj.Remove("emissiveTexture");
+                        matObj.Remove("emissiveFactor");
+                        if (pbr["metallicFactor"] == null && pbr["metallicRoughnessTexture"] == null)
+                        {
+                            pbr["metallicFactor"] = 0.0f;
+                        }
                         modified = true;
                     }
                 }
@@ -1180,9 +1194,19 @@ namespace DeadlockPlayground.Importer
                         }
 
                         // Repair unlit/emissive texture & color if not already patched at GLB level
+                        // (e.g. Blender Emission-shader / 2XKO / Unreal anime GLBs with BC=0,0,0,1 + emTex=diffuse).
                         if (needsAlbedo && HasUsableTexture(stdMat.EmissionTexture))
                         {
                             stdMat.AlbedoTexture = stdMat.EmissionTexture;
+                            stdMat.AlbedoColor = Colors.White;
+                            // Clear redundant Emission so PBR/Toon viewports don't double-add fullbright emission on top of Albedo.
+                            stdMat.EmissionEnabled = false;
+                            stdMat.EmissionTexture = null;
+                            stdMat.Emission = Colors.Black;
+                            if (stdMat.MetallicTexture == null && stdMat.Metallic >= 0.99f)
+                            {
+                                stdMat.Metallic = 0.0f;
+                            }
                             stdMat.SetMeta("IsUnresolvedMissingAlbedo", false);
                             needsAlbedo = false;
                             albedoUpdatedThisPass = true;
@@ -1404,11 +1428,20 @@ namespace DeadlockPlayground.Importer
                         // Clear redundant unlit Emission so Toon Shader doesn't add (1,1,1) white emission on top of Albedo.
                         bool isBakedSolidAlbedo = stdMat.AlbedoTexture != null &&
                             (stdMat.AlbedoTexture.ResourceName?.EndsWith("_solid_tex", StringComparison.OrdinalIgnoreCase) ?? false);
+                        // Unreal / 2XKO / ArcSys anime GLBs routinely pack outline-thickness / shadow-threshold masks
+                        // into COLOR_0, which Godot's GltfDocument binds to VertexColorUseAsAlbedo=true, tinting textured
+                        // surfaces with wrong tones in the Modal and Toon/PBR viewport (while Paint Mode ignores COLOR_0).
+                        if (stdMat.VertexColorUseAsAlbedo && HasUsableTexture(stdMat.AlbedoTexture) && !isBakedSolidAlbedo)
+                        {
+                            stdMat.VertexColorUseAsAlbedo = false;
+                        }
                         if (stdMat.EmissionEnabled &&
                             (stdMat.ShadingMode == BaseMaterial3D.ShadingModeEnum.Unshaded ||
-                             (stdMat.EmissionTexture == null && stdMat.AlbedoTexture != null && !isBakedSolidAlbedo)))
+                             (stdMat.EmissionTexture == null && stdMat.AlbedoTexture != null && !isBakedSolidAlbedo) ||
+                             (stdMat.EmissionTexture != null && stdMat.AlbedoTexture != null && ReferenceEquals(stdMat.EmissionTexture, stdMat.AlbedoTexture))))
                         {
                             stdMat.EmissionEnabled = false;
+                            stdMat.EmissionTexture = null;
                             stdMat.Emission = Colors.Black;
                         }
                         // Prevent glTF omitted metallicFactor (=1.0) on unlit/emissive/outline materials without a metalness

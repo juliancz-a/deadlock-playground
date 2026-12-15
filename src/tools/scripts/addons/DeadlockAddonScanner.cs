@@ -247,6 +247,17 @@ namespace DeadlockPlayground.Addons
                     modInfo.DetectedHeroDisplayName = Capitalize(bestCandidate);
                 }
             }
+            else
+            {
+                // Detect environment / gameplay prop mods (e.g. models/props_gameplay/idol_urn/idol_urn.vmdl_c)
+                string envModel = modInfo.ModelEntries.FirstOrDefault(DeadlockEnvironmentCatalog.IsEnvironmentVmdlPath);
+                if (!string.IsNullOrEmpty(envModel))
+                {
+                    var envEntry = DeadlockEnvironmentCatalog.CreateAdHocEntry(envModel);
+                    modInfo.DetectedHeroCodename = envEntry.StableKey;
+                    modInfo.DetectedHeroDisplayName = envEntry.DisplayName;
+                }
+            }
 
             // Sort model entries so primary character models precede accessories/weapons
             if (modInfo.ModelEntries.Count > 1)

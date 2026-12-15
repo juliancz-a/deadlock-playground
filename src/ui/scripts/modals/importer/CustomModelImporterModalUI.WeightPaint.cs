@@ -1787,6 +1787,137 @@ namespace DeadlockPlayground.UI
             return t > 0f ? orig + dir * t : _gradientStartWorld;
         }
 
+        private int ResolveSafeFallbackBindIndex(
+            Skin skin,
+            Skeleton3D skel,
+            int targetBindIdx,
+            string boneName,
+            HashSet<int> lockedBinds = null)
+        {
+            if (skin == null || skel == null) return targetBindIdx == 0 ? 1 : 0;
+
+            bool IsUsable(int bi) =>
+                bi >= 0 &&
+                bi != targetBindIdx &&
+                (lockedBinds == null || !lockedBinds.Contains(bi));
+
+            var nonMeshScaffolding = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (skel.HasMeta("NonMeshVanillaBones"))
+            {
+                var arr = skel.GetMeta("NonMeshVanillaBones").AsStringArray();
+                if (arr != null)
+                {
+                    foreach (string nm in arr)
+                        if (!string.IsNullOrWhiteSpace(nm)) nonMeshScaffolding.Add(nm);
+                }
+            }
+            if (skel.GetBoneCount() > 1)
+            {
+                nonMeshScaffolding.Add("root");
+                nonMeshScaffolding.Add("root_motion");
+                nonMeshScaffolding.Add("scene_root");
+                nonMeshScaffolding.Add("sceneroot");
+                nonMeshScaffolding.Add("world");
+            }
+
+            bool IsValidMeshDeformBone(string candidateName)
+            {
+                if (string.IsNullOrWhiteSpace(candidateName)) return false;
+                if (nonMeshScaffolding.Contains(candidateName)) return false;
+                if (_heroBoneTotalWeight != null && _heroBoneTotalWeight.Count > 0 &&
+                    !string.Equals(candidateName, "pelvis", StringComparison.OrdinalIgnoreCase))
+                {
+                    return _heroBoneTotalWeight.TryGetValue(candidateName, out float tw) && tw > 0.001f;
+                }
+                return true;
+            }
+
+            // 1. Walk up the skeleton parent chain for the nearest bound, unlocked MESH DEFORM ancestor != target
+            int curBone = !string.IsNullOrEmpty(boneName) ? skel.FindBone(boneName) : -1;
+            int guard = 0;
+            while (curBone >= 0 && guard++ < 64)
+            {
+                int parentB = skel.GetBoneParent(curBone);
+                if (parentB < 0) break;
+                string parentName = skel.GetBoneName(parentB);
+                if (IsValidMeshDeformBone(parentName))
+                {
+                    int bi = ResolveSkinBindIndexByBoneName(skin, skel, parentName);
+                    if (IsUsable(bi)) return bi;
+                }
+                curBone = parentB;
+            }
+
+            // 2. Check authoritative PrimaryVanillaMeshBone (e.g. "cog" on Sinner's Sacrifice Vault)
+            if (skel.HasMeta("PrimaryVanillaMeshBone"))
+            {
+                string primaryMeshBone = skel.GetMeta("PrimaryVanillaMeshBone").AsString();
+                if (!string.IsNullOrWhiteSpace(primaryMeshBone))
+                {
+                    int bi = ResolveSkinBindIndexByBoneName(skin, skel, primaryMeshBone);
+                    if (IsUsable(bi)) return bi;
+                }
+            }
+
+            // 3. Pick the highest-weighted deform bone on the vanilla model != target (never unweighted root scaffolding!)
+            if (_heroBoneTotalWeight != null && _heroBoneTotalWeight.Count > 0)
+            {
+                foreach (var kv in _heroBoneTotalWeight.OrderByDescending(x => x.Value))
+                {
+                    if (kv.Value <= 0.001f || nonMeshScaffolding.Contains(kv.Key)) continue;
+                    int bi = ResolveSkinBindIndexByBoneName(skin, skel, kv.Key);
+                    if (IsUsable(bi)) return bi;
+                }
+            }
+
+            // 4. Try common mesh deform root/anchor bone names (excluding unweighted "root"/"root_motion")
+            string[] commonAnchors = { "pelvis", "cog", "base", "spine_0", "spine_1" };
+            foreach (string anchor in commonAnchors)
+            {
+                if (nonMeshScaffolding.Contains(anchor)) continue;
+                int bi = ResolveSkinBindIndexByBoneName(skin, skel, anchor);
+                if (IsUsable(bi)) return bi;
+            }
+
+            // 5. Prefer a direct mesh-deform child of targetBone
+            int tgtBoneIdx = !string.IsNullOrEmpty(boneName) ? skel.FindBone(boneName) : -1;
+            if (tgtBoneIdx >= 0)
+            {
+                int boneCount = skel.GetBoneCount();
+                for (int b = 0; b < boneCount; b++)
+                {
+                    if (skel.GetBoneParent(b) == tgtBoneIdx)
+                    {
+                        string childName = skel.GetBoneName(b);
+                        if (nonMeshScaffolding.Contains(childName)) continue;
+                        int bi = ResolveSkinBindIndexByBoneName(skin, skel, childName);
+                        if (IsUsable(bi)) return bi;
+                    }
+                }
+            }
+
+            // 6. Pick any bound, unlocked non-scaffolding bone != targetBindIdx, then any bound bone
+            int bindCount = skin.GetBindCount();
+            for (int bi = 0; bi < bindCount; bi++)
+            {
+                if (!IsUsable(bi)) continue;
+                string bn = skin.GetBindName(bi);
+                if (string.IsNullOrEmpty(bn))
+                {
+                    int bCode = skin.GetBindBone(bi);
+                    if (bCode >= 0 && bCode < skel.GetBoneCount()) bn = skel.GetBoneName(bCode);
+                }
+                if (!string.IsNullOrEmpty(bn) && nonMeshScaffolding.Contains(bn)) continue;
+                return bi;
+            }
+            for (int bi = 0; bi < bindCount; bi++)
+            {
+                if (IsUsable(bi)) return bi;
+            }
+
+            return targetBindIdx == 0 && bindCount > 1 ? 1 : 0;
+        }
+
         private bool ApplyFloodFillIsland(CustomWeightPaintEditor.SurfaceState surf, int islandId, string boneName)
         {
             if (!HasValidPaintSurfaces() || _previewHeroSkeleton == null) return false;
@@ -1799,17 +1930,13 @@ namespace DeadlockPlayground.UI
             }
             int tgtBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, boneName);
             if (tgtBi < 0) return false;
-            int pIdx = _previewHeroSkeleton.FindBone(boneName);
-            int parentB = pIdx >= 0 ? _previewHeroSkeleton.GetBoneParent(pIdx) : -1;
-            string parentName = parentB >= 0 ? _previewHeroSkeleton.GetBoneName(parentB) : "pelvis";
-            int fbBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, parentName);
-            if (fbBi < 0) fbBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, "pelvis");
+            var locked = CollectLockedBindIndices(skin);
+            int fbBi = ResolveSafeFallbackBindIndex(skin, _previewHeroSkeleton, tgtBi, boneName, locked);
 
             var mode = _optPaintMode != null && _optPaintMode.Selected >= 0
                 ? (CustomWeightPaintEditor.BrushMode)_optPaintMode.GetItemId(_optPaintMode.Selected)
                 : CustomWeightPaintEditor.BrushMode.SetOne;
             float strength = (float)(_sliderPaintStrength?.Value ?? 1.0);
-            var locked = CollectLockedBindIndices(skin);
             var snap = CustomWeightPaintEditor.CaptureHistoryEntry(_paintSurfaces, $"Fill Island ({boneName})");
             if (CustomWeightPaintEditor.FloodFillIsland(surf, islandId, mode, strength, tgtBi, fbBi, locked))
             {
@@ -1834,14 +1961,10 @@ namespace DeadlockPlayground.UI
             }
             int tgtBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, boneName);
             if (tgtBi < 0) return;
-            int pIdx = _previewHeroSkeleton.FindBone(boneName);
-            int parentB = pIdx >= 0 ? _previewHeroSkeleton.GetBoneParent(pIdx) : -1;
-            string parentName = parentB >= 0 ? _previewHeroSkeleton.GetBoneName(parentB) : "pelvis";
-            int fbBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, parentName);
-            if (fbBi < 0) fbBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, "pelvis");
+            var locked = CollectLockedBindIndices(skin);
+            int fbBi = ResolveSafeFallbackBindIndex(skin, _previewHeroSkeleton, tgtBi, boneName, locked);
 
             float strength = (float)(_sliderPaintStrength?.Value ?? 1.0);
-            var locked = CollectLockedBindIndices(skin);
             var snap = CustomWeightPaintEditor.CaptureHistoryEntry(_paintSurfaces, $"Gradient ({boneName})");
             if (CustomWeightPaintEditor.ApplyGradientFill(_paintSurfaces, _gradientHitSurface, _gradientHitIslandId, _gradientStartWorld, endWorld, strength, tgtBi, fbBi, locked))
             {
@@ -1871,17 +1994,13 @@ namespace DeadlockPlayground.UI
                 return false;
             }
             int tgtBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, boneName);
-            int pIdx = _previewHeroSkeleton.FindBone(boneName);
-            int parentB = pIdx >= 0 ? _previewHeroSkeleton.GetBoneParent(pIdx) : -1;
-            string parentName = parentB >= 0 ? _previewHeroSkeleton.GetBoneName(parentB) : "pelvis";
-            int fbBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, parentName);
-            if (fbBi < 0) fbBi = ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, "pelvis");
+            var locked = CollectLockedBindIndices(skin);
+            int fbBi = ResolveSafeFallbackBindIndex(skin, _previewHeroSkeleton, tgtBi, boneName, locked);
 
             bool mirror = _chkPaintMirror?.ButtonPressed ?? true;
             string mirName = mirror ? CustomWeightPaintEditor.MirrorBoneName(boneName) : null;
             int mirBi = mirName != null ? ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, mirName) : -1;
-            string mirFbName = CustomWeightPaintEditor.MirrorBoneName(parentName);
-            int mirFbBi = mirFbName != null ? ResolveSkinBindIndexByBoneName(skin, _previewHeroSkeleton, mirFbName) : fbBi;
+            int mirFbBi = mirBi >= 0 ? ResolveSafeFallbackBindIndex(skin, _previewHeroSkeleton, mirBi, mirName, locked) : fbBi;
 
             var mode = _optPaintMode != null && _optPaintMode.Selected >= 0
                 ? (CustomWeightPaintEditor.BrushMode)_optPaintMode.GetItemId(_optPaintMode.Selected)

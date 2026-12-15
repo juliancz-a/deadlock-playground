@@ -580,118 +580,177 @@ namespace DeadlockPlayground.Importer
                     var cluster = s.WeldClusters[v];
                     foreach (int c in cluster) visitedCluster[c] = true;
 
-                    var dict = new Dictionary<int, float>(8);
-                    int baseOff = v * 4;
+                    ApplyWeightEditToCluster(s, v, cluster, mode, alpha, falloff, targetBindIdx, fallbackBindIdx, excludeReceiverBindIdx, options, smoothSnapshots, smoothBoneSnapshots);
+                }
+            }
 
-                    if (mode == BrushMode.Smooth)
+            // Hard-surface / low-poly large-triangle fallback (e.g. flat panels on props with edges > brush radius):
+            // if the user directly clicked a triangle on HitSurface whose corner vertices all lie outside `radius`,
+            // still apply the stroke to the clicked triangle's corners so large flat panels can always be painted/subtracted.
+            if (!any && !isMirrorPass && options.HitSurface != null && options.HitVertex >= 0 &&
+                options.HitVertex < options.HitSurface.PosedVerts.Length)
+            {
+                var hs = options.HitSurface;
+                if (hs.MeshInstance != null && GodotObject.IsInstanceValid(hs.MeshInstance) && hs.MeshInstance.Visible)
+                {
+                    int triA = options.HitVertex, triB = -1, triC = -1;
+                    float bestTriDistSq = float.MaxValue;
+                    var idx = hs.Indices;
+                    var verts = hs.PosedVerts;
+                    for (int i = 0; i + 2 < idx.Length; i += 3)
                     {
-                        // Preserve locked bones verbatim during smooth pass
-                        var lockedCur = new Dictionary<int, float>(4);
-                        float lockedSum = 0f;
-                        for (int k = 0; k < 4; k++)
+                        int ia = idx[i], ib = idx[i + 1], ic = idx[i + 2];
+                        if (ia != options.HitVertex && ib != options.HitVertex && ic != options.HitVertex) continue;
+                        Vector3 centroid = (verts[ia] + verts[ib] + verts[ic]) * (1f / 3f);
+                        float dSq = centroid.DistanceSquaredTo(center);
+                        if (dSq < bestTriDistSq)
                         {
-                            int bi = smoothBoneSnapshots[baseOff + k];
-                            float w = smoothSnapshots[baseOff + k];
-                            if (bi >= 0 && w > 0.0001f)
-                            {
-                                if (options.LockedBindIndices != null && options.LockedBindIndices.Contains(bi))
-                                {
-                                    lockedCur[bi] = lockedCur.GetValueOrDefault(bi, 0f) + w;
-                                    lockedSum += w;
-                                }
-                                else
-                                {
-                                    dict[bi] = dict.GetValueOrDefault(bi, 0f) + w * (1f - alpha);
-                                }
-                            }
-                        }
-
-                        var nbrs = s.Neighbors[v];
-                        if (nbrs.Length > 0 && lockedSum < 0.999f)
-                        {
-                            float wShare = alpha / nbrs.Length;
-                            foreach (int nb in nbrs)
-                            {
-                                int nOff = nb * 4;
-                                for (int k = 0; k < 4; k++)
-                                {
-                                    int bi = smoothBoneSnapshots[nOff + k];
-                                    float w = smoothSnapshots[nOff + k];
-                                    if (bi >= 0 && w > 0.0001f && (options.LockedBindIndices == null || !options.LockedBindIndices.Contains(bi)))
-                                        dict[bi] = dict.GetValueOrDefault(bi, 0f) + w * wShare;
-                                }
-                            }
-                        }
-
-                        if (lockedSum > 0.0001f)
-                        {
-                            float unlockedSum = dict.Values.Sum();
-                            float budget = MathF.Max(0f, 1f - lockedSum);
-                            if (unlockedSum > 1e-5f)
-                            {
-                                float scale = budget / unlockedSum;
-                                foreach (int k in dict.Keys.ToList()) dict[k] *= scale;
-                            }
-                            foreach (var kv in lockedCur) dict[kv.Key] = kv.Value;
-                        }
-                    }
-                    else
-                    {
-                        for (int k = 0; k < 4; k++)
-                            if (s.SkinBones[baseOff + k] >= 0 && s.Weights[baseOff + k] > 0.0001f)
-                                dict[s.SkinBones[baseOff + k]] = dict.GetValueOrDefault(s.SkinBones[baseOff + k], 0f) + s.Weights[baseOff + k];
-
-                        float lockedSum = 0f;
-                        if (options.LockedBindIndices != null && options.LockedBindIndices.Count > 0)
-                        {
-                            foreach (var kv in dict)
-                                if (kv.Key != targetBindIdx && options.LockedBindIndices.Contains(kv.Key))
-                                    lockedSum += kv.Value;
-                        }
-                        float maxAllowedTarget = MathF.Max(0f, 1f - lockedSum);
-                        float cur = dict.GetValueOrDefault(targetBindIdx, 0f);
-                        if (mode == BrushMode.SetOne)
-                        {
-                            float next = Mathf.Clamp(Mathf.Lerp(cur, maxAllowedTarget, falloff > 0.35f ? 1f : alpha), 0f, maxAllowedTarget);
-                            ScaleOthers(dict, targetBindIdx, next, fallbackBindIdx, excludeReceiverBindIdx, capAmplification: false, lockedBones: options.LockedBindIndices);
-                        }
-                        else if (mode == BrushMode.Add)
-                        {
-                            float next = Mathf.Clamp(cur + (maxAllowedTarget - cur) * alpha, 0f, maxAllowedTarget);
-                            ScaleOthers(dict, targetBindIdx, next, fallbackBindIdx, excludeReceiverBindIdx, capAmplification: false, lockedBones: options.LockedBindIndices);
-                        }
-                        else if (mode == BrushMode.Subtract)
-                        {
-                            float remove = cur * alpha;
-                            float next = cur - remove;
-                            if (next < 0.015f) next = 0f;
-                            ScaleOthers(dict, targetBindIdx, next, fallbackBindIdx, excludeReceiverBindIdx, capAmplification: true, lockedBones: options.LockedBindIndices);
+                            bestTriDistSq = dSq;
+                            triA = ia; triB = ib; triC = ic;
                         }
                     }
 
-                    // Top 4 normalized
-                    var top = dict.Where(kv => kv.Value > 0.0001f).OrderByDescending(kv => kv.Value).Take(4).ToList();
-                    float sum = top.Sum(kv => kv.Value);
-                    int[] outB = new int[4];
-                    float[] outW = new float[4];
-                    if (sum <= 1e-6f)
+                    var visitedFallback = new bool[hs.PosedVerts.Length];
+                    float[] smoothSnap = mode == BrushMode.Smooth ? (float[])hs.Weights.Clone() : null;
+                    int[] smoothBoneSnap = mode == BrushMode.Smooth ? (int[])hs.SkinBones.Clone() : null;
+                    float fbAlpha = Mathf.Clamp(0.65f * strength, 0.05f, 1f);
+                    int[] corners = triB >= 0 ? new[] { triA, triB, triC } : new[] { triA };
+                    foreach (int cv in corners)
                     {
-                        outB[0] = fallbackBindIdx >= 0 ? fallbackBindIdx : 0;
-                        outW[0] = 1f;
-                    }
-                    else
-                    {
-                        for (int k = 0; k < top.Count; k++) { outB[k] = top[k].Key; outW[k] = top[k].Value / sum; }
-                    }
-
-                    foreach (int c in cluster)
-                    {
-                        int cOff = c * 4;
-                        for (int k = 0; k < 4; k++) { s.SkinBones[cOff + k] = outB[k]; s.Weights[cOff + k] = outW[k]; }
+                        if (cv < 0 || cv >= hs.PosedVerts.Length || visitedFallback[cv]) continue;
+                        var cluster = hs.WeldClusters[cv];
+                        foreach (int c in cluster) visitedFallback[c] = true;
+                        ApplyWeightEditToCluster(hs, cv, cluster, mode, fbAlpha, 0.65f, targetBindIdx, fallbackBindIdx, excludeReceiverBindIdx, options, smoothSnap, smoothBoneSnap);
+                        any = true;
                     }
                 }
             }
             return any;
+        }
+
+        private static void ApplyWeightEditToCluster(
+            SurfaceState s,
+            int v,
+            int[] cluster,
+            BrushMode mode,
+            float alpha,
+            float falloff,
+            int targetBindIdx,
+            int fallbackBindIdx,
+            int excludeReceiverBindIdx,
+            BrushOptions options,
+            float[] smoothSnapshots,
+            int[] smoothBoneSnapshots)
+        {
+            var dict = new Dictionary<int, float>(8);
+            int baseOff = v * 4;
+
+            if (mode == BrushMode.Smooth)
+            {
+                // Preserve locked bones verbatim during smooth pass
+                var lockedCur = new Dictionary<int, float>(4);
+                float lockedSum = 0f;
+                for (int k = 0; k < 4; k++)
+                {
+                    int bi = smoothBoneSnapshots[baseOff + k];
+                    float w = smoothSnapshots[baseOff + k];
+                    if (bi >= 0 && w > 0.0001f)
+                    {
+                        if (options.LockedBindIndices != null && options.LockedBindIndices.Contains(bi))
+                        {
+                            lockedCur[bi] = lockedCur.GetValueOrDefault(bi, 0f) + w;
+                            lockedSum += w;
+                        }
+                        else
+                        {
+                            dict[bi] = dict.GetValueOrDefault(bi, 0f) + w * (1f - alpha);
+                        }
+                    }
+                }
+
+                var nbrs = s.Neighbors[v];
+                if (nbrs.Length > 0 && lockedSum < 0.999f)
+                {
+                    float wShare = alpha / nbrs.Length;
+                    foreach (int nb in nbrs)
+                    {
+                        int nOff = nb * 4;
+                        for (int k = 0; k < 4; k++)
+                        {
+                            int bi = smoothBoneSnapshots[nOff + k];
+                            float w = smoothSnapshots[nOff + k];
+                            if (bi >= 0 && w > 0.0001f && (options.LockedBindIndices == null || !options.LockedBindIndices.Contains(bi)))
+                                dict[bi] = dict.GetValueOrDefault(bi, 0f) + w * wShare;
+                        }
+                    }
+                }
+
+                if (lockedSum > 0.0001f)
+                {
+                    float unlockedSum = dict.Values.Sum();
+                    float budget = MathF.Max(0f, 1f - lockedSum);
+                    if (unlockedSum > 1e-5f)
+                    {
+                        float scale = budget / unlockedSum;
+                        foreach (int k in dict.Keys.ToList()) dict[k] *= scale;
+                    }
+                    foreach (var kv in lockedCur) dict[kv.Key] = kv.Value;
+                }
+            }
+            else
+            {
+                for (int k = 0; k < 4; k++)
+                    if (s.SkinBones[baseOff + k] >= 0 && s.Weights[baseOff + k] > 0.0001f)
+                        dict[s.SkinBones[baseOff + k]] = dict.GetValueOrDefault(s.SkinBones[baseOff + k], 0f) + s.Weights[baseOff + k];
+
+                float lockedSum = 0f;
+                if (options.LockedBindIndices != null && options.LockedBindIndices.Count > 0)
+                {
+                    foreach (var kv in dict)
+                        if (kv.Key != targetBindIdx && options.LockedBindIndices.Contains(kv.Key))
+                            lockedSum += kv.Value;
+                }
+                float maxAllowedTarget = MathF.Max(0f, 1f - lockedSum);
+                float cur = dict.GetValueOrDefault(targetBindIdx, 0f);
+                if (mode == BrushMode.SetOne)
+                {
+                    float next = Mathf.Clamp(Mathf.Lerp(cur, maxAllowedTarget, falloff > 0.35f ? 1f : alpha), 0f, maxAllowedTarget);
+                    ScaleOthers(dict, targetBindIdx, next, fallbackBindIdx, excludeReceiverBindIdx, capAmplification: false, lockedBones: options.LockedBindIndices);
+                }
+                else if (mode == BrushMode.Add)
+                {
+                    float next = Mathf.Clamp(cur + (maxAllowedTarget - cur) * alpha, 0f, maxAllowedTarget);
+                    ScaleOthers(dict, targetBindIdx, next, fallbackBindIdx, excludeReceiverBindIdx, capAmplification: false, lockedBones: options.LockedBindIndices);
+                }
+                else if (mode == BrushMode.Subtract)
+                {
+                    float remove = cur * alpha;
+                    float next = cur - remove;
+                    if (next < 0.015f) next = 0f;
+                    ScaleOthers(dict, targetBindIdx, next, fallbackBindIdx, excludeReceiverBindIdx, capAmplification: true, lockedBones: options.LockedBindIndices);
+                }
+            }
+
+            // Top 4 normalized
+            var top = dict.Where(kv => kv.Value > 0.0001f).OrderByDescending(kv => kv.Value).Take(4).ToList();
+            float sum = top.Sum(kv => kv.Value);
+            int[] outB = new int[4];
+            float[] outW = new float[4];
+            if (sum <= 1e-6f)
+            {
+                outB[0] = ResolveDistinctReceiver(targetBindIdx, fallbackBindIdx, excludeReceiverBindIdx, options.LockedBindIndices, null);
+                outW[0] = 1f;
+            }
+            else
+            {
+                for (int k = 0; k < top.Count; k++) { outB[k] = top[k].Key; outW[k] = top[k].Value / sum; }
+            }
+
+            foreach (int c in cluster)
+            {
+                int cOff = c * 4;
+                for (int k = 0; k < 4; k++) { s.SkinBones[cOff + k] = outB[k]; s.Weights[cOff + k] = outW[k]; }
+            }
         }
 
         private static HashSet<int> CollectGeodesicVertices(SurfaceState s, int seedVertex, float maxGeoDist)
@@ -774,7 +833,7 @@ namespace DeadlockPlayground.Importer
                 float sum = top.Sum(kv => kv.Value);
                 int[] outB = new int[4];
                 float[] outW = new float[4];
-                if (sum <= 1e-6f) { outB[0] = fallbackBindIdx >= 0 ? fallbackBindIdx : 0; outW[0] = 1f; }
+                if (sum <= 1e-6f) { outB[0] = ResolveDistinctReceiver(targetBindIdx, fallbackBindIdx, -1, lockedBones, null); outW[0] = 1f; }
                 else { for (int k = 0; k < top.Count; k++) { outB[k] = top[k].Key; outW[k] = top[k].Value / sum; } }
 
                 foreach (int c in cluster)
@@ -856,7 +915,7 @@ namespace DeadlockPlayground.Importer
                     float sum = top.Sum(kv => kv.Value);
                     int[] outB = new int[4];
                     float[] outW = new float[4];
-                    if (sum <= 1e-6f) { outB[0] = fallbackBindIdx >= 0 ? fallbackBindIdx : 0; outW[0] = 1f; }
+                    if (sum <= 1e-6f) { outB[0] = ResolveDistinctReceiver(targetBindIdx, fallbackBindIdx, -1, lockedBones, null); outW[0] = 1f; }
                     else { for (int k = 0; k < top.Count; k++) { outB[k] = top[k].Key; outW[k] = top[k].Value / sum; } }
 
                     foreach (int c in cluster)
@@ -872,6 +931,26 @@ namespace DeadlockPlayground.Importer
                 }
             }
             return changed;
+        }
+
+        private static int ResolveDistinctReceiver(int targetBone, int fallbackBone, int excludeReceiverBone, HashSet<int> lockedBones, List<int> candidateKeys)
+        {
+            bool IsFixed(int b) =>
+                b == targetBone ||
+                b == excludeReceiverBone ||
+                (lockedBones != null && lockedBones.Contains(b));
+
+            if (fallbackBone >= 0 && !IsFixed(fallbackBone)) return fallbackBone;
+            if (candidateKeys != null)
+            {
+                foreach (int k in candidateKeys)
+                    if (k >= 0 && !IsFixed(k)) return k;
+            }
+            for (int probe = 0; probe < 128; probe++)
+            {
+                if (!IsFixed(probe)) return probe;
+            }
+            return targetBone == 0 ? 1 : 0;
         }
 
         private static void ScaleOthers(Dictionary<int, float> dict, int targetBone, float newTargetW, int fallbackBone, int excludeReceiverBone = -1, bool capAmplification = false, HashSet<int> lockedBones = null)
@@ -903,7 +982,7 @@ namespace DeadlockPlayground.Importer
                     float leftover = MathF.Max(0f, desiredOthers - othersSum * cappedRatio);
                     if (leftover > 1e-5f)
                     {
-                        int receiver = (fallbackBone >= 0 && !IsFixed(fallbackBone)) ? fallbackBone : (keys.Count > 0 ? keys[0] : 0);
+                        int receiver = ResolveDistinctReceiver(targetBone, fallbackBone, excludeReceiverBone, lockedBones, keys);
                         dict[receiver] = dict.GetValueOrDefault(receiver, 0f) + leftover;
                     }
                 }
@@ -914,7 +993,7 @@ namespace DeadlockPlayground.Importer
             }
             else if (desiredOthers > 1e-5f)
             {
-                int receiver = (fallbackBone >= 0 && !IsFixed(fallbackBone)) ? fallbackBone : 0;
+                int receiver = ResolveDistinctReceiver(targetBone, fallbackBone, excludeReceiverBone, lockedBones, keys);
                 dict[receiver] = dict.GetValueOrDefault(receiver, 0f) + desiredOthers;
             }
 

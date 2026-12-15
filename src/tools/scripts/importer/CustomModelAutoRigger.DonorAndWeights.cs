@@ -361,6 +361,76 @@ namespace DeadlockPlayground.Importer
             return AnatomicalRegion.Unassigned;
         }
 
+        /// <summary>
+        /// Resolves the authoritative fallback deform bone index on <paramref name="skeleton"/>,
+        /// preferring humanoid <c>pelvis</c>, then <c>PrimaryVanillaMeshBone</c> (stamped from
+        /// vanilla <c>ModelSkeletonBoneFlags.Mesh</c>, e.g. <c>cog</c> on Sinner's Sacrifice Vault),
+        /// then the dominant bone in <paramref name="donors"/>, and avoiding non-mesh Maya/rig
+        /// conversion root bones (<c>root</c> / <c>root_motion</c>) whose <c>.vmdl_c</c> bind pose
+        /// differs from AnimGraph 2's <c>.vnmskel</c> reference pose.
+        /// </summary>
+        public static int ResolvePrimaryDeformFallbackBone(Skeleton3D skeleton, List<DonorVertex> donors = null)
+        {
+            if (skeleton == null || skeleton.GetBoneCount() == 0) return 0;
+
+            int pelvis = skeleton.FindBone("pelvis");
+            if (pelvis >= 0) return pelvis;
+
+            if (skeleton.HasMeta("PrimaryVanillaMeshBone"))
+            {
+                string primaryName = skeleton.GetMeta("PrimaryVanillaMeshBone").AsString();
+                if (!string.IsNullOrWhiteSpace(primaryName))
+                {
+                    int pb = skeleton.FindBone(primaryName);
+                    if (pb >= 0) return pb;
+                }
+            }
+
+            if (donors != null && donors.Count > 0)
+            {
+                var totals = new Dictionary<int, float>();
+                for (int i = 0; i < donors.Count; i++)
+                {
+                    var d = donors[i];
+                    if (d.BoneIndices == null || d.BoneWeights == null) continue;
+                    for (int k = 0; k < d.BoneIndices.Length && k < d.BoneWeights.Length; k++)
+                    {
+                        float w = d.BoneWeights[k];
+                        if (w <= 0.0001f) continue;
+                        int bi = d.BoneIndices[k];
+                        if (bi >= 0 && bi < skeleton.GetBoneCount())
+                            totals[bi] = totals.GetValueOrDefault(bi, 0f) + w;
+                    }
+                }
+                if (totals.Count > 0)
+                    return totals.OrderByDescending(kv => kv.Value).First().Key;
+            }
+
+            HashSet<string> nonMesh = null;
+            if (skeleton.HasMeta("NonMeshVanillaBones"))
+            {
+                var arr = skeleton.GetMeta("NonMeshVanillaBones").AsStringArray();
+                if (arr != null && arr.Length > 0)
+                    nonMesh = new HashSet<string>(arr, StringComparer.OrdinalIgnoreCase);
+            }
+
+            int cog = skeleton.FindBone("cog");
+            if (cog >= 0 && (nonMesh == null || !nonMesh.Contains("cog")))
+                return cog;
+
+            for (int b = 0; b < skeleton.GetBoneCount(); b++)
+            {
+                string bn = skeleton.GetBoneName(b);
+                if (nonMesh != null && nonMesh.Contains(bn)) continue;
+                if (string.Equals(bn, "root", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(bn, "root_motion", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                return b;
+            }
+
+            return 0;
+        }
+
         private static void QueryWeightsWithCapsuleFallback(
             Vector3 queryPoint,
             Dictionary<Vector3I, List<int>> grid,
@@ -372,9 +442,11 @@ namespace DeadlockPlayground.Importer
             float cellSize,
             int[] outIndices,
             float[] outWeights,
-            int outOffset)
+            int outOffset,
+            int fallbackBoneIndex = 0)
         {
             float r = searchRadius;
+            bool hasHumanoidCapsules = capsules != null && capsules.Count > 0;
             AnatomicalRegion strictRegion = InferStrictLimbRegion(queryPoint, capsules, capsuleRegions);
 
             Vector3I centerCell = new Vector3I(
@@ -402,8 +474,11 @@ namespace DeadlockPlayground.Importer
                         continue;
 
                     var dPos = donor.PosedPosition;
-                    if (queryPoint.X > 0.02f && dPos.X < -0.02f) continue;
-                    if (queryPoint.X < -0.02f && dPos.X > 0.02f) continue;
+                    if (hasHumanoidCapsules)
+                    {
+                        if (queryPoint.X > 0.02f && dPos.X < -0.02f) continue;
+                        if (queryPoint.X < -0.02f && dPos.X > 0.02f) continue;
+                    }
 
                     float dSq = queryPoint.DistanceSquaredTo(dPos);
                     if (dSq <= rSq && dSq < bestDistSq[7])
@@ -459,8 +534,11 @@ namespace DeadlockPlayground.Importer
                                         continue;
 
                                     var dPos = donor.PosedPosition;
-                                    if (queryPoint.X > 0.02f && dPos.X < -0.02f) continue;
-                                    if (queryPoint.X < -0.02f && dPos.X > 0.02f) continue;
+                                    if (hasHumanoidCapsules)
+                                    {
+                                        if (queryPoint.X > 0.02f && dPos.X < -0.02f) continue;
+                                        if (queryPoint.X < -0.02f && dPos.X > 0.02f) continue;
+                                    }
 
                                     float dSq = queryPoint.DistanceSquaredTo(dPos);
                                     if (dSq <= rSq && dSq < bestDistSq[7])
@@ -574,6 +652,35 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
+            // Non-humanoid prop fallback (when capsules.Count == 0 and vertex lies outside searchRadius, e.g. taller/deeper custom prop):
+            // project onto the true nearest donor vertex across donorCloud rather than falling back to bone[0] ("root")!
+            if (accumCount == 0 && !hasHumanoidCapsules && donors != null && donors.Count > 0)
+            {
+                int nearestDonorIdx = -1;
+                float nearestDonorDistSq = float.MaxValue;
+                for (int di = 0; di < donors.Count; di++)
+                {
+                    float dSq = queryPoint.DistanceSquaredTo(donors[di].PosedPosition);
+                    if (dSq < nearestDonorDistSq)
+                    {
+                        nearestDonorDistSq = dSq;
+                        nearestDonorIdx = di;
+                    }
+                }
+                if (nearestDonorIdx >= 0)
+                {
+                    var nearestDonor = donors[nearestDonorIdx];
+                    for (int k = 0; k < 4; k++)
+                    {
+                        float bw = nearestDonor.BoneWeights[k];
+                        if (bw <= 0.0001f || accumCount >= 16) continue;
+                        accumBones[accumCount] = nearestDonor.BoneIndices[k];
+                        accumWeights[accumCount] = bw;
+                        accumCount++;
+                    }
+                }
+            }
+
             for (int top = 0; top < 4; top++)
             {
                 int bestIdx = -1;
@@ -609,7 +716,7 @@ namespace DeadlockPlayground.Importer
             }
             else
             {
-                outIndices[outOffset + 0] = 0;
+                outIndices[outOffset + 0] = fallbackBoneIndex >= 0 ? fallbackBoneIndex : 0;
                 outWeights[outOffset + 0] = 1.0f;
             }
         }

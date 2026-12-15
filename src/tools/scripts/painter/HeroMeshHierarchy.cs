@@ -75,6 +75,8 @@ namespace DeadlockPlayground.Painter
         public string HeroCodename { get; set; } = "";
         public string HeroDisplayName { get; set; } = "";
         public string HeroWipAlias { get; set; } = "";
+        public bool IsEnvironmentProp { get; private set; } = false;
+        public string TargetVmdlPath { get; private set; } = "";
 
         private bool _isAnySoloed = false;
         private readonly Dictionary<MeshInstance3D, bool> _preSoloVisibility = new();
@@ -89,13 +91,24 @@ namespace DeadlockPlayground.Painter
             CleanupGeneratedSubmeshes();
 
             HeroRoot = heroNode;
+            IsEnvironmentProp = false;
+            TargetVmdlPath = "";
+            HeroCodename = "";
+            HeroDisplayName = "";
+            HeroWipAlias = "";
             _currentHeroName = heroNode?.Name.ToString().ToLowerInvariant() ?? string.Empty;
             if (heroNode != null && GodotObject.IsInstanceValid(heroNode))
             {
+                if (heroNode.HasMeta("ModelKind") &&
+                    string.Equals(heroNode.GetMeta("ModelKind").AsString(), "EnvironmentProp", StringComparison.OrdinalIgnoreCase))
+                {
+                    IsEnvironmentProp = true;
+                }
+                if (heroNode.HasMeta("TargetVmdlPath")) TargetVmdlPath = heroNode.GetMeta("TargetVmdlPath").AsString();
                 if (heroNode.HasMeta("HeroId")) HeroCodename = heroNode.GetMeta("HeroId").AsString();
                 if (heroNode.HasMeta("HeroDisplayName")) HeroDisplayName = heroNode.GetMeta("HeroDisplayName").AsString();
                 if (heroNode.HasMeta("HeroWipFolder")) HeroWipAlias = heroNode.GetMeta("HeroWipFolder").AsString();
-                if (string.IsNullOrEmpty(HeroCodename))
+                if (!IsEnvironmentProp && string.IsNullOrEmpty(HeroCodename))
                 {
                     var catEntry = DeadlockHeroCatalog.Entries.FirstOrDefault(h =>
                         _currentHeroName.Contains(h.InternalCodename, StringComparison.OrdinalIgnoreCase) ||

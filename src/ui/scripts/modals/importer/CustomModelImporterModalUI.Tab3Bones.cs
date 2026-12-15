@@ -598,6 +598,7 @@ namespace DeadlockPlayground.UI
             addClothPopup.AddItem("Front Bangs (Head)", 0);
             addClothPopup.AddItem("Back Hair / Ponytail (Head)", 1);
             addClothPopup.AddItem("Side Hair L (Head)", 2);
+            addClothPopup.AddItem("Ears / Stiff Appendage (Head)", 7);
             addClothPopup.AddItem("Cape / Cloak (Chest)", 3);
             addClothPopup.AddItem("Skirt Flap (Pelvis)", 4);
             addClothPopup.AddSeparator();
@@ -610,6 +611,7 @@ namespace DeadlockPlayground.UI
                     case 0: SpawnSyntheticChainTemplate("hair_front", "head", new Vector3(0f, 0.06f, 0.14f), new Vector3(0f, -0.94f, 0.34f), 0.24f, 0.10f, 3, PhysicsPresetCatalog.ShortHairBangsId); break;
                     case 1: SpawnSyntheticChainTemplate("hair_back", "head", new Vector3(0f, 0.04f, -0.15f), new Vector3(0f, -0.92f, -0.38f), 0.42f, 0.13f, 4, PhysicsPresetCatalog.MediumHairId); break;
                     case 2: SpawnSyntheticChainTemplate("hair_side_L", "head", new Vector3(0.14f, 0.04f, 0.02f), new Vector3(0.24f, -0.97f, 0.0f), 0.32f, 0.11f, 3, PhysicsPresetCatalog.MediumHairId); break;
+                    case 7: SpawnSyntheticChainTemplate("ear_L", "head", new Vector3(0.08f, 0.14f, 0.01f), new Vector3(0.25f, 0.96f, -0.10f), 0.28f, 0.10f, 4, PhysicsPresetCatalog.EarsStiffAppendageId); break;
                     case 3: SpawnSyntheticChainTemplate("cape_center", "spine_3", new Vector3(0f, 0.08f, -0.18f), new Vector3(0f, -0.94f, -0.34f), 0.72f, 0.18f, 5, PhysicsPresetCatalog.CapeCloakId); break;
                     case 4: SpawnSyntheticChainTemplate("skirt_back", "pelvis", new Vector3(0f, -0.02f, -0.16f), new Vector3(0f, -0.95f, -0.30f), 0.48f, 0.15f, 4, PhysicsPresetCatalog.HeavySkirtDressId); break;
                     case 6:
@@ -1324,6 +1326,11 @@ namespace DeadlockPlayground.UI
                         if (_showColliders) RedrawColliderWireframe();
                     }
                 });
+            _sliderSelColRadius.DragEnded += (changed) =>
+            {
+                if (changed && !_isUpdatingChainInspector)
+                    RefreshUneditedCollidersClearanceLive();
+            };
 
             _chkSelStrayUnlimited = new CheckBox
             {
@@ -1447,8 +1454,8 @@ namespace DeadlockPlayground.UI
             (_sliderSelAngleLimit, _lblValAngleLimit) = AddExplainedSlider(
                 sliderStack,
                 "Angle / Hinge Limit (°)",
-                "Jiggle: max cone deflection (6–60°). Cloth Chain: stiff_hinge_angle out-of-plane swing limit (5–140°).",
-                5.0, 140.0, 1.0, "F0",
+                "Jiggle Bounce: max cone deflection (6–60°). Cloth Chain Ribbon: stiff_hinge_angle limit (10–120°). Not used by 1D ClothChain ropes or Proxy Sheets.",
+                6.0, 120.0, 1.0, "F0",
                 (v) =>
                 {
                     if (_lblValAngleLimit != null) _lblValAngleLimit.Text = $"{v:F0}°";
@@ -1462,8 +1469,8 @@ namespace DeadlockPlayground.UI
             (_sliderSelTwistRelax, _lblValTwistRelax) = AddExplainedSlider(
                 sliderStack,
                 "Twist Relaxation (ClothChain)",
-                "Torsion spring strength resisting axial twisting along ClothChain strands (0.0–2.0, default 1.0).",
-                0.0, 2.0, 0.05, "F2",
+                "Torsion spring resisting axial twisting along ClothChain strands (0.05–2.0, default 1.0; minimum 0.05 so Source 2 always compiles FeTwistConstraints).",
+                PhysicsParamResolver.ClothChainMinTwistRelax, 2.0, 0.05, "F2",
                 (v) =>
                 {
                     if (_lblValTwistRelax != null) _lblValTwistRelax.Text = $"{v:F2}";
@@ -1492,6 +1499,7 @@ namespace DeadlockPlayground.UI
                 if (!_isUpdatingChainInspector && _selectedChain != null)
                 {
                     _selectedChain.EnableRibbonExtrude = on;
+                    SyncModeAwareInspectorVisibility();
                     ApplyChainParamsLiveToDriver();
                 }
             };
@@ -2588,7 +2596,8 @@ namespace DeadlockPlayground.UI
                         };
                         rowBtn.AddChild(chkPhys);
 
-                        string simTag = chain.Simulation switch
+                        var effSimBadge = PhysicsParamResolver.ResolveEffectiveSimulationKind(chain);
+                        string simTag = effSimBadge switch
                         {
                             SimulationKind.ProxyCloth => "Proxy",
                             SimulationKind.Cloth => "Cloth",
@@ -2724,15 +2733,18 @@ namespace DeadlockPlayground.UI
                         break;
                     }
                 }
+                var effSim = PhysicsParamResolver.ResolveEffectiveSimulationKind(_selectedChain);
+                if (_selectedChain.Simulation != effSim)
+                    _selectedChain.Simulation = effSim;
                 for (int i = 0; i < _optSelChainSim.ItemCount; i++)
                 {
-                    if (_optSelChainSim.GetItemId(i) == (int)_selectedChain.Simulation)
+                    if (_optSelChainSim.GetItemId(i) == (int)effSim)
                     {
                         _optSelChainSim.Select(i);
                         break;
                     }
                 }
-                SyncPhysicsTypeSegmentedUI(_selectedChain.Simulation);
+                SyncPhysicsTypeSegmentedUI(effSim);
                 RefreshChainPaintQuickBones();
                 _optSelChainAnchor.Clear();
                 var anchors = GetHeroSocketBoneNames();
@@ -2771,17 +2783,17 @@ namespace DeadlockPlayground.UI
                 if (_lblValFriction != null) _lblValFriction.Text = $"{_selectedChain.Friction:F2}";
                 _sliderSelAngleLimit?.SetValueNoSignal(_selectedChain.AngleLimitDeg);
                 if (_lblValAngleLimit != null) _lblValAngleLimit.Text = $"{_selectedChain.AngleLimitDeg:F0}°";
-                _sliderSelTwistRelax?.SetValueNoSignal(_selectedChain.TwistRelax);
-                if (_lblValTwistRelax != null) _lblValTwistRelax.Text = $"{_selectedChain.TwistRelax:F2}";
+                float displayTwist = MathF.Max(_selectedChain.TwistRelax, PhysicsParamResolver.ClothChainMinTwistRelax);
+                _sliderSelTwistRelax?.SetValueNoSignal(displayTwist);
+                if (_lblValTwistRelax != null) _lblValTwistRelax.Text = $"{displayTwist:F2}";
 
-                bool isClothChain = _selectedChain.Simulation == SimulationKind.Cloth;
-                if (_boxClothExtrudeSection != null) _boxClothExtrudeSection.Visible = isClothChain;
                 _chkSelEnableRibbonExtrude?.SetPressedNoSignal(_selectedChain.EnableRibbonExtrude);
                 _optSelExtrudeAxis?.Select(Math.Clamp(_selectedChain.ExtrudeForwardAxis, 0, 5) % 3);
                 _sliderSelExtrudeTwist?.SetValueNoSignal(_selectedChain.ExtrudeTwistDeg);
                 if (_lblValExtrudeTwist != null) _lblValExtrudeTwist.Text = $"{_selectedChain.ExtrudeTwistDeg:F0}°";
                 _sliderSelExtrudeRadius?.SetValueNoSignal(_selectedChain.ExtrudeRadiusInches);
                 if (_lblValExtrudeRadius != null) _lblValExtrudeRadius.Text = $"{_selectedChain.ExtrudeRadiusInches:F1} in";
+                SyncModeAwareInspectorVisibility();
 
                 _selectedChainJointIndex = -1;
                 RefreshChainJointListUI();
@@ -2975,10 +2987,26 @@ namespace DeadlockPlayground.UI
                     : bName;
                 var ov = _selectedChain.FindJointOverride(bName, appName);
 
-                float t = bones.Count > 1 ? k / (float)(bones.Count - 1) : 0f;
-                var defResolved = PhysicsParamResolver.ResolveClothNode(_selectedChain, t, k == 0, null);
-
+                // Exact Source 2 / CustomJiggleBoneDriver / CustomModelExporter t-curve:
+                // pinned/non-simulating joints sit at t = 0.0; simulating joints span (simCursor + 1) / simTotal.
+                int simTotal = 0;
+                int simRankForK = 0;
+                for (int bi = 0; bi < bones.Count; bi++)
+                {
+                    string bnI = bones[bi];
+                    string appI = (_selectedChain.AppendedHeroBoneNames != null && bi < _selectedChain.AppendedHeroBoneNames.Count)
+                        ? _selectedChain.AppendedHeroBoneNames[bi]
+                        : bnI;
+                    bool simI = _selectedChain.FindJointOverride(bnI, appI)?.Simulate ?? true;
+                    if (simI)
+                    {
+                        simTotal++;
+                        if (bi == k) simRankForK = simTotal;
+                    }
+                }
                 bool sim = ov?.Simulate ?? true;
+                float t = (!sim || simTotal <= 0) ? 0f : simRankForK / (float)simTotal;
+                var defResolved = PhysicsParamResolver.ResolveClothNode(_selectedChain, t, !sim, null);
                 float goal = ov?.GoalStrength ?? defResolved.GoalStrengthInput;
                 float damp = ov?.GoalDamping ?? defResolved.GoalDamping;
                 float col = ov?.CollisionRadiusInches ?? defResolved.CollisionRadiusInches;
@@ -3037,7 +3065,10 @@ namespace DeadlockPlayground.UI
         private void SyncClothSubdivisionCardUI()
         {
             if (_boxClothSubdivCard == null) return;
-            if (_selectedChain == null || _selectedChain.Simulation != SimulationKind.ProxyCloth)
+            var effSim = _selectedChain != null
+                ? PhysicsParamResolver.ResolveEffectiveSimulationKind(_selectedChain)
+                : SimulationKind.Cloth;
+            if (_selectedChain == null || _selectedChain.IsSynthetic || effSim != SimulationKind.ProxyCloth)
             {
                 _boxClothSubdivCard.Visible = false;
                 return;
@@ -3700,47 +3731,113 @@ namespace DeadlockPlayground.UI
             return (slider, lblVal);
         }
 
+        private void RefreshUneditedCollidersClearanceLive()
+        {
+            if (_previewHeroSkeleton == null || !GodotObject.IsInstanceValid(_previewHeroSkeleton) ||
+                _bodyCollisionCapsules == null || _bodyCollisionCapsules.Count == 0 ||
+                _boneChains == null || _boneChains.Count == 0)
+                return;
+            BodyColliderAutoFitter.ApplyClothBindPoseClearance(_previewHeroSkeleton, _bodyCollisionCapsules, _boneChains);
+            ApplyBodyCollidersLiveToDriver();
+        }
+
         private void SetSelectedChainSimulationKind(SimulationKind kind)
         {
             if (_selectedChain == null) return;
             _selectedChain.Simulation = kind;
+            var effKind = PhysicsParamResolver.ResolveEffectiveSimulationKind(_selectedChain);
+            _selectedChain.Simulation = effKind;
             for (int i = 0; i < _optSelChainSim.ItemCount; i++)
             {
-                if (_optSelChainSim.GetItemId(i) == (int)kind)
+                if (_optSelChainSim.GetItemId(i) == (int)effKind)
                 {
                     _optSelChainSim.Select(i);
                     break;
                 }
             }
-            SyncPhysicsTypeSegmentedUI(kind);
+            SyncPhysicsTypeSegmentedUI(effKind);
+            SyncClothSubdivisionCardUI();
+            SyncModeAwareInspectorVisibility();
             ApplyChainParamsLiveToDriver();
             RefreshClothingChainsPanel();
         }
 
         private void SyncPhysicsTypeSegmentedUI(SimulationKind kind)
         {
+            var effKind = _selectedChain != null
+                ? PhysicsParamResolver.ResolveEffectiveSimulationKind(_selectedChain)
+                : kind;
+            bool isSynthetic = _selectedChain?.IsSynthetic == true;
             SimulationKind[] order = { SimulationKind.ProxyCloth, SimulationKind.Cloth, SimulationKind.Jiggle };
             for (int i = 0; i < _chainSimSegButtons.Length && i < order.Length; i++)
             {
                 var b = _chainSimSegButtons[i];
                 if (b == null) continue;
-                bool active = order[i] == kind;
+                bool active = order[i] == effKind;
                 b.SetPressedNoSignal(active);
                 b.ThemeTypeVariation = active ? "ImporterPrimaryButton" : "ToolbarButton";
+                if (order[i] == SimulationKind.ProxyCloth)
+                {
+                    b.Disabled = isSynthetic;
+                    b.TooltipText = isSynthetic
+                        ? "Proxy Sheet is unavailable for standalone custom synthetic chains — use Cloth Chain or Jiggle Bounce for 1:1 in-game parity."
+                        : "Stitches adjacent hair/skirt strands into a continuous Source 2 cloth sheet with cross-strand stabilization.";
+                }
             }
             if (_lblSelChainSimHint != null)
             {
-                _lblSelChainSimHint.Text = kind switch
+                _lblSelChainSimHint.Text = effKind switch
                 {
                     SimulationKind.ProxyCloth => "Proxy Sheet: stitches neighbor strands into one smooth fabric sheet (best for multi-strand back hair, skirts, capes).",
-                    SimulationKind.Cloth => "Cloth Chain: independent flexible bone strand with body-capsule deflection (best for ponytails, tails, ribbons).",
-                    _ => "Jiggle Bounce: tight rigid rotational bounce with zero hair/capsule collision (best for glutes, breasts, ears, pouches)."
+                    SimulationKind.Cloth => isSynthetic
+                        ? "Cloth Chain (1D Rope): independent bone strand with body-capsule collision and exact sculpted tip (matches Source 2 ClothChain 1:1; use Jiggle Bounce for a strict cone angle limit)."
+                        : "Cloth Chain: independent flexible bone strand with body-capsule deflection (best for ponytails, tails, ribbons).",
+                    _ => "Jiggle Bounce: spring-damper rotational bounce with strict cone Angle Limit and zero body-capsule collision (best for ears, horns, bust, pouches)."
                 };
             }
-            if (_boxClothExtrudeSection != null)
+            SyncModeAwareInspectorVisibility();
+        }
+
+        private void SyncModeAwareInspectorVisibility()
+        {
+            if (_selectedChain == null) return;
+            var effSim = PhysicsParamResolver.ResolveEffectiveSimulationKind(_selectedChain);
+            bool isSynthetic = _selectedChain.IsSynthetic;
+            bool isJiggle = effSim == SimulationKind.Jiggle;
+            bool isCloth = effSim == SimulationKind.Cloth;
+            bool isProxy = effSim == SimulationKind.ProxyCloth;
+            bool showAngleLimit = isJiggle || (isCloth && _selectedChain.EnableRibbonExtrude);
+
+            static void SetSliderBlockVisible(HSlider slider, bool visible)
             {
-                _boxClothExtrudeSection.Visible = (kind == SimulationKind.Cloth);
+                if (slider?.GetParent() is Control block)
+                    block.Visible = visible;
             }
+
+            SetSliderBlockVisible(_sliderSelColRadius, !isJiggle);
+            if (_chkSelStrayUnlimited != null) _chkSelStrayUnlimited.Visible = !isJiggle;
+            SetSliderBlockVisible(_sliderSelStrayRadius, !isJiggle);
+            if (_chkSelPlanarizeBack != null) _chkSelPlanarizeBack.Visible = !isJiggle;
+            if (_chkSelFloorCollision != null) _chkSelFloorCollision.Visible = !isJiggle;
+            if (_chkSelOpenSheet != null) _chkSelOpenSheet.Visible = isProxy && !isSynthetic;
+            if (_chkSelAnchorFreeRotate != null) _chkSelAnchorFreeRotate.Visible = isProxy && !isSynthetic;
+            SetSliderBlockVisible(_sliderSelFriction, !isJiggle);
+            SetSliderBlockVisible(_sliderSelAngleLimit, showAngleLimit);
+            if (showAngleLimit && _sliderSelAngleLimit != null)
+            {
+                _sliderSelAngleLimit.MinValue = isJiggle ? 6.0 : PhysicsParamResolver.ClothChainMinHingeAngleDeg;
+                _sliderSelAngleLimit.MaxValue = isJiggle ? 60.0 : PhysicsParamResolver.ClothChainMaxHingeAngleDeg;
+                if (_sliderSelAngleLimit.GetParent() is Control angleBlock &&
+                    angleBlock.GetChildCount() > 0 &&
+                    angleBlock.GetChild(0) is Control hdr &&
+                    hdr.GetChildCount() > 0 &&
+                    hdr.GetChild(0) is Label lblAngleTitle)
+                {
+                    lblAngleTitle.Text = isJiggle ? "Max Cone Angle (°)" : "Ribbon Hinge Limit (°)";
+                }
+            }
+            SetSliderBlockVisible(_sliderSelTwistRelax, isCloth);
+            if (_boxClothExtrudeSection != null) _boxClothExtrudeSection.Visible = isCloth;
         }
 
         private void ToggleChainWeightPaintInPhysics(bool open)
@@ -5873,12 +5970,18 @@ namespace DeadlockPlayground.UI
             }
             mirror.SyntheticOriginHeroSpace = new Vector3(-mirror.SyntheticOriginHeroSpace.X, mirror.SyntheticOriginHeroSpace.Y, mirror.SyntheticOriginHeroSpace.Z);
             mirror.SyntheticDirectionHeroSpace = new Vector3(-mirror.SyntheticDirectionHeroSpace.X, mirror.SyntheticDirectionHeroSpace.Y, mirror.SyntheticDirectionHeroSpace.Z);
-            if (mirror.SyntheticJointPositionsHeroSpace != null)
+            if (mirror.SyntheticJointPositionsHeroSpace != null && mirror.SyntheticJointPositionsHeroSpace.Count > 0)
             {
                 for (int i = 0; i < mirror.SyntheticJointPositionsHeroSpace.Count; i++)
                 {
                     var p = mirror.SyntheticJointPositionsHeroSpace[i];
                     mirror.SyntheticJointPositionsHeroSpace[i] = new Vector3(-p.X, p.Y, p.Z);
+                }
+                mirror.SyntheticOriginHeroSpace = mirror.SyntheticJointPositionsHeroSpace[0];
+                if (mirror.SyntheticJointPositionsHeroSpace.Count >= 2 &&
+                    (mirror.SyntheticJointPositionsHeroSpace[1] - mirror.SyntheticJointPositionsHeroSpace[0]).LengthSquared() > 1e-6f)
+                {
+                    mirror.SyntheticDirectionHeroSpace = (mirror.SyntheticJointPositionsHeroSpace[1] - mirror.SyntheticJointPositionsHeroSpace[0]).Normalized();
                 }
             }
 

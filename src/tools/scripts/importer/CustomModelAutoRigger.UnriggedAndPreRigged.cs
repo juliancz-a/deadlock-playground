@@ -188,6 +188,59 @@ namespace DeadlockPlayground.Importer
                         TryApplySkinWeightOverrideSkeletonIndices(
                             options, srcMi.Name.ToString(), s, vCount, heroSkeleton, boneIndices, boneWeights);
 
+                    int propFallbackBoneIdx = ResolvePrimaryDeformFallbackBone(heroSkeleton, donorCloud);
+
+                    // Self-heal saved .dpp overrides on non-humanoid props that accidentally painted onto non-mesh
+                    // conversion scaffolding bones (e.g. "root" on Sinner's Sacrifice whose .vmdl_c bind pose differs
+                    // by 120 deg from .vnmskel's identity reference pose).
+                    if (hasSurfaceOverride && isNonHumanoidProp && heroSkeleton.HasMeta("NonMeshVanillaBones"))
+                    {
+                        var nonMeshArr = heroSkeleton.GetMeta("NonMeshVanillaBones").AsStringArray();
+                        if (nonMeshArr != null && nonMeshArr.Length > 0 && propFallbackBoneIdx >= 0)
+                        {
+                            var nonMeshIndices = new HashSet<int>();
+                            foreach (string nmName in nonMeshArr)
+                            {
+                                int nmi = heroSkeleton.FindBone(nmName);
+                                if (nmi >= 0 && nmi != propFallbackBoneIdx)
+                                    nonMeshIndices.Add(nmi);
+                            }
+                            if (nonMeshIndices.Count > 0)
+                            {
+                                for (int v = 0; v < vCount; v++)
+                                {
+                                    int baseOff = v * 4;
+                                    bool touched = false;
+                                    for (int k = 0; k < 4; k++)
+                                    {
+                                        if (boneWeights[baseOff + k] > 0.0001f && nonMeshIndices.Contains(boneIndices[baseOff + k]))
+                                        {
+                                            boneIndices[baseOff + k] = propFallbackBoneIdx;
+                                            touched = true;
+                                        }
+                                    }
+                                    if (touched)
+                                    {
+                                        // Collapse duplicate propFallbackBoneIdx slots
+                                        for (int a = 0; a < 4; a++)
+                                        {
+                                            if (boneWeights[baseOff + a] <= 0f) continue;
+                                            for (int b = a + 1; b < 4; b++)
+                                            {
+                                                if (boneWeights[baseOff + b] > 0f && boneIndices[baseOff + b] == boneIndices[baseOff + a])
+                                                {
+                                                    boneWeights[baseOff + a] += boneWeights[baseOff + b];
+                                                    boneWeights[baseOff + b] = 0f;
+                                                    boneIndices[baseOff + b] = 0;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     int effectiveKNearest = (isNonHumanoidProp && heroSkeleton.GetBoneCount() <= 12)
                         ? Math.Min(options.KNearest, 3)
                         : options.KNearest;
@@ -210,7 +263,8 @@ namespace DeadlockPlayground.Importer
                                 cellSize,
                                 boneIndices,
                                 boneWeights,
-                                v * 4);
+                                v * 4,
+                                propFallbackBoneIdx);
                         });
                     }
                     swKnnStep.Stop();

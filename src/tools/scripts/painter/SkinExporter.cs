@@ -83,6 +83,8 @@ namespace DeadlockPlayground.Painter
         public Dictionary<(string subKey, MaterialTextureChannel channel), Image> PreExtractedChannelOriginalsBySubmesh { get; set; } = new();
         public HashSet<string> ExcludedAssetVpkPaths { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public bool PreserveBaseAlpha { get; set; } = true;
+        public bool AutoShatterBreakPieces { get; set; } = false;
+        public bool SuppressVanillaBreakPieces { get; set; } = false;
         public HashSet<string> SubmeshesWithEditedAlpha { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> SubmeshesWithEditedBaseTexture { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     }
@@ -463,7 +465,10 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     : (vpkLoader?.LastLoadedVmdlPath?.Replace('\\', '/').TrimStart('/') ?? "");
                 if (string.IsNullOrEmpty(resolvedHeroVmdlPath))
                 {
-                    resolvedHeroVmdlPath = DeadlockHeroCatalog.ResolveHero(config.HeroCodename)?.VmdlRelativePath;
+                    if (DeadlockEnvironmentCatalog.IsEnvironmentKey(config.HeroCodename))
+                        resolvedHeroVmdlPath = DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(config.HeroCodename);
+                    else
+                        resolvedHeroVmdlPath = DeadlockHeroCatalog.ResolveHero(config.HeroCodename)?.VmdlRelativePath;
                 }
                 if (string.IsNullOrEmpty(resolvedHeroVmdlPath))
                 {
@@ -499,9 +504,37 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     deadlockGamePath: config.DeadlockGamePath,
                     preservedChains: exportedPhysicsChains
                 );
-                if (preExtractedCustomBundle != null && !string.IsNullOrWhiteSpace(config.SourceModVpkPath))
+                if (preExtractedCustomBundle != null)
                 {
-                    preExtractedCustomBundle.SourceModVpkPath = config.SourceModVpkPath;
+                    if (!string.IsNullOrWhiteSpace(config.SourceModVpkPath))
+                        preExtractedCustomBundle.SourceModVpkPath = config.SourceModVpkPath;
+                    preExtractedCustomBundle.AutoShatterBreakPieces = config.AutoShatterBreakPieces;
+                    preExtractedCustomBundle.SuppressVanillaBreakPieces = config.SuppressVanillaBreakPieces;
+
+                    var wsHeroes = DeadlockPlayground.Workspace.ModWorkspaceSession.Instance?.Manifest?.Heroes;
+                    if (wsHeroes != null)
+                    {
+                        DeadlockPlayground.Workspace.WorkspaceHeroEntry matchedHeroEntry = null;
+                        if (!string.IsNullOrWhiteSpace(config.HeroCodename) &&
+                            wsHeroes.TryGetValue(config.HeroCodename, out var directEntry))
+                        {
+                            matchedHeroEntry = directEntry;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(resolvedHeroVmdlPath))
+                        {
+                            matchedHeroEntry = wsHeroes.Values.FirstOrDefault(h =>
+                                h != null && !string.IsNullOrWhiteSpace(h.TargetVmdlPath) &&
+                                string.Equals(
+                                    h.TargetVmdlPath.Replace('\\', '/').TrimStart('/'),
+                                    resolvedHeroVmdlPath.Replace('\\', '/').TrimStart('/'),
+                                    StringComparison.OrdinalIgnoreCase));
+                        }
+                        if (matchedHeroEntry?.CustomModel?.BreakableShatter != null)
+                        {
+                            preExtractedCustomBundle.BreakableShatter = matchedHeroEntry.CustomModel.BreakableShatter.ToConfig();
+                        }
+                    }
+                    CustomModelExporter.PreloadBreakableCustomPiecesOnMainThread(preExtractedCustomBundle);
                 }
 
                 // Register kept visible vanilla props & split composite surfaces (e.g. shotgun, crossbow, stake)
@@ -1916,6 +1949,14 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         }
                     }
                 }
+            }
+
+            if (DeadlockEnvironmentCatalog.IsEnvironmentKey(cleanHero))
+            {
+                string envVmdl = DeadlockEnvironmentCatalog.ResolveVmdlPathFromStableKey(cleanHero);
+                string envDir = Path.GetDirectoryName(envVmdl)?.Replace('\\', '/');
+                if (!string.IsNullOrEmpty(envDir))
+                    return envDir;
             }
 
             var entry = DeadlockHeroCatalog.ResolveHero(cleanHero) ?? DeadlockHeroCatalog.GetByPath(cleanHero);
@@ -4146,6 +4187,11 @@ $@"<!-- dmx encoding keyvalues2_noids 1 format vtex 1 -->
                 RedirectStandardOutput = true,
                 RedirectStandardError = true
             };
+            CsdkGameInfoHealthService.PrepareCompilerStartInfo(psi, compilerExe, arguments, out string healthDiag);
+            if (!string.IsNullOrEmpty(healthDiag))
+            {
+                progress?.Report(new ExportProgressReport(activeProgress, $"[INFO] {healthDiag}"));
+            }
 
             int exitCode = 0;
             using (var process = new Process { StartInfo = psi })

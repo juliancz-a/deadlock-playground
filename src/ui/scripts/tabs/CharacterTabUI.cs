@@ -24,6 +24,12 @@ public partial class CharacterTabUI : VBoxContainer
     [Export] private Button _btnBrowseHeroGallery;
     [Export] private Button _btnExtraModels;
     [Export] private Button _btnBrowseModGallery;
+    private Button _btnBrowseEnvironmentModels;
+    private TextureRect _texEnvironmentModels;
+    private OptionButton _optPropBreakPieces;
+    private Button _btnRestoreFullProp;
+    private Button _btnTogglePropAmbientVfx;
+    private bool _isSyncingBreakPiecesUi = false;
     [Export] private Button _btnCloseParticle;
     [Export] private Button _btnRestoreCharacter;
     [Export] private Button _btnImportCustomModel;
@@ -87,6 +93,10 @@ public partial class CharacterTabUI : VBoxContainer
 
         _btnBrowseModGallery ??= GetNodeOrNull<Button>("HeroSelectGroup/PrimaryActionButtons/BtnBrowseModGallery")
                               ?? FindChild("BtnBrowseModGallery", true, false) as Button;
+
+        _btnBrowseEnvironmentModels ??= GetNodeOrNull<Button>("HeroSelectGroup/BtnBrowseEnvironmentModels")
+                                     ?? FindChild("BtnBrowseEnvironmentModels", true, false) as Button;
+        _texEnvironmentModels ??= FindChild("TexEnvironmentModels", true, false) as TextureRect;
 
         _secondaryActionButtons ??= GetNodeOrNull<Control>("HeroSelectGroup/SecondaryActionButtons")
                                  ?? FindChild("SecondaryActionButtons", true, false) as Control;
@@ -211,11 +221,25 @@ public partial class CharacterTabUI : VBoxContainer
     {
         if (_btnShowAll != null) _btnShowAll.Disabled = !enabled;
         if (_btnHideAccessories != null) _btnHideAccessories.Disabled = !enabled;
-        bool hasHeroOrModel = enabled || _currentHeroNode != null || _vpkLoader?.CurrentHeroNode != null;
+        bool hasHeroOrModel = enabled
+            || (_currentHeroNode != null && GodotObject.IsInstanceValid(_currentHeroNode) && !_currentHeroNode.IsQueuedForDeletion())
+            || (_vpkLoader?.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode) && !_vpkLoader.CurrentHeroNode.IsQueuedForDeletion());
         if (_btnBrowseParticles != null) _btnBrowseParticles.Disabled = !hasHeroOrModel;
         if (_btnExtraModels != null) _btnExtraModels.Disabled = !hasHeroOrModel;
-        if (_btnImportCustomModel != null) _btnImportCustomModel.Disabled = !hasHeroOrModel;
-        if (_btnEditVanillaMesh != null) _btnEditVanillaMesh.Disabled = !hasHeroOrModel;
+        if (_btnImportCustomModel != null)
+        {
+            _btnImportCustomModel.Disabled = !hasHeroOrModel;
+            _btnImportCustomModel.Visible = hasHeroOrModel;
+        }
+        if (_btnImportAccessory != null)
+        {
+            _btnImportAccessory.Visible = hasHeroOrModel;
+        }
+        if (_btnEditVanillaMesh != null)
+        {
+            _btnEditVanillaMesh.Disabled = !hasHeroOrModel;
+            _btnEditVanillaMesh.Visible = hasHeroOrModel;
+        }
         UpdateImportAccessoryButtonState(hasHeroOrModel);
         if (_submeshContainer != null)
         {
@@ -245,6 +269,89 @@ public partial class CharacterTabUI : VBoxContainer
                     UpdateContextualButtonsVisibility();
                 }
             };
+
+            // Dynamically create Environment Prop companion controls (Breakable Pieces switcher, Restore Full Prop, Ambient VFX)
+            var ctxParent = _btnRestoreCharacter.GetParent();
+            if (ctxParent != null && _optPropBreakPieces == null)
+            {
+                _optPropBreakPieces = new OptionButton
+                {
+                    Name = "OptPropBreakPieces",
+                    Visible = false,
+                    FitToLongestItem = false,
+                    ClipText = true,
+                    TextOverrunBehavior = TextServer.OverrunBehavior.TrimEllipsis,
+                    CustomMinimumSize = new Vector2(0, 30),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Switch to any breakable shatter piece belonging to this environment prop"
+                };
+                _optPropBreakPieces.ItemSelected += async (idx) =>
+                {
+                    if (_isSyncingBreakPiecesUi || idx <= 0 || _vpkLoader == null) return;
+                    int pieceIdx = (int)idx - 1;
+                    if (pieceIdx >= 0 && pieceIdx < _vpkLoader.CurrentPropBreakPieces.Count)
+                    {
+                        var piece = _vpkLoader.CurrentPropBreakPieces[pieceIdx];
+                        await _vpkLoader.LoadEnvironmentBreakPieceAsync(piece);
+                        await RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(piece.StableKey);
+                        UpdateContextualButtonsVisibility();
+                    }
+                };
+                ctxParent.AddChild(_optPropBreakPieces);
+
+                _btnRestoreFullProp = new Button
+                {
+                    Name = "BtnRestoreFullProp",
+                    Text = "Restore Full Prop Model",
+                    Visible = false,
+                    CustomMinimumSize = new Vector2(0, 30),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Return from this breakable piece back to the intact parent prop model"
+                };
+                _btnRestoreFullProp.Pressed += async () =>
+                {
+                    if (_vpkLoader != null && _vpkLoader.ParentFullPropEntry != null)
+                    {
+                        string parentKey = _vpkLoader.ParentFullPropEntry.StableKey;
+                        await _vpkLoader.RestoreParentFullPropAsync();
+                        await RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(parentKey);
+                        UpdateContextualButtonsVisibility();
+                    }
+                };
+                ctxParent.AddChild(_btnRestoreFullProp);
+
+                _btnTogglePropAmbientVfx = new Button
+                {
+                    Name = "BtnTogglePropAmbientVfx",
+                    Text = "Show Prop Ambient VFX",
+                    ToggleMode = true,
+                    Visible = false,
+                    CustomMinimumSize = new Vector2(0, 30),
+                    SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    TooltipText = "Preview this prop's in-game GameDataList ambient particle effect (e.g. Sinner's Sacrifice Vault souls)"
+                };
+                _btnTogglePropAmbientVfx.Toggled += (on) =>
+                {
+                    var st = GetOrCreateParticleStage();
+                    if (st == null || _vpkLoader == null) return;
+                    if (on && _vpkLoader.CurrentPropAmbientParticles.Count > 0)
+                    {
+                        string vpcf = _vpkLoader.CurrentPropAmbientParticles[0];
+                        string vName = Path.GetFileNameWithoutExtension(vpcf);
+                        LoadParticleInternal(vpcf, vName, "Prop Ambient VFX", _vpkLoader.LastLoadedHeroKey);
+                        // Keep the prop meshes visible alongside its ambient VFX (e.g. souls inside the vault)
+                        if (_vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode))
+                            _vpkLoader.CurrentHeroNode.Visible = true;
+                        _btnTogglePropAmbientVfx.Text = "Hide Prop Ambient VFX";
+                    }
+                    else
+                    {
+                        if (st.HasActiveParticle) st.UnloadActiveParticle();
+                        _btnTogglePropAmbientVfx.Text = "Show Prop Ambient VFX";
+                    }
+                };
+                ctxParent.AddChild(_btnTogglePropAmbientVfx);
+            }
         }
 
         if (_btnShowAll != null)
@@ -272,6 +379,11 @@ public partial class CharacterTabUI : VBoxContainer
             _btnBrowseModGallery.Pressed += OpenModPickerModal;
         }
 
+        if (_btnBrowseEnvironmentModels != null)
+        {
+            _btnBrowseEnvironmentModels.Pressed += OpenEnvironmentModelModal;
+        }
+
         if (_btnBrowseParticles != null)
         {
             _btnBrowseParticles.Pressed += OnBrowseParticlesPressed;
@@ -295,6 +407,7 @@ public partial class CharacterTabUI : VBoxContainer
                 {
                     Name = "BtnEditVanillaMesh",
                     Text = "Edit Vanilla Mesh...",
+                    Visible = false,
                     ThemeTypeVariation = "ToolbarButton",
                     CustomMinimumSize = new Vector2(0, 32),
                     SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
@@ -405,6 +518,76 @@ public partial class CharacterTabUI : VBoxContainer
         }
     }
 
+    public void OpenEnvironmentModelModal()
+    {
+        var modalsLayer = GetTree()?.Root?.FindChild("ModalsLayer", true, false) as Control;
+        var modal = modalsLayer?.FindChild("EnvironmentModelPickerModal", true, false) as EnvironmentModelPickerModalUI;
+        if (modal == null && modalsLayer != null)
+        {
+            modal = new EnvironmentModelPickerModalUI { Name = "EnvironmentModelPickerModal" };
+            modalsLayer.AddChild(modal);
+            modal.EnvironmentModelSelected += OnEnvironmentModelSelectedFromModal;
+            modal.ModalClosed += () =>
+            {
+                var studioUI = GetTree()?.Root?.FindChild("UIRoot", true, false) as StudioUIManager
+                            ?? GetTree()?.Root?.FindChild("StudioUIManager", true, false) as StudioUIManager;
+                studioUI?.UpdateModalsState();
+            };
+        }
+
+        if (modal != null)
+        {
+            _vpkLoader?.EnsureVpkPathResolved();
+            var basePkg = _vpkLoader?.GetOrCreateBasePackage();
+            modal.Open(basePkg, _vpkLoader?.IsEnvironmentModelLoaded == true ? _vpkLoader.LastLoadedVmdlPath : null);
+            var studioUI = GetTree()?.Root?.FindChild("UIRoot", true, false) as StudioUIManager
+                        ?? GetTree()?.Root?.FindChild("StudioUIManager", true, false) as StudioUIManager;
+            studioUI?.UpdateModalsState();
+        }
+    }
+
+    private async void OnEnvironmentModelSelectedFromModal(string vmdlPath, string displayName, string stableKey)
+    {
+        if (_vpkLoader == null || string.IsNullOrEmpty(vmdlPath)) return;
+        await DeadlockPlayground.Core.SessionCrashGuard.SafeRunAsync(async () =>
+        {
+            DeadlockPlayground.Core.SessionCrashGuard.RecordBreadcrumb(
+                $"Load environment model: {displayName ?? vmdlPath}",
+                activeHeroId: stableKey,
+                activeHeroDisplayName: displayName);
+
+            var stage = GetOrCreateParticleStage();
+            if (stage != null && stage.HasActiveParticle)
+                stage.UnloadActiveParticle();
+
+            _vpkLoader.SetActiveAddon(null, null);
+            await _vpkLoader.LoadEnvironmentModelAsync(vmdlPath, displayName, stableKey);
+
+            // Restore any staged custom 3D model / accessory for this environment prop in the active workspace
+            await RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(stableKey);
+
+            UpdateContextualButtonsVisibility();
+        }, $"Load Environment Model '{displayName ?? vmdlPath}'");
+    }
+
+    private async System.Threading.Tasks.Task RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(string stableKey)
+    {
+        if (_vpkLoader?.CurrentHeroNode == null || string.IsNullOrWhiteSpace(stableKey)) return;
+        if (DeadlockPlayground.Workspace.ModWorkspaceSession.Instance?.Manifest?.Heroes != null &&
+            DeadlockPlayground.Workspace.ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(stableKey, out var wsEntry) &&
+            (wsEntry?.CustomModel != null || (wsEntry?.Accessories != null && wsEntry.Accessories.Count > 0)))
+        {
+            bool restoredCustom = await RestoreCustomModelFromWorkspaceAsync(_vpkLoader.CurrentHeroNode, stableKey);
+            if (restoredCustom)
+            {
+                await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                var paintTab = GetTree()?.Root?.FindChild("PaintTab", true, false) as PaintTabUI;
+                if (paintTab != null && _vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode))
+                    paintTab.SetHero(_vpkLoader.CurrentHeroNode);
+            }
+        }
+    }
+
     private async void OnExtraModelSelectedFromModal(string vmdlPath, string displayName)
     {
         if (_vpkLoader == null || string.IsNullOrEmpty(vmdlPath)) return;
@@ -494,6 +677,13 @@ public partial class CharacterTabUI : VBoxContainer
     private string GetActiveHeroId(Node3D heroNode = null)
     {
         heroNode ??= _currentHeroNode ?? _vpkLoader?.CurrentHeroNode;
+        if (_vpkLoader?.IsEnvironmentModelLoaded == true && !string.IsNullOrEmpty(_vpkLoader.LastLoadedHeroKey))
+            return _vpkLoader.LastLoadedHeroKey;
+        if (heroNode != null && heroNode.HasMeta("HeroId"))
+        {
+            string metaId = heroNode.GetMeta("HeroId").AsString();
+            if (!string.IsNullOrEmpty(metaId)) return metaId;
+        }
         string heroId = _vpkLoader?.LastLoadedHeroEntry?.InternalCodename;
         if (string.IsNullOrEmpty(heroId) && heroNode != null)
             heroId = heroNode.Name.ToString().Replace("Hero_", "").ToLowerInvariant();
@@ -2115,6 +2305,16 @@ public partial class CharacterTabUI : VBoxContainer
                 if (tex != null) _texExtraModels.Texture = tex;
             }
 
+            if (_texEnvironmentModels != null)
+            {
+                var envSvgTex = Source2VsvgLoader.LoadVsvgTexture(
+                    basePkg,
+                    DeadlockEnvironmentCatalog.EnvironmentIconVsvgPath,
+                    scale: 4.0f,
+                    fallbackLocalIconResPath: "res://assets/at-icons/mesh_select.svg");
+                if (envSvgTex != null) _texEnvironmentModels.Texture = envSvgTex;
+            }
+
             if (_texHeroGallery?.Texture != null || _texModGallery?.Texture != null)
             {
                 _artworkLoaded = true;
@@ -2136,32 +2336,89 @@ public partial class CharacterTabUI : VBoxContainer
             _btnCloseParticle.Visible = hasParticle;
         }
 
+        bool isEnvModel = _vpkLoader != null && _vpkLoader.IsEnvironmentModelLoaded;
         if (_btnHideAccessories != null && GodotObject.IsInstanceValid(_btnHideAccessories))
         {
-            _btnHideAccessories.Visible = !hasParticle;
+            _btnHideAccessories.Visible = !hasParticle && !isEnvModel;
         }
 
-        bool hasExtraModel = _vpkLoader != null && _vpkLoader.IsExtraModelLoaded;
+        bool hasExtraModel = _vpkLoader != null && _vpkLoader.IsExtraModelLoaded && _vpkLoader.BaseHeroEntry != null;
         if (_btnRestoreCharacter != null && GodotObject.IsInstanceValid(_btnRestoreCharacter))
         {
             _btnRestoreCharacter.Visible = hasExtraModel;
         }
 
-        bool hasHero = _currentHeroNode != null || (_vpkLoader != null && _vpkLoader.CurrentHeroNode != null);
+        // Environment prop breakable pieces switcher & ambient VFX controls
+        if (_optPropBreakPieces != null && GodotObject.IsInstanceValid(_optPropBreakPieces))
+        {
+            var pieces = isEnvModel ? _vpkLoader?.CurrentPropBreakPieces : null;
+            bool showPieces = pieces != null && pieces.Count > 0;
+            _optPropBreakPieces.Visible = showPieces;
+            if (showPieces)
+            {
+                _isSyncingBreakPiecesUi = true;
+                _optPropBreakPieces.Clear();
+                _optPropBreakPieces.AddItem($"Breakable Pieces ({pieces.Count})...", 0);
+                for (int i = 0; i < pieces.Count; i++)
+                    _optPropBreakPieces.AddItem(pieces[i].DisplayName, i + 1);
+                _optPropBreakPieces.Select(0);
+                _isSyncingBreakPiecesUi = false;
+            }
+        }
+        if (_btnRestoreFullProp != null && GodotObject.IsInstanceValid(_btnRestoreFullProp))
+        {
+            bool hasParentProp = isEnvModel && _vpkLoader?.ParentFullPropEntry != null;
+            _btnRestoreFullProp.Visible = hasParentProp;
+            if (hasParentProp)
+                _btnRestoreFullProp.Text = $"← Back to {_vpkLoader.ParentFullPropEntry.DisplayName}";
+        }
+        if (_btnTogglePropAmbientVfx != null && GodotObject.IsInstanceValid(_btnTogglePropAmbientVfx))
+        {
+            bool hasAmbientVfx = isEnvModel && _vpkLoader?.CurrentPropAmbientParticles != null && _vpkLoader.CurrentPropAmbientParticles.Count > 0;
+            _btnTogglePropAmbientVfx.Visible = hasAmbientVfx;
+            if (hasAmbientVfx)
+            {
+                _btnTogglePropAmbientVfx.SetPressedNoSignal(hasParticle);
+                _btnTogglePropAmbientVfx.Text = hasParticle ? "Hide Prop Ambient VFX" : "Show Prop Ambient VFX";
+            }
+        }
+
+        bool hasHero = (_currentHeroNode != null && GodotObject.IsInstanceValid(_currentHeroNode) && !_currentHeroNode.IsQueuedForDeletion())
+                    || (_vpkLoader != null && _vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode) && !_vpkLoader.CurrentHeroNode.IsQueuedForDeletion());
+        if (_btnImportCustomModel != null && GodotObject.IsInstanceValid(_btnImportCustomModel))
+        {
+            _btnImportCustomModel.Visible = hasHero;
+            _btnImportCustomModel.Disabled = !hasHero;
+        }
+        if (_btnImportAccessory != null && GodotObject.IsInstanceValid(_btnImportAccessory))
+        {
+            _btnImportAccessory.Visible = hasHero;
+        }
+        if (_btnEditVanillaMesh != null && GodotObject.IsInstanceValid(_btnEditVanillaMesh))
+        {
+            _btnEditVanillaMesh.Visible = hasHero;
+            _btnEditVanillaMesh.Disabled = !hasHero;
+        }
+        bool showHeroSecondary = hasHero && !isEnvModel;
         if (_secondaryActionButtons != null && GodotObject.IsInstanceValid(_secondaryActionButtons))
         {
-            _secondaryActionButtons.Visible = hasHero;
+            _secondaryActionButtons.Visible = showHeroSecondary;
         }
         else
         {
             if (_btnExtraModels != null && GodotObject.IsInstanceValid(_btnExtraModels))
             {
-                _btnExtraModels.Visible = hasHero;
+                _btnExtraModels.Visible = showHeroSecondary;
             }
             if (_btnBrowseParticles != null && GodotObject.IsInstanceValid(_btnBrowseParticles))
             {
-                _btnBrowseParticles.Visible = hasHero;
+                _btnBrowseParticles.Visible = showHeroSecondary;
             }
+        }
+
+        if (_btnResetCustomModel != null && GodotObject.IsInstanceValid(_btnResetCustomModel))
+        {
+            _btnResetCustomModel.Text = isEnvModel ? " Reset to Original Prop " : " Reset to Original Hero ";
         }
 
         var heroNode = _currentHeroNode ?? _vpkLoader?.CurrentHeroNode;

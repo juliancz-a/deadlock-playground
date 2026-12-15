@@ -536,6 +536,12 @@ namespace DeadlockPlayground.Importer
             public List<MeshExpansionOp> ImportedMeshExpansionOps { get; set; } = new();
             /// <summary>Non-destructive mesh expansion/repair ops applied to kept vanilla Deadlock hero surfaces inside RecomputeHeroDeformations.</summary>
             public List<MeshExpansionOp> OriginalMeshExpansionOps { get; set; } = new();
+
+            /// <summary>
+            /// Optional interactive breakable fracture configuration edited in Tab 4 (Meshes) for breakable
+            /// environment props (e.g. Sinner's Sacrifice Vault, crates), persisted in .dpp and exported 1:1.
+            /// </summary>
+            public BreakableShatterConfig BreakableShatter { get; set; } = null;
         }
 
         public static float ComputeHeroHeight(Skeleton3D heroSkeleton)
