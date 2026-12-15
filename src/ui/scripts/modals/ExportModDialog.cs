@@ -478,33 +478,45 @@ public partial class ExportModDialog : CanvasLayer
 
     private void EnsureBreakPieceExportOptionsUI()
     {
-        var activeVpkLoader = GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
+        var activeVpkLoader = global::VpkLoaderTest.ActiveInstance
+                           ?? GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
         int pieceCount = (activeVpkLoader != null && activeVpkLoader.IsEnvironmentModelLoaded && activeVpkLoader.CurrentPropBreakPieces != null)
             ? activeVpkLoader.CurrentPropBreakPieces.Count
             : 0;
-        bool hasCustomMesh = _allSubmeshes != null && _allSubmeshes.Any(s => s != null && s.IsCustomImportedMesh);
+        bool hasCustomMesh = (_allSubmeshes != null && _allSubmeshes.Any(s =>
+            s != null && (s.IsCustomImportedMesh ||
+            (s.Mesh != null && GodotObject.IsInstanceValid(s.Mesh) &&
+             s.Mesh.HasMeta("IsCustomImportedMesh") && s.Mesh.GetMeta("IsCustomImportedMesh").AsBool()))))
+            || (ModWorkspaceSession.Instance?.Manifest?.Heroes != null &&
+                !string.IsNullOrWhiteSpace(_heroCodename) &&
+                ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(_heroCodename, out var wsPropHero) &&
+                wsPropHero?.CustomModel != null);
         bool show = pieceCount > 0 && hasCustomMesh;
 
-        if (_chkAutoShatterPieces == null && _btnDownloadCsdk != null)
+        if (_chkAutoShatterPieces == null)
         {
-            var vboxRoot = _btnDownloadCsdk.GetParent()?.GetParent();
-            if (vboxRoot != null)
+            var installBox = _chkInstallCitadel?.GetParent() as Container
+                          ?? GetNodeOrNull<Container>("DialogPanel/Margin/VBox/VBoxInstall")
+                          ?? _btnDownloadCsdk?.GetParent()?.GetParent() as Container;
+            if (installBox != null)
             {
-                var row = new HBoxContainer { Name = "HBoxBreakPieceOptions" };
-                row.AddThemeConstantOverride("separation", 12);
+                var box = new VBoxContainer { Name = "VBoxBreakPieceOptions" };
+                box.AddThemeConstantOverride("separation", 4);
 
                 _chkAutoShatterPieces = new CheckBox
                 {
                     Name = "ChkAutoShatterPieces",
                     Text = $"Auto-Shatter into Breakable Pieces ({pieceCount})",
                     ButtonPressed = true,
+                    AutowrapMode = TextServer.AutowrapMode.WordSmart,
                     TooltipText = "Automatically slices your custom 3D prop into each vanilla breakable piece (piece*.vmdl_c) with convex physics hulls so it shatters cleanly in-game."
                 };
                 _chkSuppressBreakPieces = new CheckBox
                 {
                     Name = "ChkSuppressBreakPieces",
-                    Text = "Hide Vanilla Break Pieces on Death",
+                    Text = "Hide Vanilla Break Pieces on Death (Clean Vanish)",
                     ButtonPressed = false,
+                    AutowrapMode = TextServer.AutowrapMode.WordSmart,
                     TooltipText = "Suppresses vanilla breakable shards on death (clean vanish) without compiling separate piece*.vmdl_c files."
                 };
                 _chkAutoShatterPieces.Toggled += (on) =>
@@ -515,11 +527,10 @@ public partial class ExportModDialog : CanvasLayer
                 {
                     if (on && _chkAutoShatterPieces != null) _chkAutoShatterPieces.SetPressedNoSignal(false);
                 };
-                row.AddChild(_chkAutoShatterPieces);
-                row.AddChild(_chkSuppressBreakPieces);
-                vboxRoot.AddChild(row);
-                int idx = _btnDownloadCsdk.GetParent().GetIndex();
-                vboxRoot.MoveChild(row, Math.Min(idx + 1, vboxRoot.GetChildCount() - 1));
+                box.AddChild(_chkAutoShatterPieces);
+                box.AddChild(_chkSuppressBreakPieces);
+                installBox.AddChild(box);
+                installBox.MoveChild(box, 0);
             }
         }
 
@@ -527,7 +538,7 @@ public partial class ExportModDialog : CanvasLayer
         {
             _chkAutoShatterPieces.Text = $"Auto-Shatter into Breakable Pieces ({pieceCount})";
             _chkAutoShatterPieces.Visible = show;
-            if (_chkAutoShatterPieces.GetParent() is Control parentRow) parentRow.Visible = show;
+            if (_chkAutoShatterPieces.GetParent() is Control parentBox) parentBox.Visible = show;
         }
         if (_chkSuppressBreakPieces != null)
         {

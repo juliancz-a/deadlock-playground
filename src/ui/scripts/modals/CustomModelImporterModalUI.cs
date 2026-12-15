@@ -1800,6 +1800,7 @@ namespace DeadlockPlayground.UI
                 _subViewport.PushInput(@event);
 
                 if (HandleMeshCutInput(@event)) return;
+                if (HandleBreakablePiecesInput(@event)) return;
                 if (HandleWeightPaintInput(@event)) return;
                 if (HandleImportedSculptInput(@event)) return;
                 if (HandleHeroDeformBrushInput(@event)) return;

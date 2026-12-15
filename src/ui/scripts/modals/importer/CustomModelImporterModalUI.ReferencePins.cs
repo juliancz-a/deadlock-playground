@@ -226,6 +226,7 @@ namespace DeadlockPlayground.UI
             {
                 ExitWeaponSocketHud();
             }
+            OnBreakableTabChanged(tabIdx);
             if (tabIdx != 2)
             {
                 SetSyntheticPropsExpanded(false);

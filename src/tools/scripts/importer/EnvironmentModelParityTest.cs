@@ -241,8 +241,26 @@ public partial class EnvironmentModelParityTest : SceneTree
                 Root.AddChild(vaultMi);
 
                 var vaultSkel = CustomModelAutoRigger.FindSkeleton(vaultNode);
+                Check(vaultSkel != null &&
+                      vaultSkel.HasMeta("PrimaryVanillaMeshBone") &&
+                      string.Equals(vaultSkel.GetMeta("PrimaryVanillaMeshBone").AsString(), "cog", StringComparison.OrdinalIgnoreCase),
+                    $"VpkLoaderTest stamps PrimaryVanillaMeshBone='cog' on Sinner's Sacrifice Vault (got='{vaultSkel?.GetMeta("PrimaryVanillaMeshBone").AsString()}')");
+
+                // Verify CustomModelAutoRigger.RigAndBind on an oversized 2.4m prop box (exceeding 0.20m KNN SearchRadius) assigns 0 vertices to 'root'
+                var rigSceneRoot = new Node3D { Name = "OversizedVendingTest" };
+                var rigMi = new MeshInstance3D { Name = "vending_mesh", Mesh = vaultArr };
+                rigSceneRoot.AddChild(rigMi);
+                var rigRes = CustomModelAutoRigger.RigAndBind(
+                    rigSceneRoot,
+                    vaultNode,
+                    new CustomModelAutoRigger.RiggingOptions
+                    {
+                        Method = CustomModelAutoRigger.RiggingMethod.KnnSurfaceProjection,
+                        IsPreviewOnly = true
+                    });
+                var riggedMeshes = rigRes.ContainerNode != null ? CustomModelAutoRigger.CollectMeshes(rigRes.ContainerNode) : new List<MeshInstance3D>();
                 var vaultBundle = CustomModelExporter.BuildExportBundle(
-                    new List<MeshInstance3D> { vaultMi },
+                    riggedMeshes.Count > 0 ? riggedMeshes : new List<MeshInstance3D> { vaultMi },
                     vaultSkel,
                     vaultEntry.StableKey,
                     heroModelVpkPath: vaultEntry.VmdlRelativePath,
@@ -251,22 +269,157 @@ public partial class EnvironmentModelParityTest : SceneTree
                 vaultBundle.AutoShatterBreakPieces = true;
                 var vaultRes = await CustomModelExporter.ExportAndCompileCustomModelAsync(vaultBundle);
                 bool vaultHasAg2 = false;
+                bool rootMotionParentless = false;
+                double compiledRootWeight = 0.0;
+                double compiledCogWeight = 0.0;
                 if (vaultRes.Success && File.Exists(vaultRes.CompiledVmdlCPath))
                 {
                     using var vRes = new ValveResourceFormat.Resource { FileName = vaultRes.CompiledVmdlCPath };
                     vRes.Read(vaultRes.CompiledVmdlCPath);
                     vaultHasAg2 = vRes.ExternalReferences?.ResourceRefInfoList?
                         .Any(r => r.Name != null && (r.Name.Contains(".vnmgraph", StringComparison.OrdinalIgnoreCase) || r.Name.Contains(".vnmskel", StringComparison.OrdinalIgnoreCase))) == true;
+
+                    if (vRes.DataBlock is ValveResourceFormat.ResourceTypes.Model cMdl)
+                    {
+                        var rmBone = cMdl.Skeleton.Bones.FirstOrDefault(b => string.Equals(b.Name, "root_motion", StringComparison.OrdinalIgnoreCase));
+                        rootMotionParentless = rmBone != null && rmBone.Parent == null;
+
+                        var remap = cMdl.Data.ContainsKey("m_remappingTable")
+                            ? ValveResourceFormat.Serialization.KeyValues.KVObjectExtensions.GetIntegerArray(cMdl.Data, "m_remappingTable")
+                            : Array.Empty<long>();
+                        foreach (var em in cMdl.GetEmbeddedMeshes())
+                        {
+                            var vb = em.Mesh.VBIB.VertexBuffers[0];
+                            var biField = vb.InputLayoutFields.FirstOrDefault(f => f.SemanticName == "BLENDINDICES");
+                            var bwField = vb.InputLayoutFields.FirstOrDefault(f => f.SemanticName == "BLENDWEIGHT" || f.SemanticName == "BLENDWEIGHTS");
+                            if (biField.SemanticName == null) continue;
+                            for (int v = 0; v < vb.ElementCount; v++)
+                            {
+                                int baseOff = v * (int)vb.ElementSizeInBytes;
+                                int offI = baseOff + (int)biField.Offset;
+                                for (int k = 0; k < 4; k++)
+                                {
+                                    int drawIdx = biField.Format == ValveResourceFormat.DXGI_FORMAT.R16G16B16A16_UINT
+                                        ? BitConverter.ToUInt16(vb.Data, offI + k * 2)
+                                        : vb.Data[offI + k];
+                                    float w = bwField.SemanticName != null
+                                        ? vb.Data[baseOff + (int)bwField.Offset + k] / 255f
+                                        : (k == 0 ? 1f : 0f);
+                                    if (w <= 0.001f) continue;
+                                    int skelIdx = (drawIdx >= 0 && drawIdx < remap.Length) ? (int)remap[drawIdx] : drawIdx;
+                                    string bn = (skelIdx >= 0 && skelIdx < cMdl.Skeleton.Bones.Length) ? cMdl.Skeleton.Bones[skelIdx].Name : "";
+                                    if (string.Equals(bn, "root", StringComparison.OrdinalIgnoreCase) ||
+                                        string.Equals(bn, "root_motion", StringComparison.OrdinalIgnoreCase))
+                                        compiledRootWeight += w;
+                                    else if (string.Equals(bn, "cog", StringComparison.OrdinalIgnoreCase))
+                                        compiledCogWeight += w;
+                                }
+                            }
+                        }
+                    }
                 }
                 int compiledPieceCount = vaultRes.AllowlistedVpkFiles.Keys.Count(k => k.Contains("/piece", StringComparison.OrdinalIgnoreCase) && k.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase));
                 Check(vaultRes.Success && vaultHasAg2 && compiledPieceCount >= 4,
                     $"CSDK13 compiled Sinner's Sacrifice Vault preserving AnimGraph 2 (ag2={vaultHasAg2}) + Auto-Shatter pieces (pieces={compiledPieceCount}, err='{vaultRes.ErrorMessage}')");
+                Check(rootMotionParentless && compiledRootWeight == 0.0 && compiledCogWeight > 0.0,
+                    $"Compiled Sinner's Sacrifice matches probe_nuka_cog_only parity (rootWeight={compiledRootWeight:F1}, cogWeight={compiledCogWeight:F1}, rootMotionParentless={rootMotionParentless})");
+                rigRes.ContainerNode?.QueueFree();
+                rigSceneRoot.QueueFree();
                 vaultMi.QueueFree();
 
                 // 6d. CsdkGameInfoHealthService validation check
                 bool giValid = CsdkGameInfoHealthService.EnsureHealthyCsdkGameInfo(csdkRc, out string giDir, out _);
                 Check(giValid && Directory.Exists(giDir),
                     $"CsdkGameInfoHealthService validated CSDK13 gameinfo.gi at '{giDir}'");
+            }
+
+            // 7. BreakableShatterEngine clean plane clipping, cut-face capping, island lock, and .dpp round-trip tests
+            {
+                // Low-poly 1.0 x 2.0 x 1.0 box (only 12 triangles with long 2.236m diagonals across faces, reproducing vending machine spikes)
+                var lowPolyBox = new BoxMesh { Size = new Vector3(1.0f, 2.0f, 1.0f), SubdivideWidth = 0, SubdivideHeight = 0, SubdivideDepth = 0 };
+                var boxArrays = lowPolyBox.GetMeshArrays();
+                var boxVerts = boxArrays[(int)Godot.Mesh.ArrayType.Vertex].AsVector3Array();
+                var boxNorms = boxArrays[(int)Godot.Mesh.ArrayType.Normal].AsVector3Array();
+                var boxUvs = boxArrays[(int)Godot.Mesh.ArrayType.TexUV].AsVector2Array();
+                var boxIdx = boxArrays[(int)Godot.Mesh.ArrayType.Index].AsInt32Array();
+
+                // Append a disconnected 0.3 x 0.4m "door sign" quad island in front of the box (Z = +0.62m)
+                var combVerts = new List<Vector3>(boxVerts);
+                var combNorms = new List<Vector3>(boxNorms);
+                var combUvs = new List<Vector2>(boxUvs);
+                var combIdx = new List<int>(boxIdx);
+                int doorBase = combVerts.Count;
+                combVerts.Add(new Vector3(-0.25f, 1.1f, 0.62f));
+                combVerts.Add(new Vector3( 0.25f, 1.1f, 0.62f));
+                combVerts.Add(new Vector3( 0.25f, 1.6f, 0.62f));
+                combVerts.Add(new Vector3(-0.25f, 1.6f, 0.62f));
+                for (int k = 0; k < 4; k++) { combNorms.Add(Vector3.Back); combUvs.Add(new Vector2(0.5f, 0.5f)); }
+                combIdx.AddRange(new[] { doorBase, doorBase + 1, doorBase + 2, doorBase, doorBase + 2, doorBase + 3 });
+
+                var inputSm = new BreakableShatterEngine.InputSubmesh
+                {
+                    SubmeshKey = "vending_body",
+                    MaterialName = "nuka_mat",
+                    Vertices = combVerts.ToArray(),
+                    Normals = combNorms.ToArray(),
+                    UVs = combUvs.ToArray(),
+                    Indices = combIdx.ToArray()
+                };
+
+                var vIslands = BreakableShatterEngine.ComputeVertexIslandIds(inputSm, out int islCount);
+                int doorIslandId = vIslands[doorBase];
+                Check(islCount == 2 && vIslands[0] != doorIslandId,
+                    $"BreakableShatterEngine detects 2 welded 3D mesh islands (body + door sign, count={islCount})");
+
+                string doorLockKey = BreakableShatterEngine.FormatIslandOverrideKey("vending_body", doorIslandId);
+                var shatterCfg = new BreakableShatterConfig
+                {
+                    Pattern = BreakableShatterPattern.CleanGrid,
+                    CleanPlaneClip = true,
+                    CapCutFaces = true,
+                    Jitter = 0.0f
+                };
+                shatterCfg.IslandPieceOverrides[doorLockKey] = 2;
+                shatterCfg.HiddenPieceIndices.Add(7);
+
+                var pieces = BreakableShatterEngine.BuildShatteredPieces(new[] { inputSm }, 8, shatterCfg);
+                int nonHiddenActive = pieces.Count(p => !p.IsHidden && p.Triangles.Count > 0);
+                int totalCaps = pieces.Sum(p => p.Triangles.Count(t => t.IsCapFace));
+
+                // Without CleanPlaneClip, low-poly 2.0m tall triangles keep full 2.236m diagonal edges;
+                // with CleanPlaneClip across 8 grid cells, every clipped shard's vertical span is bounded (~1.05m max)!
+                float maxPieceYHeight = 0f;
+                foreach (var p in pieces)
+                {
+                    if (p.IsHidden || p.Triangles.Count == 0 || p.PieceIndex == 2) continue;
+                    float minY = p.Triangles.Min(t => MathF.Min(t.V0.Y, MathF.Min(t.V1.Y, t.V2.Y)));
+                    float maxY = p.Triangles.Max(t => MathF.Max(t.V0.Y, MathF.Max(t.V1.Y, t.V2.Y)));
+                    maxPieceYHeight = MathF.Max(maxPieceYHeight, maxY - minY);
+                }
+
+                Check(nonHiddenActive >= 6 && pieces[7].IsHidden && pieces[7].Triangles.Count == 0,
+                    $"BreakableShatterEngine slices 8 pieces respecting HiddenPieceIndices (active={nonHiddenActive}, piece7Hidden={pieces[7].IsHidden})");
+                Check(maxPieceYHeight < 1.15f,
+                    $"CleanPlaneClip eliminates full-height 2.0m diagonal spikes on low-poly box (maxShardHeight={maxPieceYHeight:F3}m < 1.15m)");
+                Check(totalCaps > 0,
+                    $"CapCutFaces generates planar interior cross-section caps (capTris={totalCaps})");
+                Check(pieces[2].HasLockedIslands,
+                    "IslandPieceOverrides routes locked door island intact onto piece #2");
+
+                // .dpp WorkspaceCustomModelEntry round-trip check
+                var rigOpts = new CustomModelAutoRigger.RiggingOptions { BreakableShatter = shatterCfg.Clone() };
+                var wsEntry = DeadlockPlayground.Workspace.WorkspaceCustomModelEntry.FromRiggingOptions("custom_models/vending.glb", "vending.glb", rigOpts);
+                string wsJson = System.Text.Json.JsonSerializer.Serialize(wsEntry);
+                var wsDeserialized = System.Text.Json.JsonSerializer.Deserialize<DeadlockPlayground.Workspace.WorkspaceCustomModelEntry>(wsJson);
+                var restoredOpts = wsDeserialized.ToRiggingOptions();
+                bool roundTripOk = restoredOpts?.BreakableShatter != null &&
+                                   restoredOpts.BreakableShatter.Pattern == BreakableShatterPattern.CleanGrid &&
+                                   restoredOpts.BreakableShatter.CleanPlaneClip &&
+                                   restoredOpts.BreakableShatter.CapCutFaces &&
+                                   restoredOpts.BreakableShatter.HiddenPieceIndices.Contains(7) &&
+                                   restoredOpts.BreakableShatter.IslandPieceOverrides.TryGetValue(doorLockKey, out int rtPiece) &&
+                                   rtPiece == 2;
+                Check(roundTripOk, "WorkspaceCustomModelEntry (.dpp) round-trips BreakableShatterConfig cleanly");
             }
 
             thumbSvc.QueueFree();

@@ -1978,6 +1978,7 @@ namespace DeadlockPlayground.UI
 
         private void CleanupPreviewResources()
         {
+            CleanupBreakablePreviewNodes();
             _liveRigDebounceTimer?.Stop();
             _paintSurfaces.Clear();
             _baselineSkinOverrides.Clear();

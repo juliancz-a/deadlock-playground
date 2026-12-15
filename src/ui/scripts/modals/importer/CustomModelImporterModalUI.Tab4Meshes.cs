@@ -697,6 +697,11 @@ namespace DeadlockPlayground.UI
             donorScaleRow.AddChild(_btnDonorEditReset);
             donorEditBody.AddChild(donorScaleRow);
 
+            // =================================================================
+            // Section 4: Breakable Pieces & Interactive Fracture Editor (Props)
+            // =================================================================
+            BuildBreakablePiecesSection(vBox);
+
             return scroll;
         }
 

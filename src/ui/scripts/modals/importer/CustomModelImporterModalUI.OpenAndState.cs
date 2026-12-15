@@ -293,6 +293,7 @@ namespace DeadlockPlayground.UI
             _importedMeshCutMasks.Clear();
             _userRestoredHeroTargets.Clear();
             ResetImportedSculptStateForModalOpen();
+            ResetBreakablePiecesStateForModalOpen(initialOptions);
             ApplyWorkflowTabVisibility();
             _isGizmoUpdatingFromUI = true;
             if (_chkAutoAlignHandOrientation != null) _chkAutoAlignHandOrientation.SetPressedNoSignal(true);
@@ -799,6 +800,12 @@ namespace DeadlockPlayground.UI
             // 3. Restore Rigging Method (restore partial-body & imported sculpt options first)
             RestoreImportedSculptOptions(options);
             RestorePartialBodyRigOptions(options);
+            if (options.BreakableShatter != null)
+            {
+                _breakableShatterConfig = options.BreakableShatter.Clone();
+                SyncBreakableControlsFromConfig();
+                PopulateBreakPieceDropdown();
+            }
             for (int i = 0; i < _optRiggingMethod.ItemCount; i++)
             {
                 if (_optRiggingMethod.GetItemId(i) == (int)options.Method)
@@ -1899,8 +1906,19 @@ namespace DeadlockPlayground.UI
                 }
             }
 
-            // 2. Core body bones present on this hero
-            string[] corePriority = { "head", "neck_0", "spine_3", "spine_2", "pelvis", "hand_R", "hand_L", "arm_lower_R", "arm_lower_L" };
+            // 2. Authoritative primary mesh deform bone + top weighted prop bones (so environment props default to '★ cog' instead of 'root')
+            if (_previewHeroSkeleton.HasMeta("PrimaryVanillaMeshBone"))
+            {
+                string pmb = _previewHeroSkeleton.GetMeta("PrimaryVanillaMeshBone").AsString();
+                int bIdx = !string.IsNullOrWhiteSpace(pmb) ? _previewHeroSkeleton.FindBone(pmb) : -1;
+                if (bIdx >= 0 && added.Add(pmb))
+                {
+                    _optRigidBone.AddItem($"★ {pmb}", bIdx);
+                }
+            }
+
+            // 3. Core body bones present on this hero
+            string[] corePriority = { "head", "neck_0", "spine_3", "spine_2", "pelvis", "cog", "hand_R", "hand_L", "arm_lower_R", "arm_lower_L" };
             foreach (var p in corePriority)
             {
                 int bIdx = _previewHeroSkeleton.FindBone(p);

@@ -510,6 +510,31 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         preExtractedCustomBundle.SourceModVpkPath = config.SourceModVpkPath;
                     preExtractedCustomBundle.AutoShatterBreakPieces = config.AutoShatterBreakPieces;
                     preExtractedCustomBundle.SuppressVanillaBreakPieces = config.SuppressVanillaBreakPieces;
+
+                    var wsHeroes = DeadlockPlayground.Workspace.ModWorkspaceSession.Instance?.Manifest?.Heroes;
+                    if (wsHeroes != null)
+                    {
+                        DeadlockPlayground.Workspace.WorkspaceHeroEntry matchedHeroEntry = null;
+                        if (!string.IsNullOrWhiteSpace(config.HeroCodename) &&
+                            wsHeroes.TryGetValue(config.HeroCodename, out var directEntry))
+                        {
+                            matchedHeroEntry = directEntry;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(resolvedHeroVmdlPath))
+                        {
+                            matchedHeroEntry = wsHeroes.Values.FirstOrDefault(h =>
+                                h != null && !string.IsNullOrWhiteSpace(h.TargetVmdlPath) &&
+                                string.Equals(
+                                    h.TargetVmdlPath.Replace('\\', '/').TrimStart('/'),
+                                    resolvedHeroVmdlPath.Replace('\\', '/').TrimStart('/'),
+                                    StringComparison.OrdinalIgnoreCase));
+                        }
+                        if (matchedHeroEntry?.CustomModel?.BreakableShatter != null)
+                        {
+                            preExtractedCustomBundle.BreakableShatter = matchedHeroEntry.CustomModel.BreakableShatter.ToConfig();
+                        }
+                    }
+                    CustomModelExporter.PreloadBreakableCustomPiecesOnMainThread(preExtractedCustomBundle);
                 }
 
                 // Register kept visible vanilla props & split composite surfaces (e.g. shotgun, crossbow, stake)

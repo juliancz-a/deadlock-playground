@@ -293,6 +293,7 @@ public partial class CharacterTabUI : VBoxContainer
                     {
                         var piece = _vpkLoader.CurrentPropBreakPieces[pieceIdx];
                         await _vpkLoader.LoadEnvironmentBreakPieceAsync(piece);
+                        await RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(piece.StableKey);
                         UpdateContextualButtonsVisibility();
                     }
                 };
@@ -311,7 +312,9 @@ public partial class CharacterTabUI : VBoxContainer
                 {
                     if (_vpkLoader != null && _vpkLoader.ParentFullPropEntry != null)
                     {
+                        string parentKey = _vpkLoader.ParentFullPropEntry.StableKey;
                         await _vpkLoader.RestoreParentFullPropAsync();
+                        await RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(parentKey);
                         UpdateContextualButtonsVisibility();
                     }
                 };
@@ -561,23 +564,28 @@ public partial class CharacterTabUI : VBoxContainer
             await _vpkLoader.LoadEnvironmentModelAsync(vmdlPath, displayName, stableKey);
 
             // Restore any staged custom 3D model / accessory for this environment prop in the active workspace
-            if (_vpkLoader.CurrentHeroNode != null &&
-                DeadlockPlayground.Workspace.ModWorkspaceSession.Instance?.Manifest?.Heroes != null &&
-                DeadlockPlayground.Workspace.ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(stableKey, out var wsEntry) &&
-                (wsEntry?.CustomModel != null || (wsEntry?.Accessories != null && wsEntry.Accessories.Count > 0)))
-            {
-                bool restoredCustom = await RestoreCustomModelFromWorkspaceAsync(_vpkLoader.CurrentHeroNode, stableKey);
-                if (restoredCustom)
-                {
-                    await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
-                    var paintTab = GetTree()?.Root?.FindChild("PaintTab", true, false) as PaintTabUI;
-                    if (paintTab != null && _vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode))
-                        paintTab.SetHero(_vpkLoader.CurrentHeroNode);
-                }
-            }
+            await RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(stableKey);
 
             UpdateContextualButtonsVisibility();
         }, $"Load Environment Model '{displayName ?? vmdlPath}'");
+    }
+
+    private async System.Threading.Tasks.Task RestoreWorkspaceAssetsForCurrentEnvironmentPropAsync(string stableKey)
+    {
+        if (_vpkLoader?.CurrentHeroNode == null || string.IsNullOrWhiteSpace(stableKey)) return;
+        if (DeadlockPlayground.Workspace.ModWorkspaceSession.Instance?.Manifest?.Heroes != null &&
+            DeadlockPlayground.Workspace.ModWorkspaceSession.Instance.Manifest.Heroes.TryGetValue(stableKey, out var wsEntry) &&
+            (wsEntry?.CustomModel != null || (wsEntry?.Accessories != null && wsEntry.Accessories.Count > 0)))
+        {
+            bool restoredCustom = await RestoreCustomModelFromWorkspaceAsync(_vpkLoader.CurrentHeroNode, stableKey);
+            if (restoredCustom)
+            {
+                await ToSignal(GetTree(), SceneTree.SignalName.ProcessFrame);
+                var paintTab = GetTree()?.Root?.FindChild("PaintTab", true, false) as PaintTabUI;
+                if (paintTab != null && _vpkLoader.CurrentHeroNode != null && GodotObject.IsInstanceValid(_vpkLoader.CurrentHeroNode))
+                    paintTab.SetHero(_vpkLoader.CurrentHeroNode);
+            }
+        }
     }
 
     private async void OnExtraModelSelectedFromModal(string vmdlPath, string displayName)

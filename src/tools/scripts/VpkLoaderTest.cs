@@ -515,46 +515,74 @@ public partial class VpkLoaderTest : Node3D
 	{
 		CurrentPropBreakPieces.Clear();
 		CurrentPropAmbientParticles.Clear();
-		if (vrfRes == null || basePkg == null) return;
+		if (basePkg == null) return;
 
 		try
 		{
-			var extRefs = vrfRes.ExternalReferences?.ResourceRefInfoList;
-			if (extRefs == null) return;
-
 			var seenPieces = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 			var seenParticles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-			foreach (var r in extRefs)
+			void ScanResourceRefs(ValveResourceFormat.Resource res)
 			{
-				string refPath = r.Name?.Replace('\\', '/').TrimStart('/');
-				if (string.IsNullOrWhiteSpace(refPath)) continue;
+				var extRefs = res?.ExternalReferences?.ResourceRefInfoList;
+				if (extRefs == null) return;
 
-				if (refPath.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase) ||
-				    refPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase))
+				foreach (var r in extRefs)
 				{
-					string normC = refPath.EndsWith("_c", StringComparison.OrdinalIgnoreCase) ? refPath : refPath + "_c";
-					string leaf = Path.GetFileNameWithoutExtension(normC);
-					if ((leaf.StartsWith("piece", StringComparison.OrdinalIgnoreCase) || normC.Contains("/piece", StringComparison.OrdinalIgnoreCase)) &&
-					    seenPieces.Add(normC))
+					string refPath = r.Name?.Replace('\\', '/').TrimStart('/');
+					if (string.IsNullOrWhiteSpace(refPath)) continue;
+
+					if (refPath.EndsWith(".vmdl", StringComparison.OrdinalIgnoreCase) ||
+					    refPath.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase))
 					{
-						var pe = DeadlockEnvironmentCatalog.ResolveEntry(basePkg, normC)
-						      ?? DeadlockEnvironmentCatalog.CreateAdHocEntry(normC);
-						if (pe != null) CurrentPropBreakPieces.Add(pe);
+						string normC = refPath.EndsWith("_c", StringComparison.OrdinalIgnoreCase) ? refPath : refPath + "_c";
+						string leaf = Path.GetFileNameWithoutExtension(normC);
+						if ((leaf.StartsWith("piece", StringComparison.OrdinalIgnoreCase) || normC.Contains("/piece", StringComparison.OrdinalIgnoreCase)) &&
+						    seenPieces.Add(normC))
+						{
+							var pe = DeadlockEnvironmentCatalog.ResolveEntry(basePkg, normC)
+							      ?? DeadlockEnvironmentCatalog.CreateAdHocEntry(normC);
+							if (pe != null) CurrentPropBreakPieces.Add(pe);
+						}
 					}
-				}
-				else if (refPath.EndsWith(".vpcf", StringComparison.OrdinalIgnoreCase) ||
-				         refPath.EndsWith(".vpcf_c", StringComparison.OrdinalIgnoreCase))
-				{
-					string normC = refPath.EndsWith("_c", StringComparison.OrdinalIgnoreCase) ? refPath : refPath + "_c";
-					if (basePkg.FindEntry(normC) != null && seenParticles.Add(normC))
+					else if (refPath.EndsWith(".vpcf", StringComparison.OrdinalIgnoreCase) ||
+					         refPath.EndsWith(".vpcf_c", StringComparison.OrdinalIgnoreCase))
 					{
-						CurrentPropAmbientParticles.Add(normC);
+						string normC = refPath.EndsWith("_c", StringComparison.OrdinalIgnoreCase) ? refPath : refPath + "_c";
+						if (basePkg.FindEntry(normC) != null && seenParticles.Add(normC))
+						{
+							CurrentPropAmbientParticles.Add(normC);
+						}
 					}
 				}
 			}
 
-			CurrentPropBreakPieces.Sort((a, b) => string.Compare(a.FileName, b.FileName, StringComparison.OrdinalIgnoreCase));
+			ScanResourceRefs(vrfRes);
+
+			// If the active model came from a custom/addon VPK that stripped vanilla BreakPieceList or GameDataList refs,
+			// also inspect the vanilla base VPK resource at LastLoadedVmdlPath so breakable pieces & ambient VFX remain available.
+			if ((CurrentPropBreakPieces.Count == 0 || CurrentPropAmbientParticles.Count == 0) &&
+			    !string.IsNullOrWhiteSpace(LastLoadedVmdlPath))
+			{
+				string normVmdl = LastLoadedVmdlPath.Replace('\\', '/').TrimStart('/');
+				var baseEntry = basePkg.FindEntry(normVmdl);
+				if (baseEntry != null)
+				{
+					basePkg.ReadEntry(baseEntry, out byte[] vanillaBytes);
+					if (vanillaBytes != null && vanillaBytes.Length > 0)
+					{
+						using var vanillaRes = new ValveResourceFormat.Resource();
+						using var ms = new MemoryStream(vanillaBytes);
+						vanillaRes.Read(ms);
+						ScanResourceRefs(vanillaRes);
+					}
+				}
+			}
+
+			CurrentPropBreakPieces.Sort((a, b) =>
+				DeadlockPlayground.Importer.BreakableShatterEngine.ComparePieceModelPaths(
+					a?.VmdlRelativePath ?? a?.FileName,
+					b?.VmdlRelativePath ?? b?.FileName));
 			if (CurrentPropBreakPieces.Count > 0 || CurrentPropAmbientParticles.Count > 0)
 			{
 				GD.Print($"[VpkLoader] Prop companions discovered: {CurrentPropBreakPieces.Count} breakable piece(s), {CurrentPropAmbientParticles.Count} ambient VFX.");
@@ -1288,6 +1316,7 @@ public partial class VpkLoaderTest : Node3D
 			if (skeleton != null)
 			{
 				GD.Print($"Skeleton detectado con éxito: {skeleton.GetBoneCount()} huesos encontrados.");
+				StampVanillaMeshDeformBoneMetadata(skeleton, vrfModel, package, LastLoadedVmdlPath);
 				ProceduralClothSolver.EnsureClothingBonesParented(skeleton);
 				if (vrfModel != null && (vrfModel.BoneConstraints.Count > 0 || (vrfModel.GetEmbeddedPhys()?.FeModel?.JiggleBones.Length ?? 0) > 0))
 				{
@@ -1348,6 +1377,81 @@ public partial class VpkLoaderTest : Node3D
 		catch (Exception ex)
 		{
 			GD.PrintErr($"[InstantiateInScene Crash]: {ex.Message}\n{ex.StackTrace}");
+		}
+	}
+
+	/// <summary>
+	/// Stamps authoritative vanilla <c>ModelSkeletonBoneFlags.Mesh</c> metadata onto <paramref name="skeleton"/>
+	/// (always consulting the vanilla <paramref name="basePackage"/> <c>.vmdl_c</c> when available so previously
+	/// modded addon VPKs do not pollute bone flags). Prevents auto-rigging and Weight Paint Subtract from
+	/// falling back onto non-mesh rig/Maya conversion root bones (such as <c>root</c> on Sinner's Sacrifice Vault,
+	/// whose <c>.vmdl_c</c> bind rotation differs by 120° from <c>.vnmskel</c>).
+	/// </summary>
+	private static void StampVanillaMeshDeformBoneMetadata(
+		Skeleton3D skeleton,
+		Model fallbackVrfModel,
+		Package basePackage,
+		string vmdlRelPath)
+	{
+		if (skeleton == null) return;
+		Model authModel = fallbackVrfModel;
+		ValveResourceFormat.Resource tempVanillaRes = null;
+		try
+		{
+			if (basePackage != null && !string.IsNullOrWhiteSpace(vmdlRelPath))
+			{
+				string norm = vmdlRelPath.Replace('\\', '/').TrimStart('/');
+				if (!norm.EndsWith("_c", StringComparison.OrdinalIgnoreCase)) norm += "_c";
+				var baseEntry = basePackage.FindEntry(norm);
+				if (baseEntry != null)
+				{
+					basePackage.ReadEntry(baseEntry, out byte[] bytes);
+					tempVanillaRes = new ValveResourceFormat.Resource { FileName = norm };
+					tempVanillaRes.Read(new MemoryStream(bytes, writable: false));
+					if (tempVanillaRes.DataBlock is Model baseMdl && baseMdl.Skeleton?.Bones?.Length > 0)
+						authModel = baseMdl;
+				}
+			}
+
+			var vrfBones = authModel?.Skeleton?.Bones;
+			if (vrfBones == null || vrfBones.Length == 0) return;
+
+			var meshBoneSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			var nonMeshBones = new List<string>();
+			foreach (var b in vrfBones)
+			{
+				if (b == null || string.IsNullOrWhiteSpace(b.Name)) continue;
+				if ((b.Flags & ValveResourceFormat.ModelSkeletonBoneFlags.Mesh) != 0)
+					meshBoneSet.Add(b.Name);
+				else
+					nonMeshBones.Add(b.Name);
+			}
+
+			if (meshBoneSet.Count == 0) return;
+
+			string primaryMeshBone = null;
+			foreach (var b in vrfBones)
+			{
+				if (b == null || !meshBoneSet.Contains(b.Name)) continue;
+				if (b.Parent == null || !meshBoneSet.Contains(b.Parent.Name))
+				{
+					primaryMeshBone = b.Name;
+					break;
+				}
+			}
+			primaryMeshBone ??= vrfBones.First(b => b != null && meshBoneSet.Contains(b.Name)).Name;
+
+			skeleton.SetMeta("PrimaryVanillaMeshBone", primaryMeshBone);
+			if (nonMeshBones.Count > 0)
+				skeleton.SetMeta("NonMeshVanillaBones", nonMeshBones.ToArray());
+		}
+		catch (Exception ex)
+		{
+			GD.PrintErr($"[VpkLoader] StampVanillaMeshDeformBoneMetadata warning: {ex.Message}");
+		}
+		finally
+		{
+			tempVanillaRes?.Dispose();
 		}
 	}
 

@@ -189,6 +189,16 @@ namespace DeadlockPlayground.Importer
             /// entries so vanilla shards do not spawn when the replaced prop breaks.
             /// </summary>
             public bool SuppressVanillaBreakPieces { get; set; } = false;
+            /// <summary>
+            /// Optional interactive fracture configuration authored in the Importer's Meshes Tab
+            /// (pattern, jitter, clean plane-clipped cuts, cut-face caps, custom 3D seeds, locked islands,
+            /// hidden pieces, and per-piece custom <c>.glb</c>/<c>.fbx</c> overrides).
+            /// </summary>
+            public BreakableShatterConfig BreakableShatter { get; set; } = null;
+            /// <summary>
+            /// Pre-extracted external custom piece meshes loaded on the main thread before worker export.
+            /// </summary>
+            public Dictionary<int, List<BreakableShatterEngine.InputSubmesh>> PreloadedCustomBreakPieces { get; set; } = new();
         }
 
         public class ModelExportOptions
@@ -504,6 +514,20 @@ namespace DeadlockPlayground.Importer
             var textureHashToMatName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var usedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+            // For environment props (e.g. Sinner's Sacrifice Vault), build an authoritative remap from non-mesh
+            // vanilla scaffolding/conversion bones (~ModelSkeletonBoneFlags.Mesh, such as Maya axis-conversion 'root'
+            // whose .vmdl_c bind rotation (0.5,0.5,0.5,0.5) differs by 120 deg from .vnmskel's identity 'root')
+            // onto the prop's primary ModelSkeletonBoneFlags.Mesh deform bone (e.g. 'cog').
+            int envPrimaryMeshBoneIdx = -1;
+            Dictionary<int, int> envNonMeshBoneRemap = isEnvProp
+                ? BuildVanillaNonMeshBoneRemap(
+                    bundle,
+                    boneNameToBundleIdx,
+                    skeleton,
+                    out envPrimaryMeshBoneIdx)
+                : null;
+            int resolvedFallbackRootIdx = isEnvProp && envPrimaryMeshBoneIdx >= 0 ? envPrimaryMeshBoneIdx : -1;
+
             if (meshes != null)
             {
                 int subCounter = 0;
@@ -599,7 +623,9 @@ namespace DeadlockPlayground.Importer
                                 bundle.BoneNames.Count,
                                 cappedBones,
                                 cappedWeights,
-                                bundle.StabilizeNeckFloatingHead);
+                                bundle.StabilizeNeckFloatingHead,
+                                envNonMeshBoneRemap,
+                                resolvedFallbackRootIdx);
                         }
 
                         // Resolve authentic material (checking OriginalMaterial_s metadata, SurfaceGetMaterial, and OverrideMaterial)
@@ -1526,6 +1552,125 @@ namespace DeadlockPlayground.Importer
         /// Maps Skin bind indices to Skeleton3D bone indices, strips $cloth bones, merges duplicate
         /// bone influences, caps to 4 influences per vertex, and normalizes so sum(weights) == 1.0000.
         /// </summary>
+        private static Dictionary<int, int> BuildVanillaNonMeshBoneRemap(
+            CustomModelExportBundle bundle,
+            Dictionary<string, int> boneNameToBundleIdx,
+            Skeleton3D skeleton,
+            out int primaryMeshBoneBundleIdx)
+        {
+            primaryMeshBoneBundleIdx = -1;
+            var remap = new Dictionary<int, int>();
+            if (bundle == null || boneNameToBundleIdx == null || boneNameToBundleIdx.Count <= 1)
+                return remap;
+
+            // 1. Prefer authoritative vanilla .vmdl_c from base pak01_dir.vpk (never an addon VPK)
+            HashSet<string> meshBoneNames = new(StringComparer.OrdinalIgnoreCase);
+            List<(string Name, string ParentName)> vanillaOrder = new();
+            try
+            {
+                byte[] vanillaBytes = bundle.OriginalHeroVmdlCBytes;
+                if ((vanillaBytes == null || vanillaBytes.Length == 0) && !string.IsNullOrWhiteSpace(bundle.HeroModelVpkPath))
+                {
+                    string baseVpk = Path.Combine(bundle.DeadlockGamePath ?? "", "game", "citadel", "pak01_dir.vpk");
+                    if (!File.Exists(baseVpk))
+                        baseVpk = DeadlockPlayground.Particles.HeroParticleService.ResolveVpkPath();
+                    if (!string.IsNullOrEmpty(baseVpk) && File.Exists(baseVpk))
+                    {
+                        string normRel = bundle.HeroModelVpkPath.Replace('\\', '/').TrimStart('/');
+                        if (!normRel.EndsWith("_c", StringComparison.OrdinalIgnoreCase)) normRel += "_c";
+                        using var pkg = new ValvePak.Package();
+                        using var fs = new FileStream(baseVpk, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        pkg.SetFileName(baseVpk);
+                        pkg.Read(fs);
+                        var entry = pkg.FindEntry(normRel);
+                        if (entry != null)
+                            pkg.ReadEntry(entry, out vanillaBytes);
+                    }
+                }
+
+                if (vanillaBytes != null && vanillaBytes.Length > 0)
+                {
+                    using var res = new ValveResourceFormat.Resource { FileName = bundle.HeroModelVpkPath ?? "prop.vmdl_c" };
+                    res.Read(new MemoryStream(vanillaBytes, writable: false));
+                    if (res.DataBlock is ValveResourceFormat.ResourceTypes.Model mdl && mdl.Skeleton?.Bones != null)
+                    {
+                        foreach (var b in mdl.Skeleton.Bones)
+                        {
+                            if (b == null || string.IsNullOrWhiteSpace(b.Name)) continue;
+                            vanillaOrder.Add((b.Name, b.Parent?.Name));
+                            if ((b.Flags & ValveResourceFormat.ModelSkeletonBoneFlags.Mesh) != 0)
+                                meshBoneNames.Add(b.Name);
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                GD.PrintErr($"[CustomModelExporter] BuildVanillaNonMeshBoneRemap VPK scan warning: {ex.Message}");
+            }
+
+            // 2. Fallback to Skeleton3D metadata stamped by VpkLoaderTest
+            if (meshBoneNames.Count == 0 && skeleton != null && GodotObject.IsInstanceValid(skeleton) && skeleton.HasMeta("NonMeshVanillaBones"))
+            {
+                var nonMeshSet = new HashSet<string>(skeleton.GetMeta("NonMeshVanillaBones").AsStringArray() ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+                for (int i = 0; i < skeleton.GetBoneCount(); i++)
+                {
+                    string bn = skeleton.GetBoneName(i);
+                    int p = skeleton.GetBoneParent(i);
+                    vanillaOrder.Add((bn, p >= 0 ? skeleton.GetBoneName(p) : null));
+                    if (!nonMeshSet.Contains(bn))
+                        meshBoneNames.Add(bn);
+                }
+            }
+
+            if (meshBoneNames.Count == 0)
+                return remap;
+
+            string primaryMeshName = null;
+            foreach (var (name, parentName) in vanillaOrder)
+            {
+                if (!meshBoneNames.Contains(name)) continue;
+                if (string.IsNullOrEmpty(parentName) || !meshBoneNames.Contains(parentName))
+                {
+                    primaryMeshName = name;
+                    break;
+                }
+            }
+            primaryMeshName ??= vanillaOrder.First(x => meshBoneNames.Contains(x.Name)).Name;
+            if (!boneNameToBundleIdx.TryGetValue(primaryMeshName, out primaryMeshBoneBundleIdx))
+                return remap;
+
+            var parentLookup = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (name, parentName) in vanillaOrder)
+                parentLookup[name] = parentName;
+
+            foreach (var (name, _) in vanillaOrder)
+            {
+                if (meshBoneNames.Contains(name)) continue;
+                if (bundle.PreservedCustomBoneNames != null && bundle.PreservedCustomBoneNames.Contains(name)) continue;
+                if (!boneNameToBundleIdx.TryGetValue(name, out int nonMeshIdx)) continue;
+
+                // Walk up to nearest Mesh ancestor if one exists; otherwise map to primaryMeshBoneBundleIdx (e.g. 'cog')
+                int targetMeshIdx = primaryMeshBoneBundleIdx;
+                string cur = name;
+                int guard = 0;
+                while (!string.IsNullOrEmpty(cur) && parentLookup.TryGetValue(cur, out string pName) && !string.IsNullOrEmpty(pName) && guard++ < 64)
+                {
+                    if (meshBoneNames.Contains(pName) && boneNameToBundleIdx.TryGetValue(pName, out int pBundleIdx))
+                    {
+                        targetMeshIdx = pBundleIdx;
+                        break;
+                    }
+                    cur = pName;
+                }
+
+                if (nonMeshIdx != targetMeshIdx)
+                    remap[nonMeshIdx] = targetMeshIdx;
+            }
+
+            return remap;
+        }
+
         public static void NormalizeAndCapWeights(
             int vCount,
             int[] rawBones,
@@ -1536,19 +1681,26 @@ namespace DeadlockPlayground.Importer
             int maxBoneCount,
             int[] outBones,
             float[] outWeights,
-            bool stabilizeNeckFloatingHead = false)
+            bool stabilizeNeckFloatingHead = false,
+            Dictionary<int, int> nonMeshBoneRemap = null,
+            int fallbackRootOverride = -1)
         {
-            int fallbackRoot = 0;
+            int fallbackRoot = fallbackRootOverride >= 0 ? fallbackRootOverride : 0;
             int headBoneIdx = skeleton != null ? skeleton.FindBone("head") : -1;
             int neckBoneIdx = skeleton != null ? skeleton.FindBone("neck_0") : -1;
             if (neckBoneIdx < 0 && skeleton != null) neckBoneIdx = skeleton.FindBone("neck");
             int spine3BoneIdx = skeleton != null ? skeleton.FindBone("spine_3") : -1;
             int targetAnchorIdx = neckBoneIdx >= 0 ? neckBoneIdx : spine3BoneIdx;
 
-            if (skeleton != null)
+            if (fallbackRootOverride < 0 && skeleton != null)
             {
                 int pelvis = skeleton.FindBone("pelvis");
                 if (pelvis >= 0) fallbackRoot = pelvis;
+                else if (skeleton.HasMeta("PrimaryVanillaMeshBone"))
+                {
+                    int pmb = skeleton.FindBone(skeleton.GetMeta("PrimaryVanillaMeshBone").AsString());
+                    if (pmb >= 0) fallbackRoot = pmb;
+                }
             }
 
             if (rawBones == null || rawWeights == null || rawBones.Length == 0 || rawWeights.Length == 0)
@@ -1583,6 +1735,11 @@ namespace DeadlockPlayground.Importer
                         : rawIdx;
 
                     if (b < 0 || b >= maxBoneCount) b = fallbackRoot;
+
+                    if (nonMeshBoneRemap != null && nonMeshBoneRemap.TryGetValue(b, out int remappedMeshBone))
+                    {
+                        b = remappedMeshBone;
+                    }
 
                     if (clothBoneIndices != null && clothBoneIndices.Contains(b))
                     {
@@ -3102,18 +3259,22 @@ namespace DeadlockPlayground.Importer
             var animMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (string.IsNullOrEmpty(decompiledVmdlText)) return animMap;
 
-            var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
-            foreach (var (cls, blockText) in blocks)
+            void ScanChildrenRecursive(string containerText)
             {
-                if (cls != "AnimationList" || string.IsNullOrEmpty(blockText)) continue;
-                int chIdx = IndexOfChildrenArrayOutsideQuotes(blockText);
-                int ob = chIdx >= 0 ? blockText.IndexOf('[', chIdx) : -1;
-                int cb = ob >= 0 ? FindMatchingBracket(blockText, ob, '[', ']') : -1;
-                if (cb <= ob) continue;
+                int chIdx = IndexOfChildrenArrayOutsideQuotes(containerText);
+                int ob = chIdx >= 0 ? containerText.IndexOf('[', chIdx) : -1;
+                int cb = ob >= 0 ? FindMatchingBracket(containerText, ob, '[', ']') : -1;
+                if (cb <= ob) return;
 
-                foreach (var animObj in SplitTopLevelKvObjects(blockText.Substring(ob + 1, cb - ob - 1)))
+                foreach (var childObj in SplitTopLevelKvObjects(containerText.Substring(ob + 1, cb - ob - 1)))
                 {
-                    string srcFile = ExtractKvStringProperty(animObj, "source_filename");
+                    string childClass = ExtractKvStringProperty(childObj, "_class");
+                    if (string.Equals(childClass, "Folder", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ScanChildrenRecursive(childObj);
+                        continue;
+                    }
+                    string srcFile = ExtractKvStringProperty(childObj, "source_filename");
                     if (string.IsNullOrEmpty(srcFile)) continue;
                     string norm = srcFile.Replace('\\', '/').TrimStart('/');
                     string leaf = Path.GetFileName(norm);
@@ -3121,14 +3282,21 @@ namespace DeadlockPlayground.Importer
                         animMap[leaf] = norm;
                 }
             }
+
+            var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
+            foreach (var (cls, blockText) in blocks)
+            {
+                if (cls != "AnimationList" || string.IsNullOrEmpty(blockText)) continue;
+                ScanChildrenRecursive(blockText);
+            }
             return animMap;
         }
 
         /// <summary>
-        /// Filters a vanilla <c>AnimationList</c> block to keep only <c>AnimBindPose</c> entries and
-        /// <c>AnimFile</c> entries whose staged <c>source_filename</c> exists in <paramref name="availableSubfileNames"/>,
-        /// while ALWAYS appending <paramref name="bindIdleRefChild"/> (<c>bind_idle_ref</c>) so custom cloth/hair/jiggle
-        /// physics bones present in <c>{model}_anim_bind.smd</c> retain <c>ModelBoneFlags.Animation</c> in Source 2.
+        /// Filters a vanilla <c>AnimationList</c> block (recursing into nested <c>Folder</c> nodes) to keep
+        /// <c>AnimBindPose</c> entries and <c>AnimFile</c> entries whose staged <c>source_filename</c> exists in
+        /// <paramref name="availableSubfileNames"/>. Appends <paramref name="bindIdleRefChild"/> (<c>bind_idle_ref</c>)
+        /// when requested so custom synthetic cloth/hair/jiggle bones retain <c>ModelBoneFlags.Animation</c>.
         /// </summary>
         private static string FilterAnimationListBlock(
             string blockText,
@@ -3140,37 +3308,87 @@ namespace DeadlockPlayground.Importer
             if (string.IsNullOrEmpty(blockText) || availableSubfileNames == null || availableSubfileNames.Count == 0)
                 return null;
 
-            int chIdx = IndexOfChildrenArrayOutsideQuotes(blockText);
-            int ob = chIdx >= 0 ? blockText.IndexOf('[', chIdx) : -1;
-            int cb = ob >= 0 ? FindMatchingBracket(blockText, ob, '[', ']') : -1;
-            if (cb <= ob) return null;
-
-            var keptChildren = new List<string>();
             bool hasBindIdleRef = false;
-            foreach (var childObj in SplitTopLevelKvObjects(blockText.Substring(ob + 1, cb - ob - 1)))
+            int count = 0;
+
+            List<string> FilterContainerChildren(string containerText)
             {
-                string childClass = ExtractKvStringProperty(childObj, "_class");
-                if (string.Equals(childClass, "AnimFile", StringComparison.OrdinalIgnoreCase))
+                var kept = new List<string>();
+                int chIdx = IndexOfChildrenArrayOutsideQuotes(containerText);
+                int ob = chIdx >= 0 ? containerText.IndexOf('[', chIdx) : -1;
+                int cb = ob >= 0 ? FindMatchingBracket(containerText, ob, '[', ']') : -1;
+                if (cb <= ob) return kept;
+
+                foreach (var childObj in SplitTopLevelKvObjects(containerText.Substring(ob + 1, cb - ob - 1)))
                 {
-                    string animName = ExtractKvStringProperty(childObj, "name");
-                    if (string.Equals(animName, "bind_idle_ref", StringComparison.OrdinalIgnoreCase))
-                        hasBindIdleRef = true;
-                    string srcFile = ExtractKvStringProperty(childObj, "source_filename");
-                    string leaf = !string.IsNullOrEmpty(srcFile) ? Path.GetFileName(srcFile.Replace('\\', '/')) : null;
-                    if (!string.IsNullOrEmpty(leaf) && availableSubfileNames.Contains(leaf))
+                    string childClass = ExtractKvStringProperty(childObj, "_class");
+                    if (string.Equals(childClass, "Folder", StringComparison.OrdinalIgnoreCase))
                     {
-                        keptChildren.Add(childObj);
-                        preservedAnimFileCount++;
+                        var folderKept = FilterContainerChildren(childObj);
+                        if (folderKept.Count > 0)
+                        {
+                            // Extract the Folder's own `name` outside its nested `children = [ ... ]` block
+                            // (ModelExtract emits `children` before `name = "orb_drop"`, so searching the full
+                            // text would erroneously match the first child AnimFile's name!).
+                            string folderHeaderTail = childObj;
+                            int fChIdx = IndexOfChildrenArrayOutsideQuotes(childObj);
+                            int fOb = fChIdx >= 0 ? childObj.IndexOf('[', fChIdx) : -1;
+                            int fCb = fOb >= 0 ? FindMatchingBracket(childObj, fOb, '[', ']') : -1;
+                            if (fCb > fOb)
+                                folderHeaderTail = childObj.Substring(0, fOb) + childObj.Substring(fCb + 1);
+                            string folderName = ExtractKvStringProperty(folderHeaderTail, "name") ?? "";
+                            var fsb = new StringBuilder();
+                            fsb.AppendLine("{");
+                            fsb.AppendLine("\t\t\t\t\t\t_class = \"Folder\"");
+                            if (!string.IsNullOrEmpty(folderName))
+                                fsb.AppendLine($"\t\t\t\t\t\tname = \"{folderName}\"");
+                            fsb.AppendLine("\t\t\t\t\t\tchildren = ");
+                            fsb.AppendLine("\t\t\t\t\t\t[");
+                            foreach (string fc in folderKept)
+                                fsb.AppendLine("\t\t\t\t\t\t\t" + fc.Trim().TrimEnd(',') + ",");
+                            fsb.AppendLine("\t\t\t\t\t\t]");
+                            fsb.Append("\t\t\t\t\t}");
+                            kept.Add(fsb.ToString());
+                        }
+                    }
+                    else if (string.Equals(childClass, "AnimFile", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string animName = ExtractKvStringProperty(childObj, "name");
+                        if (string.Equals(animName, "bind_idle_ref", StringComparison.OrdinalIgnoreCase))
+                            hasBindIdleRef = true;
+                        string srcFile = ExtractKvStringProperty(childObj, "source_filename");
+                        string leaf = !string.IsNullOrEmpty(srcFile) ? Path.GetFileName(srcFile.Replace('\\', '/')) : null;
+                        if (!string.IsNullOrEmpty(leaf) && availableSubfileNames.Contains(leaf))
+                        {
+                            kept.Add(childObj);
+                            count++;
+                        }
+                    }
+                    else if (string.Equals(childClass, "AnimBindPose", StringComparison.OrdinalIgnoreCase))
+                    {
+                        kept.Add(childObj);
                     }
                 }
-                else if (string.Equals(childClass, "AnimBindPose", StringComparison.OrdinalIgnoreCase))
-                {
-                    keptChildren.Add(childObj);
-                }
+                return kept;
             }
+
+            var keptChildren = FilterContainerChildren(blockText);
+            preservedAnimFileCount = count;
 
             if (preservedAnimFileCount == 0)
                 return null;
+
+            // Keep top-level "idle" AnimFile FIRST so ASEQ sequence[0] matches vanilla (e.g. Sinner's Sacrifice Vault
+            // has sequence[0] = "idle" in vanilla, whereas ModelExtract emits the Folder of orb_drop/death clips first).
+            int idleTopIdx = keptChildren.FindIndex(c =>
+                string.Equals(ExtractKvStringProperty(c, "_class"), "AnimFile", StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(ExtractKvStringProperty(c, "name"), "idle", StringComparison.OrdinalIgnoreCase));
+            if (idleTopIdx > 0)
+            {
+                string idleChild = keptChildren[idleTopIdx];
+                keptChildren.RemoveAt(idleTopIdx);
+                keptChildren.Insert(0, idleChild);
+            }
 
             if (!hasBindIdleRef && !string.IsNullOrWhiteSpace(bindIdleRefChild))
             {
@@ -3338,6 +3556,31 @@ namespace DeadlockPlayground.Importer
             mgSb.AppendLine("\t\t\t\t\t\tuse_global_default = false");
             mgSb.AppendLine("\t\t\t\t\t\tglobal_default_material = \"\"");
             mgSb.AppendLine("\t\t\t\t\t},");
+
+            // Preserve any non-default named MaterialGroup skins from vanilla (e.g. Sinner's Sacrifice "fast" skin)
+            // so Source 2 entity skin switches (m_materialGroups) continue to resolve cleanly.
+            if (blocks.Count > 0)
+            {
+                var vanillaMgBlock = blocks.FirstOrDefault(b => b.ClassName == "MaterialGroupList").BlockText;
+                if (!string.IsNullOrEmpty(vanillaMgBlock))
+                {
+                    int mgCh = IndexOfChildrenArrayOutsideQuotes(vanillaMgBlock);
+                    int mgOb = mgCh >= 0 ? vanillaMgBlock.IndexOf('[', mgCh) : -1;
+                    int mgCb = mgOb >= 0 ? FindMatchingBracket(vanillaMgBlock, mgOb, '[', ']') : -1;
+                    if (mgCb > mgOb)
+                    {
+                        foreach (var mgChild in SplitTopLevelKvObjects(vanillaMgBlock.Substring(mgOb + 1, mgCb - mgOb - 1)))
+                        {
+                            string mgCls = ExtractKvStringProperty(mgChild, "_class");
+                            if (string.Equals(mgCls, "MaterialGroup", StringComparison.OrdinalIgnoreCase))
+                            {
+                                mgSb.AppendLine("\t\t\t\t\t" + mgChild.Trim().TrimEnd(',') + ",");
+                            }
+                        }
+                    }
+                }
+            }
+
             mgSb.Append("\t\t\t\t]\r\n\t\t\t}");
 
             // Build LODGroupList block referencing our active non-LOD mesh names
@@ -3496,7 +3739,14 @@ namespace DeadlockPlayground.Importer
                 {
                     if (cls == "AnimationList")
                     {
-                        string preservedAnimBlock = FilterAnimationListBlock(blockText, availableSubfileNames, bindIdleRefChild, out int preservedAnimCount);
+                        // Only append synthetic bind_idle_ref when custom synthetic bones were added;
+                        // vanilla animated props (e.g. Sinner's Sacrifice) should keep their clean vanilla AnimationList.
+                        bool needsSyntheticBindAnim = !bundle.IsEnvironmentProp || (bundle.PreservedCustomBoneNames != null && bundle.PreservedCustomBoneNames.Count > 0);
+                        string preservedAnimBlock = FilterAnimationListBlock(
+                            blockText,
+                            availableSubfileNames,
+                            needsSyntheticBindAnim ? bindIdleRefChild : null,
+                            out int preservedAnimCount);
                         if (!string.IsNullOrEmpty(preservedAnimBlock) && preservedAnimCount > 0)
                         {
                             outSb.AppendLine(preservedAnimBlock + ",");
@@ -3538,6 +3788,18 @@ namespace DeadlockPlayground.Importer
                             "suppress_creation_on_death = true",
                             RegexOptions.IgnoreCase);
                         outSb.AppendLine("\t\t\t" + suppressedBg.TrimStart() + ",");
+                        continue;
+                    }
+                    if (cls == "BreakPieceList" &&
+                        bundle.AutoShatterBreakPieces &&
+                        bundle.BreakableShatter?.HiddenPieceIndices != null &&
+                        bundle.BreakableShatter.HiddenPieceIndices.Count > 0)
+                    {
+                        string patchedBreakList = SuppressSpecificHiddenBreakPieces(
+                            blockText,
+                            decompiledVmdlText,
+                            bundle.BreakableShatter.HiddenPieceIndices);
+                        outSb.AppendLine("\t\t\t" + patchedBreakList.TrimStart() + ",");
                         continue;
                     }
 
@@ -8051,6 +8313,84 @@ namespace DeadlockPlayground.Importer
             glbWriter.Write(binChunkData);
         }
 
+        /// <summary>
+        /// Pre-loads any user-assigned external <c>.glb</c>/<c>.fbx</c> breakable piece overrides on the
+        /// main thread into <see cref="CustomModelExportBundle.PreloadedCustomBreakPieces"/> so background
+        /// compilation never invokes <see cref="GltfDocument"/> off-thread.
+        /// </summary>
+        public static void PreloadBreakableCustomPiecesOnMainThread(CustomModelExportBundle bundle)
+        {
+            if (bundle?.BreakableShatter?.CustomPieceModelPaths == null ||
+                bundle.BreakableShatter.CustomPieceModelPaths.Count == 0)
+                return;
+
+            bundle.PreloadedCustomBreakPieces ??= new Dictionary<int, List<BreakableShatterEngine.InputSubmesh>>();
+            foreach (var (pieceIdx, path) in bundle.BreakableShatter.CustomPieceModelPaths)
+            {
+                if (pieceIdx < 0 || string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                    continue;
+                if (bundle.PreloadedCustomBreakPieces.ContainsKey(pieceIdx))
+                    continue;
+                var loaded = BreakableShatterEngine.LoadExternalPieceSubmeshes(path);
+                if (loaded.Count > 0)
+                    bundle.PreloadedCustomBreakPieces[pieceIdx] = loaded;
+            }
+        }
+
+        private static List<string> ExtractSortedBreakPieceModels(string decompiledVmdlText)
+        {
+            var pieceModels = new List<string>();
+            if (string.IsNullOrEmpty(decompiledVmdlText))
+                return pieceModels;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match m in Regex.Matches(decompiledVmdlText, @"model\s*=\s*resource:""([^""]+\.vmdl)""", RegexOptions.IgnoreCase))
+            {
+                string rel = m.Groups[1].Value.Replace('\\', '/').TrimStart('/');
+                if (!string.IsNullOrWhiteSpace(rel) && seen.Add(rel))
+                    pieceModels.Add(rel);
+            }
+            pieceModels.Sort(BreakableShatterEngine.ComparePieceModelPaths);
+            return pieceModels;
+        }
+
+        private static string SuppressSpecificHiddenBreakPieces(
+            string breakPieceListBlock,
+            string decompiledVmdlText,
+            HashSet<int> hiddenIndices)
+        {
+            if (string.IsNullOrEmpty(breakPieceListBlock) || hiddenIndices == null || hiddenIndices.Count == 0)
+                return breakPieceListBlock;
+
+            var sortedModels = ExtractSortedBreakPieceModels(decompiledVmdlText);
+            var hiddenModelSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (int hIdx in hiddenIndices)
+            {
+                if (hIdx >= 0 && hIdx < sortedModels.Count)
+                    hiddenModelSet.Add(sortedModels[hIdx]);
+            }
+            if (hiddenModelSet.Count == 0)
+                return breakPieceListBlock;
+
+            return Regex.Replace(
+                breakPieceListBlock,
+                @"\{\s*_class\s*=\s*""BreakPieceExternal""[^{}]*\}",
+                match =>
+                {
+                    string chunk = match.Value;
+                    var mm = Regex.Match(chunk, @"model\s*=\s*resource:""([^""]+\.vmdl)""", RegexOptions.IgnoreCase);
+                    if (!mm.Success) return chunk;
+                    string rel = mm.Groups[1].Value.Replace('\\', '/').TrimStart('/');
+                    if (!hiddenModelSet.Contains(rel)) return chunk;
+                    return Regex.Replace(
+                        chunk,
+                        @"suppress_creation_on_death\s*=\s*false",
+                        "suppress_creation_on_death = true",
+                        RegexOptions.IgnoreCase);
+                },
+                RegexOptions.Singleline);
+        }
+
         private static int CompileAutoShatteredBreakPieces(
             string decompiledVmdlText,
             CustomModelExportBundle bundle,
@@ -8063,89 +8403,53 @@ namespace DeadlockPlayground.Importer
             IProgress<ExportProgressReport> progress,
             CancellationToken ct)
         {
-            var pieceModels = new List<string>();
-            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match m in Regex.Matches(decompiledVmdlText, @"model\s*=\s*resource:""([^""]+\.vmdl)""", RegexOptions.IgnoreCase))
-            {
-                string rel = m.Groups[1].Value.Replace('\\', '/').TrimStart('/');
-                if (!string.IsNullOrWhiteSpace(rel) && seen.Add(rel))
-                    pieceModels.Add(rel);
-            }
-            if (pieceModels.Count == 0) return 0;
+            var pieceModels = ExtractSortedBreakPieceModels(decompiledVmdlText);
+            if (pieceModels.Count == 0 || sourceSubmeshes == null || sourceSubmeshes.Count == 0)
+                return 0;
 
-            string baseVpkPath = Path.Combine(bundle.DeadlockGamePath ?? "", "game", "citadel", "pak01_dir.vpk");
-            if (!File.Exists(baseVpkPath))
+            var validMaterialNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string fallbackMatName = "custom_mat";
+            foreach (var sm in bundle?.Submeshes ?? sourceSubmeshes)
             {
-                baseVpkPath = DeadlockPlayground.Particles.HeroParticleService.ResolveVpkPath();
+                if (sm == null || string.IsNullOrWhiteSpace(sm.MaterialName)) continue;
+                validMaterialNames.Add(sm.MaterialName);
+                if (fallbackMatName == "custom_mat")
+                    fallbackMatName = sm.MaterialName;
             }
 
-            // 1. Compute 3D centroids of each vanilla break piece in Source 2 inches
-            var pieceCentroids = new List<(string VmdlRel, Vector3 Centroid)>();
-            if (File.Exists(baseVpkPath))
+            // 1. Convert Godot meter-space SubmeshData into BreakableShatterEngine.InputSubmesh (1:1 with Tab 4 preview!)
+            var inputSubmeshes = new List<BreakableShatterEngine.InputSubmesh>(sourceSubmeshes.Count);
+            for (int i = 0; i < sourceSubmeshes.Count; i++)
             {
-                using var basePkg = new ValvePak.Package();
-                using var vpkStream = new FileStream(baseVpkPath, FileMode.Open, System.IO.FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                basePkg.SetFileName(baseVpkPath);
-                basePkg.Read(vpkStream);
-
-                foreach (string rel in pieceModels)
+                var sm = sourceSubmeshes[i];
+                if (sm?.Vertices == null || sm.Indices == null || sm.Indices.Length < 3) continue;
+                inputSubmeshes.Add(new BreakableShatterEngine.InputSubmesh
                 {
-                    var entry = basePkg.FindEntry(rel + "_c");
-                    if (entry == null) continue;
-                    var centroid = ComputeVanillaPieceCentroidSourceInches(basePkg, entry);
-                    pieceCentroids.Add((rel, centroid));
-                }
+                    SubmeshKey = string.IsNullOrWhiteSpace(sm.SubmeshName) ? $"mesh{i}" : sm.SubmeshName,
+                    MaterialName = string.IsNullOrWhiteSpace(sm.MaterialName) ? fallbackMatName : sm.MaterialName,
+                    Vertices = sm.Vertices,
+                    Normals = sm.Normals ?? Array.Empty<Vector3>(),
+                    UVs = sm.UVs ?? Array.Empty<Vector2>(),
+                    Indices = sm.Indices
+                });
             }
+            if (inputSubmeshes.Count == 0) return 0;
 
-            if (pieceCentroids.Count == 0) return 0;
+            var effectiveConfig = bundle?.BreakableShatter ?? new BreakableShatterConfig();
+            if (!effectiveConfig.Enabled) return 0;
 
-            // If vanilla break pieces have degenerate/coincident centroids (e.g. centered at origin or external .vmesh_c),
-            // distribute Voronoi seeds evenly across the custom model's actual Source-space 3D bounding box so every piece gets a chunk!
-            bool centroidsDistinct = false;
-            for (int i = 1; i < pieceCentroids.Count; i++)
+            Dictionary<int, List<BreakableShatterEngine.InputSubmesh>> customOverrides = null;
+            if (bundle?.PreloadedCustomBreakPieces != null && bundle.PreloadedCustomBreakPieces.Count > 0)
             {
-                if (pieceCentroids[i].Centroid.DistanceSquaredTo(pieceCentroids[0].Centroid) > 1.0f)
-                {
-                    centroidsDistinct = true;
-                    break;
-                }
-            }
-            if (!centroidsDistinct && pieceCentroids.Count > 1)
-            {
-                var minS = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue);
-                var maxS = new Vector3(float.MinValue, float.MinValue, float.MinValue);
-                foreach (var sm in sourceSubmeshes)
-                {
-                    if (sm?.Vertices == null) continue;
-                    foreach (var v in sm.Vertices)
-                    {
-                        var sv = GodotToSourcePosition(v);
-                        minS = new Vector3(MathF.Min(minS.X, sv.X), MathF.Min(minS.Y, sv.Y), MathF.Min(minS.Z, sv.Z));
-                        maxS = new Vector3(MathF.Max(maxS.X, sv.X), MathF.Max(maxS.Y, sv.Y), MathF.Max(maxS.Z, sv.Z));
-                    }
-                }
-                int n = pieceCentroids.Count;
-                int cols = Math.Max(2, (int)MathF.Round(MathF.Pow(n, 1f / 3f)));
-                int rows = Math.Max(2, (int)MathF.Ceiling((float)n / (cols * cols)));
-                for (int i = 0; i < n; i++)
-                {
-                    float fx = ((i % cols) + 0.5f) / cols;
-                    float fy = (((i / cols) % cols) + 0.5f) / cols;
-                    float fz = ((i / (cols * cols)) + 0.5f) / rows;
-                    var seed = new Vector3(
-                        Mathf.Lerp(minS.X, maxS.X, fx),
-                        Mathf.Lerp(minS.Y, maxS.Y, fy),
-                        Mathf.Lerp(minS.Z, maxS.Z, Math.Clamp(fz, 0.05f, 0.95f)));
-                    pieceCentroids[i] = (pieceCentroids[i].VmdlRel, seed);
-                }
+                customOverrides = bundle.PreloadedCustomBreakPieces;
             }
 
-            // 2. Partition every triangle of sourceSubmeshes to its nearest vanilla piece centroid (Voronoi)
-            var pieceTriangles = new List<(string MatName, Vector3 V0, Vector3 N0, Vector2 Uv0,
-                                           Vector3 V1, Vector3 N1, Vector2 Uv1,
-                                           Vector3 V2, Vector3 N2, Vector2 Uv2)>[pieceCentroids.Count];
-            for (int i = 0; i < pieceCentroids.Count; i++)
-                pieceTriangles[i] = new();
+            // 2. Slice + plane-clip + cap interior cut faces using the shared BreakableShatterEngine
+            var shatteredPieces = BreakableShatterEngine.BuildShatteredPieces(
+                inputSubmeshes,
+                pieceModels.Count,
+                effectiveConfig,
+                customOverrides);
 
             static Vector3 ToSourceNormal(Vector3 n)
             {
@@ -8153,89 +8457,63 @@ namespace DeadlockPlayground.Importer
                 return sn.LengthSquared() > 1e-8f ? sn.Normalized() : new Vector3(0f, 0f, 1f);
             }
 
-            foreach (var sm in sourceSubmeshes)
-            {
-                if (sm?.Vertices == null || sm.Indices == null || sm.Indices.Length < 3) continue;
-                string matName = string.IsNullOrWhiteSpace(sm.MaterialName) ? "custom_mat" : sm.MaterialName;
-                bool hasNormals = sm.Normals != null && sm.Normals.Length == sm.Vertices.Length;
-                bool hasUvs = sm.UVs != null && sm.UVs.Length == sm.Vertices.Length;
-
-                for (int t = 0; t + 2 < sm.Indices.Length; t += 3)
-                {
-                    int i0 = sm.Indices[t], i1 = sm.Indices[t + 1], i2 = sm.Indices[t + 2];
-                    if (i0 < 0 || i1 < 0 || i2 < 0 || i0 >= sm.Vertices.Length || i1 >= sm.Vertices.Length || i2 >= sm.Vertices.Length)
-                        continue;
-
-                    var p0 = GodotToSourcePosition(sm.Vertices[i0]);
-                    var p1 = GodotToSourcePosition(sm.Vertices[i1]);
-                    var p2 = GodotToSourcePosition(sm.Vertices[i2]);
-                    var triCenter = (p0 + p1 + p2) * (1f / 3f);
-
-                    int bestPiece = 0;
-                    float bestDistSq = float.MaxValue;
-                    for (int pIdx = 0; pIdx < pieceCentroids.Count; pIdx++)
-                    {
-                        float dSq = triCenter.DistanceSquaredTo(pieceCentroids[pIdx].Centroid);
-                        if (dSq < bestDistSq)
-                        {
-                            bestDistSq = dSq;
-                            bestPiece = pIdx;
-                        }
-                    }
-
-                    var n0 = hasNormals ? ToSourceNormal(sm.Normals[i0]) : new Vector3(0, 0, 1);
-                    var n1 = hasNormals ? ToSourceNormal(sm.Normals[i1]) : new Vector3(0, 0, 1);
-                    var n2 = hasNormals ? ToSourceNormal(sm.Normals[i2]) : new Vector3(0, 0, 1);
-                    var uv0 = hasUvs ? sm.UVs[i0] : Vector2.Zero;
-                    var uv1 = hasUvs ? sm.UVs[i1] : Vector2.Zero;
-                    var uv2 = hasUvs ? sm.UVs[i2] : Vector2.Zero;
-
-                    pieceTriangles[bestPiece].Add((matName, p0, n0, uv0, p1, n1, uv1, p2, n2, uv2));
-                }
-            }
-
             // 3. Emit + compile each non-empty shatter piece .vmdl -> .vmdl_c
             int compiledPieces = 0;
-            for (int pIdx = 0; pIdx < pieceCentroids.Count; pIdx++)
+            for (int pIdx = 0; pIdx < pieceModels.Count && pIdx < shatteredPieces.Count; pIdx++)
             {
                 ct.ThrowIfCancellationRequested();
-                var tris = pieceTriangles[pIdx];
-                if (tris.Count == 0) continue;
+                var pieceRes = shatteredPieces[pIdx];
+                if (pieceRes.IsHidden || pieceRes.Triangles.Count == 0)
+                    continue;
 
-                string pieceVmdlRel = pieceCentroids[pIdx].VmdlRel;
+                string pieceVmdlRel = pieceModels[pIdx];
                 string pieceFolderRel = Path.GetDirectoryName(pieceVmdlRel)?.Replace('\\', '/') ?? "";
                 string pieceBase = Path.GetFileNameWithoutExtension(pieceVmdlRel);
                 string pieceContentDir = Path.Combine(contentAddonRoot, pieceFolderRel.Replace('/', Path.DirectorySeparatorChar));
                 Directory.CreateDirectory(pieceContentDir);
 
-                string smdFileName = $"{pieceBase}_shatter.smd";
-                string smdFullPath = Path.Combine(pieceContentDir, smdFileName);
-                string smdRelPath = string.IsNullOrEmpty(pieceFolderRel) ? smdFileName : $"{pieceFolderRel}/{smdFileName}";
+                string objFileName = $"{pieceBase}_shatter.obj";
+                string objFullPath = Path.Combine(pieceContentDir, objFileName);
+                string objRelPath = string.IsNullOrEmpty(pieceFolderRel) ? objFileName : $"{pieceFolderRel}/{objFileName}";
 
+                // Emit static unskinned OBJ (Bones: 0, exact Source 2 inches, no SMD 90-deg root bone distortion)
                 var usedMats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var smdSb = new StringBuilder(tris.Count * 160);
-                smdSb.AppendLine("version 1");
-                smdSb.AppendLine("nodes");
-                smdSb.AppendLine("0 \"root\" -1");
-                smdSb.AppendLine("end");
-                smdSb.AppendLine("skeleton");
-                smdSb.AppendLine("time 0");
-                smdSb.AppendLine("0 0.000000 0.000000 0.000000 0.000000 0.000000 0.000000");
-                smdSb.AppendLine("end");
-                smdSb.AppendLine("triangles");
-                foreach (var tri in tris)
+                var objSb = new StringBuilder(pieceRes.Triangles.Count * 160);
+                objSb.AppendLine($"# Auto-shatter piece {pieceBase}");
+                string currentMat = null;
+                int vCursor = 1;
+                foreach (var tri in pieceRes.Triangles)
                 {
-                    usedMats.Add(tri.MatName);
-                    smdSb.AppendLine(tri.MatName);
-                    smdSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "0 {0:F6} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} 0",
-                        tri.V0.X, tri.V0.Y, tri.V0.Z, tri.N0.X, tri.N0.Y, tri.N0.Z, tri.Uv0.X, 1.0f - tri.Uv0.Y));
-                    smdSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "0 {0:F6} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} 0",
-                        tri.V2.X, tri.V2.Y, tri.V2.Z, tri.N2.X, tri.N2.Y, tri.N2.Z, tri.Uv2.X, 1.0f - tri.Uv2.Y));
-                    smdSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "0 {0:F6} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} 0",
-                        tri.V1.X, tri.V1.Y, tri.V1.Z, tri.N1.X, tri.N1.Y, tri.N1.Z, tri.Uv1.X, 1.0f - tri.Uv1.Y));
+                    string matName = (!string.IsNullOrWhiteSpace(tri.MaterialName) && validMaterialNames.Contains(tri.MaterialName))
+                        ? tri.MaterialName
+                        : fallbackMatName;
+                    usedMats.Add(matName);
+                    if (!string.Equals(currentMat, matName, StringComparison.Ordinal))
+                    {
+                        currentMat = matName;
+                        objSb.AppendLine($"usemtl {matName}");
+                    }
+
+                    Vector3 sv0 = GodotToSourcePosition(tri.V0);
+                    Vector3 sv1 = GodotToSourcePosition(tri.V1);
+                    Vector3 sv2 = GodotToSourcePosition(tri.V2);
+                    Vector3 sn0 = ToSourceNormal(tri.N0);
+                    Vector3 sn1 = ToSourceNormal(tri.N1);
+                    Vector3 sn2 = ToSourceNormal(tri.N2);
+
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "v {0:F6} {1:F6} {2:F6}", sv0.X, sv0.Y, sv0.Z));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "v {0:F6} {1:F6} {2:F6}", sv2.X, sv2.Y, sv2.Z));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "v {0:F6} {1:F6} {2:F6}", sv1.X, sv1.Y, sv1.Z));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "vt {0:F6} {1:F6}", tri.Uv0.X, 1.0f - tri.Uv0.Y));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "vt {0:F6} {1:F6}", tri.Uv2.X, 1.0f - tri.Uv2.Y));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "vt {0:F6} {1:F6}", tri.Uv1.X, 1.0f - tri.Uv1.Y));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "vn {0:F6} {1:F6} {2:F6}", sn0.X, sn0.Y, sn0.Z));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "vn {0:F6} {1:F6} {2:F6}", sn2.X, sn2.Y, sn2.Z));
+                    objSb.AppendLine(string.Format(CultureInfo.InvariantCulture, "vn {0:F6} {1:F6} {2:F6}", sn1.X, sn1.Y, sn1.Z));
+                    objSb.AppendLine($"f {vCursor}/{vCursor}/{vCursor} {vCursor + 1}/{vCursor + 1}/{vCursor + 1} {vCursor + 2}/{vCursor + 2}/{vCursor + 2}");
+                    vCursor += 3;
                 }
-                smdSb.AppendLine("end");
-                File.WriteAllText(smdFullPath, smdSb.ToString(), new UTF8Encoding(false));
+                File.WriteAllText(objFullPath, objSb.ToString(), new UTF8Encoding(false));
 
                 var remapSb = new StringBuilder();
                 foreach (string mn in usedMats)
@@ -8251,6 +8529,30 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
 		_class = ""RootNode""
 		children =
 		[
+			{{
+				_class = ""GameDataList""
+				children =
+				[
+					{{
+						_class = ""GenericGameData""
+						name = """"
+						game_class = ""prop_data""
+						game_keys =
+						{{
+							base = ""Item.Medium""
+							allowstatic = false
+							bakelighting = true
+							damage_table = """"
+							dmg.bullets = -1.0
+							dmg.club = -1.0
+							dmg.explosive = -1.0
+							dmg.fire = -1.0
+							health = -1.0
+							spawn_motion_disabled = false
+						}}
+					}},
+				]
+			}},
 			{{
 				_class = ""MaterialGroupList""
 				children =
@@ -8272,8 +8574,8 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
 					{{
 						_class = ""PhysicsHullFromRender""
 						parent_bone = """"
-						surface_prop = ""default""
-						collision_tags = ""solid""
+						surface_prop = ""metal""
+						collision_tags = """"
 						faceMergeAngle = 20.0
 						maxHullVertices = 24
 					}},
@@ -8286,7 +8588,7 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
 					{{
 						_class = ""RenderMeshFile""
 						name = ""{pieceBase}""
-						filename = ""{smdRelPath}""
+						filename = ""{objRelPath}""
 					}},
 				]
 			}},
@@ -8297,8 +8599,8 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
                 string pieceVmdlFull = Path.Combine(contentAddonRoot, pieceVmdlRel.Replace('/', Path.DirectorySeparatorChar));
                 File.WriteAllText(pieceVmdlFull, pieceVmdlContent, new UTF8Encoding(false));
 
-                progress?.Report(new ExportProgressReport(0.86f + 0.03f * ((float)pIdx / pieceCentroids.Count),
-                    $"[INFO] Compiling auto-shatter piece ({pIdx + 1}/{pieceCentroids.Count}): {pieceBase}.vmdl ({tris.Count} tris)..."));
+                progress?.Report(new ExportProgressReport(0.86f + 0.03f * ((float)pIdx / pieceModels.Count),
+                    $"[INFO] Compiling auto-shatter piece ({pIdx + 1}/{pieceModels.Count}): {pieceBase}.vmdl ({pieceRes.Triangles.Count} tris)..."));
 
                 if (RunResourceCompiler(compilerExe, pieceVmdlFull, out _))
                 {
