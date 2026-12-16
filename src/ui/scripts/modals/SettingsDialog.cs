@@ -190,7 +190,23 @@ public partial class SettingsDialog : PanelContainer
         {
             _compilerPathInput.TextChanged += (txt) =>
             {
-                if (File.Exists(txt)) _pathManager?.SaveResourceCompilerPath(txt);
+                string cleaned = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(txt);
+                if (!string.IsNullOrEmpty(cleaned))
+                {
+                    if (File.Exists(cleaned))
+                    {
+                        _pathManager?.SaveResourceCompilerPath(cleaned);
+                    }
+                    else if (Directory.Exists(cleaned))
+                    {
+                        string normRoot = DeadlockPlayground.Importer.CsdkGameInfoHealthService.NormalizeCsdkRootDirectory(cleaned);
+                        string foundExe = DeadlockPlayground.Importer.CsdkGameInfoHealthService.FindCompilerInsideCsdkRoot(normRoot);
+                        if (!string.IsNullOrEmpty(foundExe))
+                        {
+                            _pathManager?.SaveResourceCompilerPath(foundExe);
+                        }
+                    }
+                }
             };
         }
 
@@ -375,8 +391,9 @@ public partial class SettingsDialog : PanelContainer
     {
         if (_pathManager != null)
         {
-            _pathManager.SaveResourceCompilerPath(file);
-            if (_compilerPathInput != null) _compilerPathInput.Text = file;
+            string cleaned = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(file);
+            _pathManager.SaveResourceCompilerPath(cleaned);
+            if (_compilerPathInput != null) _compilerPathInput.Text = cleaned;
         }
     }
 

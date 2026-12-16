@@ -49,176 +49,111 @@ public class GamePathManager
 
     public void SaveCsdkPath(string csdkPath)
     {
-        CurrentCsdkPath = csdkPath;
+        string cleaned = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(csdkPath);
+        if (!string.IsNullOrEmpty(cleaned))
+        {
+            string normalized = DeadlockPlayground.Importer.CsdkGameInfoHealthService.NormalizeCsdkRootDirectory(cleaned);
+            if (!string.IsNullOrEmpty(normalized))
+                cleaned = normalized;
+        }
+
+        CurrentCsdkPath = cleaned;
         var config = new ConfigFile();
         config.Load(ConfigPath);
-        config.SetValue("Paths", "CsdkPath", csdkPath);
+        config.SetValue("Paths", "CsdkPath", cleaned);
+
+        // If normalized CSDK root has a valid compiler and current compiler does not belong to it, sync compiler too
+        if (!string.IsNullOrEmpty(cleaned))
+        {
+            string matchedCompiler = DeadlockPlayground.Importer.CsdkGameInfoHealthService.FindCompilerInsideCsdkRoot(cleaned);
+            if (!string.IsNullOrEmpty(matchedCompiler))
+            {
+                string existingRoot = DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveCsdkRootFromCompilerExe(CurrentResourceCompilerPath);
+                if (string.IsNullOrEmpty(existingRoot) || !string.Equals(existingRoot, cleaned, StringComparison.OrdinalIgnoreCase))
+                {
+                    CurrentResourceCompilerPath = matchedCompiler;
+                    config.SetValue("Paths", "ResourceCompilerPath", matchedCompiler);
+                }
+            }
+        }
+
         config.Save(ConfigPath);
     }
 
     public void SaveResourceCompilerPath(string compilerPath)
     {
-        CurrentResourceCompilerPath = compilerPath;
+        string cleaned = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(compilerPath);
+        CurrentResourceCompilerPath = cleaned;
+
         var config = new ConfigFile();
         config.Load(ConfigPath);
-        config.SetValue("Paths", "ResourceCompilerPath", compilerPath);
+        config.SetValue("Paths", "ResourceCompilerPath", cleaned);
+
+        // Always keep CsdkPath synchronized with the selected resourcecompiler.exe so staging & -game never diverge
+        if (!string.IsNullOrEmpty(cleaned) && File.Exists(cleaned))
+        {
+            string derivedRoot = DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveCsdkRootFromCompilerExe(cleaned);
+            if (!string.IsNullOrEmpty(derivedRoot))
+            {
+                CurrentCsdkPath = derivedRoot;
+                config.SetValue("Paths", "CsdkPath", derivedRoot);
+            }
+        }
+        else if (string.IsNullOrEmpty(cleaned))
+        {
+            CurrentCsdkPath = "";
+            config.SetValue("Paths", "CsdkPath", "");
+        }
+
         config.Save(ConfigPath);
     }
 
     public string ResolveResourceCompilerExe()
     {
-        // 0. Check if CSDK13 / Reduced_CSDK_13 is available as an automatic upgrade over legacy CSDK12 paths
-        string upgradedCsdk13Compiler = TryResolveCsdk13CompilerUpgrade(CurrentResourceCompilerPath, CurrentCsdkPath, CurrentGamePath);
-        if (!string.IsNullOrEmpty(upgradedCsdk13Compiler) && File.Exists(upgradedCsdk13Compiler))
+        if (DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveSynchronizedCompilerAndRoot(
+                CurrentResourceCompilerPath,
+                CurrentCsdkPath,
+                CurrentGamePath,
+                out string resolvedExe,
+                out _,
+                out _))
         {
-            return upgradedCsdk13Compiler;
-        }
-
-        // 1. Direct configured compiler executable path
-        if (!string.IsNullOrEmpty(CurrentResourceCompilerPath) && File.Exists(CurrentResourceCompilerPath))
-        {
-            string norm = CurrentResourceCompilerPath.Replace('\\', '/');
-            bool isCsdk13 = norm.Contains("CSDK13", StringComparison.OrdinalIgnoreCase) || norm.Contains("CSDK_13", StringComparison.OrdinalIgnoreCase);
-            if (!isCsdk13 && norm.Contains("/game/bin/win64/resourcecompiler.exe", StringComparison.OrdinalIgnoreCase))
-            {
-                string binCs2Sibling = norm.Replace("/game/bin/win64/resourcecompiler.exe", "/game/bin_cs2/win64/resourcecompiler.exe", StringComparison.OrdinalIgnoreCase);
-                if (File.Exists(binCs2Sibling)) return binCs2Sibling;
-            }
-            return CurrentResourceCompilerPath;
-        }
-
-        // 2. Configured CSDK path
-        if (!string.IsNullOrEmpty(CurrentCsdkPath))
-        {
-            bool isCsdk13 = CurrentCsdkPath.Contains("CSDK13", StringComparison.OrdinalIgnoreCase) || CurrentCsdkPath.Contains("CSDK_13", StringComparison.OrdinalIgnoreCase);
-            if (isCsdk13)
-            {
-                string p13 = Path.Combine(CurrentCsdkPath, "game", "bin", "win64", "resourcecompiler.exe");
-                if (File.Exists(p13)) return p13;
-
-                string p13Sub = Path.Combine(CurrentCsdkPath, "Reduced_CSDK_13", "game", "bin", "win64", "resourcecompiler.exe");
-                if (File.Exists(p13Sub)) return p13Sub;
-            }
-
-            string p1 = Path.Combine(CurrentCsdkPath, "game", "bin_cs2", "win64", "resourcecompiler.exe");
-            if (File.Exists(p1)) return p1;
-
-            string p2 = Path.Combine(CurrentCsdkPath, "Reduced_CSDK_12", "game", "bin_cs2", "win64", "resourcecompiler.exe");
-            if (File.Exists(p2)) return p2;
-
-            string p3 = Path.Combine(CurrentCsdkPath, "game", "bin", "win64", "resourcecompiler.exe");
-            if (File.Exists(p3)) return p3;
-
-            string p4 = Path.Combine(CurrentCsdkPath, "resourcecompiler.exe");
-            if (File.Exists(p4)) return p4;
-        }
-
-        // 3. Deadlock game path siblings (CSDK13 prioritized over CSDK12)
-        if (!string.IsNullOrEmpty(CurrentGamePath))
-        {
-            string[] relativeCandidates = {
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "CSDK13", "game", "bin", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "CSDK13", "Reduced_CSDK_13", "game", "bin", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "Reduced_CSDK_13", "game", "bin", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "CSDK12", "game", "bin_cs2", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "CSDK12", "Reduced_CSDK_12", "game", "bin_cs2", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "Reduced_CSDK_12", "game", "bin_cs2", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(CurrentGamePath, "..", "CSDK12", "game", "bin", "win64", "resourcecompiler.exe")),
-                Path.Combine(CurrentGamePath, "game", "bin", "win64", "resourcecompiler.exe")
-            };
-            foreach (var rc in relativeCandidates)
-            {
-                if (File.Exists(rc)) return rc;
-            }
-        }
-
-        // 4. Common drive root locations (CSDK13 prioritized over CSDK12)
-        string[] candidates = {
-            @"C:\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"C:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"C:\CSDK13\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"D:\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"D:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"D:\CSDK13\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"E:\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"E:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"E:\CSDK13\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"E:\SteamLibrary\steamapps\common\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"C:\CSDK12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"C:\CSDK12\Reduced_CSDK_12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"D:\CSDK12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"D:\CSDK12\Reduced_CSDK_12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"D:\Reduced_CSDK_12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"E:\CSDK12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"E:\CSDK12\Reduced_CSDK_12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"E:\SteamLibrary\steamapps\common\CSDK12\game\bin_cs2\win64\resourcecompiler.exe",
-            @"C:\CSDK12\game\bin\win64\resourcecompiler.exe",
-            @"D:\CSDK12\game\bin\win64\resourcecompiler.exe",
-            @"E:\CSDK12\game\bin\win64\resourcecompiler.exe"
-        };
-        foreach (var c in candidates)
-        {
-            if (File.Exists(c)) return c;
+            return resolvedExe;
         }
 
         return null;
     }
 
+    public string ResolveSynchronizedCsdkRoot()
+    {
+        if (DeadlockPlayground.Importer.CsdkGameInfoHealthService.ResolveSynchronizedCompilerAndRoot(
+                CurrentResourceCompilerPath,
+                CurrentCsdkPath,
+                CurrentGamePath,
+                out _,
+                out string resolvedRoot,
+                out _))
+        {
+            return resolvedRoot;
+        }
+
+        return !string.IsNullOrEmpty(CurrentCsdkPath)
+            ? DeadlockPlayground.Importer.CsdkGameInfoHealthService.NormalizeCsdkRootDirectory(CurrentCsdkPath)
+            : "";
+    }
+
     public static string TryResolveCsdk13CompilerUpgrade(string configuredCompilerPath, string configuredCsdkPath, string gamePath = null)
     {
-        // If already pointing to CSDK13 and valid, return it directly
-        if (!string.IsNullOrEmpty(configuredCompilerPath) &&
-            (configuredCompilerPath.Contains("CSDK13", StringComparison.OrdinalIgnoreCase) || configuredCompilerPath.Contains("CSDK_13", StringComparison.OrdinalIgnoreCase)) &&
-            File.Exists(configuredCompilerPath))
+        string cleanComp = DeadlockPlayground.Importer.CsdkGameInfoHealthService.CleanPathString(configuredCompilerPath);
+        if (!string.IsNullOrEmpty(cleanComp) &&
+            !DeadlockPlayground.Importer.CsdkGameInfoHealthService.IsLegacyCsdk12Path(cleanComp) &&
+            File.Exists(cleanComp))
         {
-            return configuredCompilerPath;
+            return Path.GetFullPath(cleanComp);
         }
 
-        // Check if a CSDK12 path has a sibling CSDK13 installation on the same drive
-        if (!string.IsNullOrEmpty(configuredCsdkPath))
-        {
-            string upDir = configuredCsdkPath
-                .Replace("Reduced_CSDK_12", "Reduced_CSDK_13", StringComparison.OrdinalIgnoreCase)
-                .Replace("CSDK12", "CSDK13", StringComparison.OrdinalIgnoreCase);
-            string upExe = Path.Combine(upDir, "game", "bin", "win64", "resourcecompiler.exe");
-            if (File.Exists(upExe)) return upExe;
-        }
-
-        if (!string.IsNullOrEmpty(configuredCompilerPath))
-        {
-            string upCompiler = configuredCompilerPath
-                .Replace("Reduced_CSDK_12", "Reduced_CSDK_13", StringComparison.OrdinalIgnoreCase)
-                .Replace("CSDK12", "CSDK13", StringComparison.OrdinalIgnoreCase)
-                .Replace("bin_cs2", "bin", StringComparison.OrdinalIgnoreCase);
-            if (File.Exists(upCompiler)) return upCompiler;
-        }
-
-        string[] csdk13Roots = {
-            @"C:\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"C:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"D:\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"D:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe",
-            @"E:\CSDK13\game\bin\win64\resourcecompiler.exe",
-            @"E:\Reduced_CSDK_13\game\bin\win64\resourcecompiler.exe"
-        };
-        foreach (var candidate in csdk13Roots)
-        {
-            if (File.Exists(candidate)) return candidate;
-        }
-
-        if (!string.IsNullOrEmpty(gamePath))
-        {
-            string[] rel13 = {
-                Path.GetFullPath(Path.Combine(gamePath, "..", "CSDK13", "game", "bin", "win64", "resourcecompiler.exe")),
-                Path.GetFullPath(Path.Combine(gamePath, "..", "Reduced_CSDK_13", "game", "bin", "win64", "resourcecompiler.exe"))
-            };
-            foreach (var r in rel13)
-            {
-                if (File.Exists(r)) return r;
-            }
-        }
-
-        return null;
+        string upgraded = DeadlockPlayground.Importer.CsdkGameInfoHealthService.TryFindUpgradedCsdk13Compiler(cleanComp, configuredCsdkPath, gamePath);
+        return !string.IsNullOrEmpty(upgraded) ? upgraded : null;
     }
 
     public async Task<string> AutoDetectDeadlockPathAsync()

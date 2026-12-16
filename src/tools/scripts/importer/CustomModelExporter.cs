@@ -2057,7 +2057,7 @@ namespace DeadlockPlayground.Importer
                     string modelBaseName = Path.GetFileNameWithoutExtension(vmdlRel);
                     string materialsFolderRel = $"{modelFolderRel}/materials";
 
-                    // Resolve CSDK13 / compiler and isolated addon staging directories
+                    // Resolve CSDK13 / compiler and isolated addon staging directories (synchronized & ASCII-bridged)
                     string compilerExe = bundle.ResourceCompilerExe;
                     if (string.IsNullOrEmpty(compilerExe) || !File.Exists(compilerExe))
                     {
@@ -2065,7 +2065,26 @@ namespace DeadlockPlayground.Importer
                         compilerExe = pm.ResolveResourceCompilerExe();
                     }
 
-                    string csdkRoot = ResolveCsdkRootFromStagingOrCompiler(bundle.StagingDir, compilerExe);
+                    string csdkRoot;
+                    if (CsdkGameInfoHealthService.ResolveSynchronizedCompilerAndRoot(
+                            compilerExe,
+                            bundle.StagingDir,
+                            bundle.DeadlockGamePath,
+                            out string syncedCompiler,
+                            out string syncedCsdkRoot,
+                            out _,
+                            applyAsciiSafeBridge: true) &&
+                        !string.IsNullOrEmpty(syncedCompiler))
+                    {
+                        compilerExe = syncedCompiler;
+                        csdkRoot = !string.IsNullOrEmpty(syncedCsdkRoot)
+                            ? syncedCsdkRoot
+                            : ResolveCsdkRootFromStagingOrCompiler(bundle.StagingDir, compilerExe);
+                    }
+                    else
+                    {
+                        csdkRoot = ResolveCsdkRootFromStagingOrCompiler(bundle.StagingDir, compilerExe);
+                    }
                     string contentAddonRoot = Path.Combine(csdkRoot, "content", "citadel_addons", "_temp_export");
                     string gameAddonRoot = Path.Combine(csdkRoot, "game", "citadel_addons", "_temp_export");
                     result.GameStagingAddonRoot = gameAddonRoot;
@@ -2621,16 +2640,19 @@ namespace DeadlockPlayground.Importer
         {
             if (!string.IsNullOrEmpty(compilerExe))
             {
-                string norm = compilerExe.Replace('\\', '/');
-                int gameBinIdx = norm.IndexOf("/game/bin", StringComparison.OrdinalIgnoreCase);
-                if (gameBinIdx > 0)
+                string derived = CsdkGameInfoHealthService.ResolveCsdkRootFromCompilerExe(compilerExe);
+                if (!string.IsNullOrEmpty(derived))
                 {
-                    return norm.Substring(0, gameBinIdx).Replace('/', Path.DirectorySeparatorChar);
+                    return derived;
                 }
             }
 
             if (!string.IsNullOrEmpty(stagingDir))
             {
+                string normalized = CsdkGameInfoHealthService.NormalizeCsdkRootDirectory(stagingDir);
+                if (!string.IsNullOrEmpty(normalized))
+                    return normalized;
+
                 string norm = stagingDir.Replace('\\', '/').TrimEnd('/');
                 int addonIdx = norm.IndexOf("/content/citadel_addons", StringComparison.OrdinalIgnoreCase);
                 if (addonIdx > 0) return norm.Substring(0, addonIdx).Replace('/', Path.DirectorySeparatorChar);
