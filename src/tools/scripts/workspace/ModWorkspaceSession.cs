@@ -2088,6 +2088,83 @@ namespace DeadlockPlayground.Workspace
             SaveManifest();
         }
 
+        /// <summary>
+        /// Clears staged material/texture edits and source-addon tracking for a hero so a newly selected
+        /// Addon VPK always loads cleanly without inheriting previous vanilla or mod textures.
+        /// </summary>
+        public void ClearHeroMaterialEdits(string heroId)
+        {
+            if (string.IsNullOrWhiteSpace(heroId)) return;
+            if (!Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry == null) return;
+
+            bool changed = false;
+            if (!string.IsNullOrEmpty(heroEntry.SourceAddonVpkPath) || !string.IsNullOrEmpty(heroEntry.BundledAddonVpkRelPath))
+            {
+                heroEntry.SourceAddonVpkPath = "";
+                heroEntry.BundledAddonVpkRelPath = "";
+                changed = true;
+            }
+
+            for (int i = heroEntry.Assets.Count - 1; i >= 0; i--)
+            {
+                var asset = heroEntry.Assets[i];
+                if (asset == null || string.Equals(asset.Category, "ParticleVFX", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                foreach (var kv in asset.ModifiedTextures)
+                {
+                    string key = kv.Key ?? "";
+                    _stagedImagesInMemory.Remove(key.Replace('\\', '/').Trim().ToLowerInvariant());
+                    string fileName = Path.GetFileNameWithoutExtension(kv.Value ?? "");
+                    if (!string.IsNullOrEmpty(fileName))
+                        _stagedImagesInMemory.Remove((fileName + ".png").ToLowerInvariant());
+
+                    if (!string.IsNullOrEmpty(kv.Value))
+                    {
+                        string diskPath = Path.Combine(SessionDir, kv.Value.Replace('/', Path.DirectorySeparatorChar));
+                        try { if (File.Exists(diskPath)) File.Delete(diskPath); } catch { }
+                    }
+                }
+
+                foreach (var mat in asset.Materials)
+                {
+                    if (mat == null) continue;
+                    if (!string.IsNullOrEmpty(mat.BaseTexturePngRelPath))
+                    {
+                        string diskPath = Path.Combine(SessionDir, mat.BaseTexturePngRelPath.Replace('/', Path.DirectorySeparatorChar));
+                        try { if (File.Exists(diskPath)) File.Delete(diskPath); } catch { }
+                    }
+                    foreach (var le in mat.Layers)
+                    {
+                        if (le == null || string.IsNullOrEmpty(le.LayerPngRelPath)) continue;
+                        string diskPath = Path.Combine(SessionDir, le.LayerPngRelPath.Replace('/', Path.DirectorySeparatorChar));
+                        try { if (File.Exists(diskPath)) File.Delete(diskPath); } catch { }
+                    }
+                    if (mat.ChannelLayers != null)
+                    {
+                        foreach (var chList in mat.ChannelLayers.Values)
+                        {
+                            foreach (var le in chList)
+                            {
+                                if (le == null || string.IsNullOrEmpty(le.LayerPngRelPath)) continue;
+                                string diskPath = Path.Combine(SessionDir, le.LayerPngRelPath.Replace('/', Path.DirectorySeparatorChar));
+                                try { if (File.Exists(diskPath)) File.Delete(diskPath); } catch { }
+                            }
+                        }
+                    }
+                }
+
+                heroEntry.Assets.RemoveAt(i);
+                changed = true;
+            }
+
+            if (changed)
+            {
+                SaveManifest();
+                GD.Print($"[ModWorkspaceSession] Cleared staged material edits for '{heroId}' for clean mod loading.");
+            }
+        }
+
         public WorkspaceParticleOverrides GetParticleOverrides(string vpcfPath) => GetStagedParticleOverrides(vpcfPath);
 
         public string SanitizePathToFileName(string vpkPath, string extension = ".png")
@@ -3383,7 +3460,7 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
                 string safeHero = heroId.Replace('/', '_').Replace('\\', '_').Trim('_');
                 string origFileName = Path.GetFileName(sourceModelFilePath);
                 string cleanLeaf = origFileName;
-                if (cleanLeaf.StartsWith(safeHero + "_", StringComparison.OrdinalIgnoreCase))
+                while (cleanLeaf.StartsWith(safeHero + "_", StringComparison.OrdinalIgnoreCase))
                     cleanLeaf = cleanLeaf[(safeHero.Length + 1)..];
                 string stagedFileName = $"{safeHero}_{cleanLeaf}";
 
@@ -3483,8 +3560,27 @@ public Godot.Animation LoadStagedAnimationToGodot(WorkspaceAnimationEntry entry,
 
                 string safeHero = heroId.Replace('/', '_').Replace('\\', '_').Trim('_');
                 string origFileName = Path.GetFileName(sourceModelFilePath);
-                string stagedFileName = $"{safeHero}_{origFileName}";
+                string cleanLeaf = origFileName;
+                while (cleanLeaf.StartsWith(safeHero + "_", StringComparison.OrdinalIgnoreCase))
+                    cleanLeaf = cleanLeaf[(safeHero.Length + 1)..];
+                string stagedFileName = $"{safeHero}_{cleanLeaf}";
                 string relPath = Path.Combine("custom_models", "accessories", slotId, stagedFileName).Replace('\\', '/');
+
+                // Prune any older duplicated-prefix model siblings in the same accessory slot folder
+                try
+                {
+                    foreach (var oldFile in Directory.GetFiles(accDir))
+                    {
+                        string oldName = Path.GetFileName(oldFile);
+                        if (!string.Equals(oldName, stagedFileName, StringComparison.OrdinalIgnoreCase) &&
+                            oldName.StartsWith(safeHero + "_", StringComparison.OrdinalIgnoreCase) &&
+                            oldName.EndsWith(cleanLeaf, StringComparison.OrdinalIgnoreCase))
+                        {
+                            File.Delete(oldFile);
+                        }
+                    }
+                }
+                catch { }
 
                 var stagedAccOverrides = StageModelFileWithDependencies(sourceModelFilePath, accDir, stagedFileName, options);
 

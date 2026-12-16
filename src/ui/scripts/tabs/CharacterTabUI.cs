@@ -475,6 +475,7 @@ public partial class CharacterTabUI : VBoxContainer
                 $"Load hero: {displayName ?? heroCodename}",
                 activeHeroId: heroCodename,
                 activeHeroDisplayName: displayName);
+            _vpkLoader.SetActiveAddon(null, null);
             var entry = DeadlockHeroCatalog.GetByCodename(heroCodename) ?? DeadlockHeroCatalog.ResolveHero(heroCodename);
             if (entry != null)
             {

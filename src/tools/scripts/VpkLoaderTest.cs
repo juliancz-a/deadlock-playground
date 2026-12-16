@@ -287,6 +287,8 @@ public partial class VpkLoaderTest : Node3D
 		}
 	}
 
+	private bool _clearHeroEditsOnNextLoad = false;
+
 	/// <summary>
 	/// Directly loads an addon model or texture-only mod without requiring prior vanilla hero selection.
 	/// </summary>
@@ -294,6 +296,7 @@ public partial class VpkLoaderTest : Node3D
 	{
 		if (modInfo == null) return null;
 
+		_clearHeroEditsOnNextLoad = true;
 		SetActiveAddon(modInfo.FilePath, modInfo);
 
 		// If package info is incomplete, inspect package directly to populate model, texture, animation and particle entries
@@ -737,6 +740,14 @@ public partial class VpkLoaderTest : Node3D
 		// 1. Cleanup old hero completely
 		CleanupCurrentHero();
 
+		// Ensure addon mods selected from the Mod Picker always load cleanly without inheriting
+		// previous vanilla or other-mod staged textures for the same hero.
+		if (_clearHeroEditsOnNextLoad)
+		{
+			_clearHeroEditsOnNextLoad = false;
+			DeadlockPlayground.Workspace.ModWorkspaceSession.Instance?.ClearHeroMaterialEdits(heroKey);
+		}
+
 		EnsureVpkPathResolved();
 
 		if (!File.Exists(VpkPath))
@@ -778,7 +789,7 @@ public partial class VpkLoaderTest : Node3D
 			// Priority 1: Active Addon VPK
 			if (addonPackage != null)
 			{
-				entry = FindModelEntry(addonPackage, searchRoute, heroKey, isAddon: true);
+				entry = FindModelEntry(addonPackage, searchRoute, heroKey, isAddon: true, addonDetectedHeroCodename: ActiveAddonInfo?.DetectedHeroCodename);
 				if (entry != null)
 				{
 					modelOwnerPackage = addonPackage;
@@ -1298,6 +1309,7 @@ public partial class VpkLoaderTest : Node3D
 			// Apply initial submesh visibility rules (hero-only: e.g. Viscous core/body, hair, weapons)
 			if (!IsEnvironmentModelLoaded)
 			{
+				ApplyDefaultMeshGroupVisibility(modelScene, vrfModel);
 				DeadlockMaterialResolver.ApplyInitialSubmeshVisibility(modelScene, hero);
 				// Ensure two-sided rendering on character clothing so inner fabric is never culled
 				ProceduralClothSolver.EnforceClothTwoSidedMaterials(modelScene);
@@ -1853,7 +1865,56 @@ public partial class VpkLoaderTest : Node3D
 		}
 	}
 
-	private static PackageEntry FindModelEntry(Package package, string searchRoute, string heroKey, bool isAddon = false)
+	private static void ApplyDefaultMeshGroupVisibility(Node3D modelScene, Model vrfModel)
+	{
+		if (modelScene == null || vrfModel?.Data == null) return;
+		try
+		{
+			ulong defaultMask = (ulong)vrfModel.Data.GetIntegerProperty("m_defaultMeshGroupMask");
+			if (defaultMask == 0) return;
+
+			var refMasks = vrfModel.Data.GetIntegerArray("m_refMeshGroupMasks");
+			if (refMasks == null || refMasks.Length == 0) return;
+
+			var inactiveMeshNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+			foreach (var (_, meshIndex, meshName, _) in vrfModel.GetEmbeddedMeshes())
+			{
+				if (meshIndex < 0 || meshIndex >= refMasks.Length || string.IsNullOrEmpty(meshName)) continue;
+				ulong mask = (ulong)refMasks[meshIndex];
+				if (mask != 0 && (mask & defaultMask) == 0)
+				{
+					string leaf = Path.GetFileNameWithoutExtension(meshName).TrimStart('.', '_');
+					inactiveMeshNames.Add(meshName.TrimStart('.', '_'));
+					if (!string.IsNullOrEmpty(leaf))
+						inactiveMeshNames.Add(leaf);
+				}
+			}
+
+			if (inactiveMeshNames.Count == 0) return;
+
+			void Walk(Node n)
+			{
+				if (n is MeshInstance3D mi && !mi.HasMeta("UserVisibility"))
+				{
+					string miName = mi.Name.ToString().TrimStart('.', '_');
+					if (inactiveMeshNames.Contains(miName))
+					{
+						mi.Visible = false;
+						mi.SetMeta("InactiveMeshGroupByDefault", true);
+					}
+				}
+				foreach (Node child in n.GetChildren())
+					Walk(child);
+			}
+			Walk(modelScene);
+		}
+		catch (Exception ex)
+		{
+			GD.Print($"[VpkLoader] Skipping default mesh group mask visibility: {ex.Message}");
+		}
+	}
+
+	private static PackageEntry FindModelEntry(Package package, string searchRoute, string heroKey, bool isAddon = false, string addonDetectedHeroCodename = null)
 	{
 		if (package == null) return null;
 
@@ -1934,18 +1995,26 @@ public partial class VpkLoaderTest : Node3D
 					if (entry != null) return entry;
 				}
 
-				// 4. For addon packages: fallback to primary character model (exclude physics/ragdoll/hitbox/weapons)
+				// 4. For addon packages: fallback to primary character model only when the addon targets this hero and we're resolving the primary hero model
 				if (isAddon)
 				{
-					var candidates = modelEntries.Where(e =>
-						!e.FileName.Contains("_physics", StringComparison.OrdinalIgnoreCase) &&
-						!e.FileName.Contains("_agdoll", StringComparison.OrdinalIgnoreCase) &&
-						!e.FileName.Contains("_hitbox", StringComparison.OrdinalIgnoreCase)).ToList();
+					bool addonTargetsHero = string.IsNullOrEmpty(addonDetectedHeroCodename)
+						|| (!string.IsNullOrEmpty(heroKey) && addonDetectedHeroCodename.Equals(heroKey, StringComparison.OrdinalIgnoreCase));
+					bool requestingPrimaryHeroModel = !string.IsNullOrEmpty(heroKey)
+						&& fileNameOnly.Equals(heroKey, StringComparison.OrdinalIgnoreCase);
 
-					if (candidates.Count > 0)
+					if (addonTargetsHero && requestingPrimaryHeroModel)
 					{
-						var nonWeapon = candidates.Find(e => !e.FileName.Contains("_weapon", StringComparison.OrdinalIgnoreCase));
-						return nonWeapon ?? candidates[0];
+						var candidates = modelEntries.Where(e =>
+							!e.FileName.Contains("_physics", StringComparison.OrdinalIgnoreCase) &&
+							!e.FileName.Contains("_agdoll", StringComparison.OrdinalIgnoreCase) &&
+							!e.FileName.Contains("_hitbox", StringComparison.OrdinalIgnoreCase)).ToList();
+
+						if (candidates.Count > 0)
+						{
+							var nonWeapon = candidates.Find(e => !e.FileName.Contains("_weapon", StringComparison.OrdinalIgnoreCase));
+							return nonWeapon ?? candidates[0];
+						}
 					}
 				}
 			}
