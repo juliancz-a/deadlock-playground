@@ -543,8 +543,18 @@ public static class Source2MaterialHelper
 
         if (package.Entries.TryGetValue("vmat_c", out var matEntries))
         {
-            entry = matEntries.Find(e => e.FileName.Equals(fileNameOnly, StringComparison.OrdinalIgnoreCase))
-                 ?? matEntries.Find(e => e.FileName.Contains(fileNameOnly, StringComparison.OrdinalIgnoreCase));
+            string expectedDir = Path.GetDirectoryName(vmatPath)?.Replace('\\', '/').Trim('/') ?? "";
+            var exactNameMatches = matEntries.FindAll(e => e.FileName.Equals(fileNameOnly, StringComparison.OrdinalIgnoreCase));
+            if (exactNameMatches.Count == 1)
+            {
+                entry = exactNameMatches[0];
+            }
+            else if (exactNameMatches.Count > 1)
+            {
+                entry = exactNameMatches.Find(e => e.DirectoryName.Equals(expectedDir, StringComparison.OrdinalIgnoreCase))
+                     ?? exactNameMatches.Find(e => !string.IsNullOrEmpty(expectedDir) && (e.DirectoryName.EndsWith(expectedDir, StringComparison.OrdinalIgnoreCase) || expectedDir.EndsWith(e.DirectoryName, StringComparison.OrdinalIgnoreCase)))
+                     ?? exactNameMatches[0];
+            }
         }
 
         return entry;

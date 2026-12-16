@@ -2678,6 +2678,38 @@ namespace DeadlockPlayground.Importer
             public Stream GetFileStream(string file) => null;
         }
 
+        private sealed class DualLayerGameFileLoader : IFileLoader
+        {
+            private readonly IFileLoader _primary;
+            private readonly IFileLoader _fallback;
+
+            public DualLayerGameFileLoader(IFileLoader primary, IFileLoader fallback)
+            {
+                _primary = primary;
+                _fallback = fallback;
+            }
+
+            public ValveResourceFormat.Resource LoadFile(string file)
+            {
+                return _primary?.LoadFile(file) ?? _fallback?.LoadFile(file);
+            }
+
+            public ValveResourceFormat.Resource LoadFileCompiled(string file)
+            {
+                return _primary?.LoadFileCompiled(file) ?? _fallback?.LoadFileCompiled(file);
+            }
+
+            public ValveResourceFormat.CompiledShader.ShaderCollection LoadShader(string shaderName)
+            {
+                return _primary?.LoadShader(shaderName) ?? _fallback?.LoadShader(shaderName);
+            }
+
+            public Stream GetFileStream(string file)
+            {
+                return _primary?.GetFileStream(file) ?? _fallback?.GetFileStream(file);
+            }
+        }
+
         public static (string DecompiledVmdl, Dictionary<string, byte[]> Subfiles, List<VmdlSkeletonBone> VrfBones) DecompileVanillaHeroVmdl(
             CustomModelExportBundle bundle,
             string vmdlCPath,
@@ -2689,6 +2721,7 @@ namespace DeadlockPlayground.Importer
             string decompiledVmdl = null;
 
             Package basePackage = null;
+            Package sourceModPackage = null;
             try
             {
                 string vpkPath = null;
@@ -2709,13 +2742,42 @@ namespace DeadlockPlayground.Importer
                 }
 
                 byte[] vmdlBytes = bundle.OriginalHeroVmdlCBytes;
-                GameFileLoader fileLoader = null;
+                GameFileLoader baseFileLoader = null;
+                GameFileLoader modFileLoader = null;
+
+                if (!string.IsNullOrWhiteSpace(bundle?.SourceModVpkPath) && File.Exists(bundle.SourceModVpkPath))
+                {
+                    try
+                    {
+                        sourceModPackage = new Package();
+                        sourceModPackage.Read(bundle.SourceModVpkPath);
+                        modFileLoader = new GameFileLoader(sourceModPackage, modelFolderRel);
+
+                        if (vmdlBytes == null || vmdlBytes.Length == 0)
+                        {
+                            string normVmdl = vmdlCPath.Replace('\\', '/').TrimStart('/');
+                            var modEntry = sourceModPackage.FindEntry(normVmdl);
+                            if (modEntry == null && !normVmdl.EndsWith("_c", StringComparison.OrdinalIgnoreCase))
+                                modEntry = sourceModPackage.FindEntry(normVmdl + "_c");
+                            if (modEntry != null)
+                            {
+                                sourceModPackage.ReadEntry(modEntry, out vmdlBytes);
+                                bundle.OriginalHeroVmdlCBytes = vmdlBytes;
+                                GD.Print($"[CustomModelExporter] Decompiling base mod VMDL from SourceModVpkPath: {normVmdl}");
+                            }
+                        }
+                    }
+                    catch (Exception modEx)
+                    {
+                        GD.PrintErr($"[CustomModelExporter] Failed to open SourceModVpkPath '{bundle.SourceModVpkPath}': {modEx.Message}");
+                    }
+                }
 
                 if (!string.IsNullOrEmpty(vpkPath) && File.Exists(vpkPath))
                 {
                     basePackage = new Package();
                     basePackage.Read(vpkPath);
-                    fileLoader = new GameFileLoader(basePackage, modelFolderRel);
+                    baseFileLoader = new GameFileLoader(basePackage, modelFolderRel);
 
                     if (vmdlBytes == null || vmdlBytes.Length == 0)
                     {
@@ -2727,6 +2789,10 @@ namespace DeadlockPlayground.Importer
                         }
                     }
                 }
+
+                IFileLoader fileLoader = (modFileLoader != null && baseFileLoader != null)
+                    ? new DualLayerGameFileLoader(modFileLoader, baseFileLoader)
+                    : (IFileLoader)(modFileLoader ?? baseFileLoader);
 
                 if (vmdlBytes != null && vmdlBytes.Length > 0)
                 {
@@ -2798,7 +2864,7 @@ namespace DeadlockPlayground.Importer
                         }
                     }
 
-                    IFileLoader effectiveLoader = (IFileLoader)fileLoader ?? new EmptyFileLoader();
+                    IFileLoader effectiveLoader = fileLoader ?? new EmptyFileLoader();
                     var extractor = new ModelExtract(vrfResource, effectiveLoader)
                     {
                         Type = ModelExtract.ModelExtractType.Default,
@@ -2897,6 +2963,7 @@ namespace DeadlockPlayground.Importer
             finally
             {
                 basePackage?.Dispose();
+                sourceModPackage?.Dispose();
             }
 
             return (decompiledVmdl, subfiles, vrfBones);
@@ -3103,23 +3170,46 @@ namespace DeadlockPlayground.Importer
                                 bgName.Contains("cape") || bgName.Contains("cloak") || bgName.Contains("wing");
                             if (isNonBodyGroup) continue;
 
-                            var m = Regex.Match(bgObj, @"meshes\s*=\s*\[\s*""([^""]+)""");
-                            if (!m.Success || string.IsNullOrWhiteSpace(m.Groups[1].Value)) continue;
+                            var arrMatch = Regex.Match(bgObj, @"meshes\s*=\s*\[([^\]]*)\]", RegexOptions.Singleline);
+                            if (!arrMatch.Success) continue;
 
-                            string cand = m.Groups[1].Value;
-                            string candLow = cand.ToLowerInvariant();
-                            bool isNonBodyMesh =
-                                candLow.Contains("_head") || candLow.Contains("head_") || candLow.Contains("neutral") ||
-                                candLow.Contains("face") || candLow.Contains("teeth") || candLow.Contains("eye") ||
-                                candLow.Contains("weapon") || candLow.Contains("gun") || candLow.Contains("hat");
-                            if (isNonBodyMesh) continue;
+                            var meshCandidates = Regex.Matches(arrMatch.Groups[1].Value, @"""([^""]+)""")
+                                .Select(mm => mm.Groups[1].Value)
+                                .Where(s => !string.IsNullOrWhiteSpace(s))
+                                .ToList();
 
-                            if (bgName == "body" || bgName == "default" || bgName == "hero" ||
-                                candLow.Contains("body") || candLow.Contains("_model") ||
-                                (!string.IsNullOrEmpty(fallbackHeroName) && candLow.Equals(fallbackHeroName.ToLowerInvariant(), StringComparison.Ordinal)))
+                            string bestCand = null;
+                            int bestScore = int.MinValue;
+                            string heroLow = fallbackHeroName?.ToLowerInvariant() ?? "";
+
+                            foreach (string cand in meshCandidates)
                             {
-                                return cand;
+                                string candLow = cand.ToLowerInvariant();
+                                bool isNonBodyMesh =
+                                    candLow.Contains("_head") || candLow.Contains("head_") || candLow.Equals("head") ||
+                                    candLow.Contains("neutral") || candLow.Contains("face") || candLow.Contains("teeth") ||
+                                    candLow.Contains("eye") || candLow.Contains("weapon") || candLow.Contains("gun") ||
+                                    candLow.Contains("hat") || candLow.Contains("umbrella") || candLow.Contains("accessor") ||
+                                    candLow.Contains("hair") || candLow.Contains("bag");
+                                if (isNonBodyMesh) continue;
+
+                                int score = 0;
+                                if (candLow == "body") score = 100;
+                                else if (!string.IsNullOrEmpty(heroLow) && (candLow == heroLow || candLow == $"{heroLow}_model")) score = 90;
+                                else if (candLow.Contains("body")) score = 80;
+                                else if (candLow.Contains("_model")) score = 70;
+                                else if (bgName == "body" || bgName == "default" || bgName == "hero") score = 50;
+                                else continue;
+
+                                if (score > bestScore)
+                                {
+                                    bestScore = score;
+                                    bestCand = cand;
+                                }
                             }
+
+                            if (!string.IsNullOrEmpty(bestCand))
+                                return bestCand;
                         }
                     }
                 }

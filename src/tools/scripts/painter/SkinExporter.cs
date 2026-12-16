@@ -575,9 +575,14 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                         // overrides and do NOT require re-baking geometry into a clothless .smd (which destroys
                         // native CLOTH_ENABLE / $cloth physics on heroes like Warden!).
                         bool allSelectedAndVisible = grp.Count() >= totalSurfs && grp.All(sm =>
-                            sm.Mesh.Visible &&
-                            (!anySelectedFlag || sm.IsSelected) &&
-                            !(sm.Mesh.HasMeta("IsDeformedOriginalMesh") && sm.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool()));
+                        {
+                            bool isImplicitInactiveBg = sm.Mesh.HasMeta("InactiveMeshGroupByDefault")
+                                && !sm.Mesh.HasMeta("UserHiddenByCustomModel")
+                                && !(sm.Mesh.HasMeta("UserVisibility") && !sm.Mesh.GetMeta("UserVisibility").AsBool());
+                            return (sm.Mesh.Visible || isImplicitInactiveBg) &&
+                                   (!anySelectedFlag || sm.IsSelected || isImplicitInactiveBg) &&
+                                   !(sm.Mesh.HasMeta("IsDeformedOriginalMesh") && sm.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool());
+                        });
 
                         if (allSelectedAndVisible && !isParentDeformed)
                         {
@@ -588,9 +593,14 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
 
                     foreach (var sm in config.TargetSubmeshes)
                     {
-                        if (sm?.Mesh == null || !GodotObject.IsInstanceValid(sm.Mesh) || sm.IsCustomImportedMesh || !sm.Mesh.Visible)
+                        if (sm?.Mesh == null || !GodotObject.IsInstanceValid(sm.Mesh) || sm.IsCustomImportedMesh)
                             continue;
-                        if (anySelectedFlag && !sm.IsSelected)
+                        bool isImplicitInactiveBg = sm.Mesh.HasMeta("InactiveMeshGroupByDefault")
+                            && !sm.Mesh.HasMeta("UserHiddenByCustomModel")
+                            && !(sm.Mesh.HasMeta("UserVisibility") && !sm.Mesh.GetMeta("UserVisibility").AsBool());
+                        if (!sm.Mesh.Visible && !isImplicitInactiveBg)
+                            continue;
+                        if (anySelectedFlag && !sm.IsSelected && !isImplicitInactiveBg)
                             continue;
                         bool isDeformed = sm.Mesh.HasMeta("IsDeformedOriginalMesh") && sm.Mesh.GetMeta("IsDeformedOriginalMesh").AsBool();
                         if (sm.Mesh.HasMeta("ParentCompositeMesh"))

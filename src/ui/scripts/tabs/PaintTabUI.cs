@@ -2038,6 +2038,16 @@ public partial class PaintTabUI : VBoxContainer
             var session = ModWorkspaceSession.Instance;
             if (!session.Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry == null) return;
 
+            string loadedAddon = (_currentHero != null && _currentHero.HasMeta("SourceAddonVpkPath"))
+                ? _currentHero.GetMeta("SourceAddonVpkPath").AsString()
+                : "";
+            string stagedAddon = heroEntry.SourceAddonVpkPath ?? "";
+            if (!string.Equals(loadedAddon, stagedAddon, StringComparison.OrdinalIgnoreCase))
+            {
+                GD.Print($"[PaintTabUI] Skipping staged workspace textures for '{heroId}' (addon mismatch: loaded='{loadedAddon}', staged='{stagedAddon}').");
+                return;
+            }
+
             // Ensure all submeshes have their atlas managers allocated so GPU RIDs exist
             _layerManager.EnsureAllSubmeshAtlases(_meshHierarchy);
 
