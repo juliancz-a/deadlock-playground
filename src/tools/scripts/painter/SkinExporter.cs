@@ -639,9 +639,27 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                      if (!hasPaint) continue;
 
                      int targetRes = config.Resolution > 0 ? config.Resolution : 2048;
-                     Image blendedImg = ExtractAndBlendSubmeshImage(config, sm, targetRes);
+                     var smBaseTex = SkinLayerManager.ExtractBaseTexture(
+                         HeroMeshHierarchy.GetAuthenticMaterial(sm.Mesh, sm.SurfaceIndex)
+                         ?? sm.Mesh.GetSurfaceOverrideMaterial(sm.SurfaceIndex)
+                         ?? sm.Mesh.MaterialOverride);
+                     if (smBaseTex != null)
+                     {
+                         int nativeMax = Math.Max(smBaseTex.GetWidth(), smBaseTex.GetHeight());
+                         if (nativeMax > 0) targetRes = nativeMax;
+                     }
+                     targetRes = Math.Clamp(targetRes, 64, 4096);
+                     int potRes = 64;
+                     while (potRes * 2 <= targetRes) potRes *= 2;
+                     targetRes = (targetRes - potRes < potRes * 2 - targetRes) ? potRes : Math.Min(4096, potRes * 2);
+
+                     using Image blendedImg = ExtractAndBlendSubmeshImage(config, sm, targetRes);
                      if (blendedImg != null && !blendedImg.IsEmpty())
                      {
+                         if (blendedImg.GetWidth() != targetRes || blendedImg.GetHeight() != targetRes)
+                         {
+                             blendedImg.Resize(targetRes, targetRes, Image.Interpolation.Bilinear);
+                         }
                          byte[] paintedPng = blendedImg.SavePngToBuffer();
                          if (paintedPng != null && paintedPng.Length > 0)
                          {
@@ -664,6 +682,7 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                                  if (match)
                                  {
                                      bundleSub.AlbedoPngBytes = paintedPng;
+                                     bundleSub.AlbedoTint = new Color(bundleSub.AlbedoTint.R, bundleSub.AlbedoTint.G, bundleSub.AlbedoTint.B, 1.0f);
                                      if (!string.IsNullOrWhiteSpace(bundleSub.MaterialName))
                                          matchedMatNames.Add(bundleSub.MaterialName);
                                  }
@@ -676,6 +695,7 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                                      if (!string.IsNullOrWhiteSpace(bundleSub.MaterialName) && matchedMatNames.Contains(bundleSub.MaterialName))
                                      {
                                          bundleSub.AlbedoPngBytes = paintedPng;
+                                         bundleSub.AlbedoTint = new Color(bundleSub.AlbedoTint.R, bundleSub.AlbedoTint.G, bundleSub.AlbedoTint.B, 1.0f);
                                      }
                                  }
                              }

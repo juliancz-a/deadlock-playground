@@ -1634,6 +1634,9 @@ namespace DeadlockPlayground.Workspace
         [JsonPropertyName("enable_alpha_transparency")]
         public bool EnableAlphaTransparency { get; set; } = false;
 
+        [JsonPropertyName("alpha_mode_override")]
+        public string AlphaModeOverride { get; set; } = "";
+
         [JsonPropertyName("param_overrides")]
         public WorkspaceMaterialParamOverrides ParamOverrides { get; set; } = null;
     }

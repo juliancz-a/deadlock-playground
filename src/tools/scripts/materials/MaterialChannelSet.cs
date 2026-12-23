@@ -31,6 +31,18 @@ public enum MaterialTextureChannel
 }
 
 /// <summary>
+/// Per-material alpha/transparency rendering mode override for custom models.
+/// When set to <see cref="Auto"/>, viewport and export pipelines infer the mode from source metadata and alpha statistics.
+/// </summary>
+public enum MaterialAlphaMode
+{
+    Auto = 0,
+    Opaque = 1,
+    AlphaTest = 2,
+    Translucent = 3
+}
+
+/// <summary>
 /// Single channel entry inside a <see cref="MaterialChannelSet"/>.
 /// Tracks the live texture, original/fallback state, shader enable toggle, and variants.
 /// </summary>
@@ -120,6 +132,8 @@ public sealed class MaterialChannelSet
     public bool IsSourceAlphaTest { get; set; } = false;
     public float SourceAlphaCutoff { get; set; } = 0.5f;
     public bool IsSourceDoubleSided { get; set; } = false;
+    /// <summary>User-selected alpha rendering mode override (persisted in .dpp and honored verbatim on export).</summary>
+    public MaterialAlphaMode AlphaModeOverride { get; set; } = MaterialAlphaMode.Auto;
 
     public Dictionary<MaterialTextureChannel, ChannelMapEntry> Channels { get; } = new();
 
@@ -1488,24 +1502,57 @@ public static class MaterialChannelDiscovery
         set.IsSourceDoubleSided = (glbSlot != null && glbSlot.DoubleSided) ||
                                   (std != null && std.CullMode == BaseMaterial3D.CullModeEnum.Disabled);
 
-        ImageTexture ToImageTex(Godot.Texture t, string fallbackName = "")
+        ChannelMapEntry BuildEntryFromTexture(MaterialTextureChannel channel, Godot.Texture t, string fallbackName, string sourcePath)
         {
             if (t == null) return null;
             if (t is ImageTexture it)
             {
                 if (string.IsNullOrEmpty(it.ResourceName) && !string.IsNullOrEmpty(fallbackName))
                     it.ResourceName = fallbackName;
-                return it;
+                return new ChannelMapEntry
+                {
+                    Channel = channel,
+                    DisplayLabel = MaterialChannelSet.GetDisplayLabel(channel),
+                    ShortBadge = MaterialChannelSet.GetShortBadge(channel),
+                    Texture = it,
+                    OriginalTexture = it,
+                    InitialOriginalTexture = it,
+                    SourcePath = sourcePath,
+                    InitialSourcePath = sourcePath,
+                    IsPresent = true,
+                    IsDefaultFallback = false
+                };
             }
             if (t is Texture2D t2d)
             {
-                var img = t2d.GetImage();
-                if (img != null && !img.IsEmpty())
+                // Avoid eagerly calling GetImage() + ImageTexture.CreateFromImage() for all materials on load
+                // (prevents duplicating dozens of 4K textures in CPU+GPU memory). Materialize lazily on demand.
+                var captured = t2d;
+                string capturedName = !string.IsNullOrEmpty(t2d.ResourceName) ? t2d.ResourceName : fallbackName;
+                return new ChannelMapEntry
                 {
-                    var created = ImageTexture.CreateFromImage(img);
-                    created.ResourceName = !string.IsNullOrEmpty(t2d.ResourceName) ? t2d.ResourceName : fallbackName;
-                    return created;
-                }
+                    Channel = channel,
+                    DisplayLabel = MaterialChannelSet.GetDisplayLabel(channel),
+                    ShortBadge = MaterialChannelSet.GetShortBadge(channel),
+                    Texture = null,
+                    OriginalTexture = null,
+                    InitialOriginalTexture = null,
+                    SourcePath = sourcePath,
+                    InitialSourcePath = sourcePath,
+                    IsPresent = true,
+                    IsDefaultFallback = false,
+                    LazyMaterialize = entry =>
+                    {
+                        if (captured == null || !GodotObject.IsInstanceValid(captured)) return;
+                        using var img = captured.GetImage();
+                        if (img == null || img.IsEmpty()) return;
+                        var created = ImageTexture.CreateFromImage(img);
+                        created.ResourceName = capturedName;
+                        entry.Texture = created;
+                        entry.OriginalTexture = created;
+                        entry.InitialOriginalTexture = created;
+                    }
+                };
             }
             return null;
         }
@@ -1520,43 +1567,21 @@ public static class MaterialChannelDiscovery
 
         if (rawBaseTex != null)
         {
-            var cTex = ToImageTex(rawBaseTex, glbSlot?.BaseColorImageName ?? "albedo");
-            if (cTex != null)
+            string bName = glbSlot?.BaseColorImageName ?? (!string.IsNullOrEmpty(rawBaseTex.ResourceName) ? rawBaseTex.ResourceName : "BaseColor");
+            var cEntry = BuildEntryFromTexture(MaterialTextureChannel.Color, rawBaseTex, glbSlot?.BaseColorImageName ?? "albedo", bName);
+            if (cEntry != null)
             {
-                set.SetChannel(MaterialTextureChannel.Color, new ChannelMapEntry
-                {
-                    Channel = MaterialTextureChannel.Color,
-                    DisplayLabel = MaterialChannelSet.GetDisplayLabel(MaterialTextureChannel.Color),
-                    ShortBadge = MaterialChannelSet.GetShortBadge(MaterialTextureChannel.Color),
-                    Texture = cTex,
-                    OriginalTexture = cTex,
-                    InitialOriginalTexture = cTex,
-                    SourcePath = glbSlot?.BaseColorImageName ?? cTex.ResourceName ?? "BaseColor",
-                    InitialSourcePath = glbSlot?.BaseColorImageName ?? cTex.ResourceName ?? "BaseColor",
-                    IsPresent = true,
-                    IsDefaultFallback = false
-                });
+                set.SetChannel(MaterialTextureChannel.Color, cEntry);
             }
         }
 
         if (rawNormalTex != null)
         {
-            var nTex = ToImageTex(rawNormalTex, glbSlot?.NormalImageName ?? "normal");
-            if (nTex != null)
+            string nName = glbSlot?.NormalImageName ?? (!string.IsNullOrEmpty(rawNormalTex.ResourceName) ? rawNormalTex.ResourceName : "Normal");
+            var nEntry = BuildEntryFromTexture(MaterialTextureChannel.Normal, rawNormalTex, glbSlot?.NormalImageName ?? "normal", nName);
+            if (nEntry != null)
             {
-                set.SetChannel(MaterialTextureChannel.Normal, new ChannelMapEntry
-                {
-                    Channel = MaterialTextureChannel.Normal,
-                    DisplayLabel = MaterialChannelSet.GetDisplayLabel(MaterialTextureChannel.Normal),
-                    ShortBadge = MaterialChannelSet.GetShortBadge(MaterialTextureChannel.Normal),
-                    Texture = nTex,
-                    OriginalTexture = nTex,
-                    InitialOriginalTexture = nTex,
-                    SourcePath = glbSlot?.NormalImageName ?? nTex.ResourceName ?? "Normal",
-                    InitialSourcePath = glbSlot?.NormalImageName ?? nTex.ResourceName ?? "Normal",
-                    IsPresent = true,
-                    IsDefaultFallback = false
-                });
+                set.SetChannel(MaterialTextureChannel.Normal, nEntry);
             }
         }
 
@@ -1642,8 +1667,7 @@ public static class MaterialChannelDiscovery
         {
             int aoChan = std != null ? (int)std.AOTextureChannel : 0;
             string aoName = glbSlot?.OcclusionImageName ?? rawAoTex.ResourceName ?? "AO";
-            var aoTex = ExtractSingleChannelTexture(rawAoTex, aoChan, invert: false, resourceTag: aoName + "#ao")
-                        ?? ToImageTex(rawAoTex, aoName);
+            var aoTex = ExtractSingleChannelTexture(rawAoTex, aoChan, invert: false, resourceTag: aoName + "#ao");
             if (aoTex != null)
             {
                 set.SetChannel(MaterialTextureChannel.AmbientOcclusion, new ChannelMapEntry
@@ -1658,6 +1682,14 @@ public static class MaterialChannelDiscovery
                     IsPresent = true,
                     IsDefaultFallback = false
                 });
+            }
+            else
+            {
+                var aoEntry = BuildEntryFromTexture(MaterialTextureChannel.AmbientOcclusion, rawAoTex, aoName, aoName);
+                if (aoEntry != null)
+                {
+                    set.SetChannel(MaterialTextureChannel.AmbientOcclusion, aoEntry);
+                }
             }
         }
 
@@ -1684,21 +1716,10 @@ public static class MaterialChannelDiscovery
         if (rawEmissiveTex != null)
         {
             string eName = glbSlot?.EmissiveImageName ?? rawEmissiveTex.ResourceName ?? "Emissive";
-            var eTex = ToImageTex(rawEmissiveTex, eName);
-            if (eTex != null)
+            var eEntry = BuildEntryFromTexture(MaterialTextureChannel.SelfIllum, rawEmissiveTex, eName, eName);
+            if (eEntry != null)
             {
-                set.SetChannel(MaterialTextureChannel.SelfIllum, new ChannelMapEntry
-                {
-                    Channel = MaterialTextureChannel.SelfIllum,
-                    DisplayLabel = MaterialChannelSet.GetDisplayLabel(MaterialTextureChannel.SelfIllum),
-                    ShortBadge = MaterialChannelSet.GetShortBadge(MaterialTextureChannel.SelfIllum),
-                    Texture = eTex,
-                    OriginalTexture = eTex,
-                    InitialOriginalTexture = eTex,
-                    SourcePath = eName,
-                    IsPresent = true,
-                    IsDefaultFallback = false
-                });
+                set.SetChannel(MaterialTextureChannel.SelfIllum, eEntry);
             }
         }
 

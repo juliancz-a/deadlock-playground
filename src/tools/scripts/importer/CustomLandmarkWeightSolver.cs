@@ -88,6 +88,7 @@ namespace DeadlockPlayground.Importer
             public Vector3[] SceneVerts;   // evaluated rest-pose vertices in scene space (respecting existing Skin/Skeleton3D)
             public Vector3[] SceneNorms;   // evaluated rest-pose normals in scene space (or null if absent)
             public int[] Indices;
+            public bool FlipWinding;
         }
 
         private static List<SurfaceData> GatherSurfaces(Node3D scene, IEnumerable<MeshInstance3D> meshes)
@@ -109,12 +110,18 @@ namespace DeadlockPlayground.Importer
                     CustomModelAutoRigger.EvaluateMeshSurfaceInTargetSpace(
                         mi, scene, Transform3D.Identity, fallbackSkel,
                         verts, rawNorms, rawBones, rawWeights,
-                        out var sv, out var sn);
+                        out var sv, out var sn, out bool flipWinding);
                     int[] idx = arrays.Count > (int)Mesh.ArrayType.Index ? CustomModelAutoRigger.GetInt32Array(arrays[(int)Mesh.ArrayType.Index]) : null;
                     if (idx == null || idx.Length == 0)
                     {
                         idx = new int[verts.Length - verts.Length % 3];
                         for (int i = 0; i < idx.Length; i++) idx[i] = i;
+                        if (flipWinding)
+                            idx = CustomModelAutoRigger.ReverseTriangleWindingIfNeeded(idx, verts.Length, null, null, null, null, null, true);
+                    }
+                    else if (flipWinding)
+                    {
+                        idx = CustomModelAutoRigger.ReverseTriangleWindingIfNeeded(idx, verts.Length, null, null, null, null, null, true);
                     }
                     bool hasNorms = rawNorms != null && rawNorms.Length == verts.Length;
                     list.Add(new SurfaceData
@@ -124,7 +131,8 @@ namespace DeadlockPlayground.Importer
                         Arrays = arrays,
                         SceneVerts = sv,
                         SceneNorms = hasNorms ? sn : null,
-                        Indices = idx
+                        Indices = idx,
+                        FlipWinding = flipWinding
                     });
                 }
             }
@@ -993,7 +1001,8 @@ namespace DeadlockPlayground.Importer
             int[] bonesOverride = null,
             float[] weightsOverride = null,
             Vector3[] vertsOverride = null,
-            Vector3[] normsOverride = null)
+            Vector3[] normsOverride = null,
+            bool flipWinding = false)
         {
             var clean = new Godot.Collections.Array();
             clean.Resize((int)Mesh.ArrayType.Max);
@@ -1032,6 +1041,45 @@ namespace DeadlockPlayground.Importer
             {
                 CopySlot(Mesh.ArrayType.Bones);
                 CopySlot(Mesh.ArrayType.Weights);
+            }
+
+            if (flipWinding)
+            {
+                int[] rawIdx = clean[(int)Mesh.ArrayType.Index].VariantType != Variant.Type.Nil
+                    ? CustomModelAutoRigger.GetInt32Array(clean[(int)Mesh.ArrayType.Index])
+                    : null;
+                if (rawIdx != null && rawIdx.Length >= 3)
+                {
+                    clean[(int)Mesh.ArrayType.Index] = CustomModelAutoRigger.ReverseTriangleWindingIfNeeded(
+                        rawIdx, 0, null, null, null, null, null, true);
+                }
+                else
+                {
+                    var v = clean[(int)Mesh.ArrayType.Vertex].VariantType != Variant.Type.Nil
+                        ? CustomModelAutoRigger.GetVector3Array(clean[(int)Mesh.ArrayType.Vertex])
+                        : null;
+                    if (v != null && v.Length >= 3)
+                    {
+                        var n = clean[(int)Mesh.ArrayType.Normal].VariantType != Variant.Type.Nil
+                            ? CustomModelAutoRigger.GetVector3Array(clean[(int)Mesh.ArrayType.Normal])
+                            : null;
+                        var uv = clean[(int)Mesh.ArrayType.TexUV].VariantType != Variant.Type.Nil
+                            ? CustomModelAutoRigger.GetVector2Array(clean[(int)Mesh.ArrayType.TexUV])
+                            : null;
+                        var b = clean[(int)Mesh.ArrayType.Bones].VariantType != Variant.Type.Nil
+                            ? CustomModelAutoRigger.GetInt32Array(clean[(int)Mesh.ArrayType.Bones])
+                            : null;
+                        var w = clean[(int)Mesh.ArrayType.Weights].VariantType != Variant.Type.Nil
+                            ? CustomModelAutoRigger.GetFloat32Array(clean[(int)Mesh.ArrayType.Weights])
+                            : null;
+                        CustomModelAutoRigger.ReverseTriangleWindingIfNeeded(null, v.Length, v, n, uv, b, w, true);
+                        clean[(int)Mesh.ArrayType.Vertex] = v;
+                        if (n != null) clean[(int)Mesh.ArrayType.Normal] = n;
+                        if (uv != null) clean[(int)Mesh.ArrayType.TexUV] = uv;
+                        if (b != null) clean[(int)Mesh.ArrayType.Bones] = b;
+                        if (w != null) clean[(int)Mesh.ArrayType.Weights] = w;
+                    }
+                }
             }
 
             return clean;
@@ -1603,7 +1651,8 @@ namespace DeadlockPlayground.Importer
                             bonesPer[gi],
                             weightsPer[gi],
                             surfaces[gi].SceneVerts,
-                            surfaces[gi].SceneNorms);
+                            surfaces[gi].SceneNorms,
+                            flipWinding: surfaces[gi].FlipWinding);
                         totalVerts += surfaces[gi].SceneVerts.Length;
                     }
                     else

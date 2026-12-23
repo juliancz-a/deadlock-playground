@@ -151,7 +151,7 @@ namespace DeadlockPlayground.Importer
                     totalTris += (rawIndices != null) ? rawIndices.Length / 3 : vCount / 3;
 
                     // Transform vertices and normals into the posed Hero space (evaluating skin rest pose when skinned)
-                    EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, srcFallbackSkel, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] alignedVerts, out Vector3[] alignedNorms);
+                    EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, srcFallbackSkel, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] alignedVerts, out Vector3[] alignedNorms, out bool flipWinding);
 
                     // Check if this submesh is designated as a rigid socket attachment (e.g. weapon / prop attached to hand_R)
                     string socketBoneName = null;
@@ -341,6 +341,8 @@ namespace DeadlockPlayground.Importer
 
                     // Build Godot ArrayMesh surface
                     var swMeshStep = System.Diagnostics.Stopwatch.StartNew();
+                    int[] finalIndices = ReverseTriangleWindingIfNeeded(
+                        rawIndices, vCount, restVerts, restNorms, rawUvs, skinBoneIndices, boneWeights, flipWinding);
                     var surfaceArrays = new Godot.Collections.Array();
                     surfaceArrays.Resize((int)Mesh.ArrayType.Max);
                     surfaceArrays[(int)Mesh.ArrayType.Vertex] = restVerts;
@@ -349,9 +351,9 @@ namespace DeadlockPlayground.Importer
                     {
                         surfaceArrays[(int)Mesh.ArrayType.TexUV] = rawUvs;
                     }
-                    if (rawIndices != null && rawIndices.Length > 0)
+                    if (finalIndices != null && finalIndices.Length > 0)
                     {
-                        surfaceArrays[(int)Mesh.ArrayType.Index] = rawIndices;
+                        surfaceArrays[(int)Mesh.ArrayType.Index] = finalIndices;
                     }
                     surfaceArrays[(int)Mesh.ArrayType.Bones] = skinBoneIndices;
                     surfaceArrays[(int)Mesh.ArrayType.Weights] = boneWeights;
@@ -799,7 +801,8 @@ namespace DeadlockPlayground.Importer
                 bool IsSocketProp,
                 bool HasSurfaceOverride,
                 Skin PropSkin,
-                SocketBakeMeta? SocketMeta)>();
+                SocketBakeMeta? SocketMeta,
+                bool FlipWinding)>();
 
             foreach (var srcMi in importedMeshes)
             {
@@ -845,10 +848,11 @@ namespace DeadlockPlayground.Importer
                     SocketBakeMeta? socketMeta = null;
                     bool hasSurfaceOverride = false;
 
+                    bool flipWinding = false;
                     if (isSocketProp)
                     {
                         // Evaluate accurate rest-pose geometry in Hero space before optional socket offsets
-                        EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, sourceSkeleton, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] sockVerts, out Vector3[] sockNorms, useExplicitSkeleton: true);
+                        EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, sourceSkeleton, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] sockVerts, out Vector3[] sockNorms, out flipWinding, useExplicitSkeleton: true);
 
                         var baked = BakeSocketPropSurface(
                             targetSkeleton,
@@ -869,7 +873,7 @@ namespace DeadlockPlayground.Importer
                     }
                     else
                     {
-                        EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, sourceSkeleton, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] baseHeroVerts, out Vector3[] baseHeroNorms, useExplicitSkeleton: true);
+                        EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, sourceSkeleton, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] baseHeroVerts, out Vector3[] baseHeroNorms, out flipWinding, useExplicitSkeleton: true);
 
                         int srcStride = (rawBones != null && rawWeights != null && vCount > 0 && rawBones.Length >= vCount * 8 && rawWeights.Length >= vCount * 8) ? 8 : 4;
                         int[] srcBindToSkel = null;
@@ -1229,7 +1233,7 @@ namespace DeadlockPlayground.Importer
 
                     pendingSurfaces.Add((
                         srcMi, srcMesh, s, alignedVerts, alignedNorms, rawUvs, rawIndices,
-                        skelBoneIndices, outWeights, isSocketProp, hasSurfaceOverride, propSkin, socketMeta));
+                        skelBoneIndices, outWeights, isSocketProp, hasSurfaceOverride, propSkin, socketMeta, flipWinding));
                 }
             }
 
@@ -1277,6 +1281,7 @@ namespace DeadlockPlayground.Importer
                 bool isSocketProp = ps.IsSocketProp;
                 var propSkin = ps.PropSkin;
                 var socketMeta = ps.SocketMeta;
+                bool flipWinding = ps.FlipWinding;
                 int vCount = alignedVerts.Length;
 
                 int[] skinBoneIndices;
@@ -1295,6 +1300,8 @@ namespace DeadlockPlayground.Importer
                     }
                 }
 
+                int[] finalIndices = ReverseTriangleWindingIfNeeded(
+                    rawIndices, vCount, alignedVerts, alignedNorms, rawUvs, skinBoneIndices, outWeights, flipWinding);
                 var surfaceArrays = new Godot.Collections.Array();
                 surfaceArrays.Resize((int)Mesh.ArrayType.Max);
                 surfaceArrays[(int)Mesh.ArrayType.Vertex] = alignedVerts;
@@ -1303,9 +1310,9 @@ namespace DeadlockPlayground.Importer
                 {
                     surfaceArrays[(int)Mesh.ArrayType.TexUV] = rawUvs;
                 }
-                if (rawIndices != null && rawIndices.Length > 0)
+                if (finalIndices != null && finalIndices.Length > 0)
                 {
-                    surfaceArrays[(int)Mesh.ArrayType.Index] = rawIndices;
+                    surfaceArrays[(int)Mesh.ArrayType.Index] = finalIndices;
                 }
                 surfaceArrays[(int)Mesh.ArrayType.Bones] = skinBoneIndices;
                 surfaceArrays[(int)Mesh.ArrayType.Weights] = outWeights;
@@ -1439,7 +1446,7 @@ namespace DeadlockPlayground.Importer
                     totalVerts += vCount;
                     totalTris += (rawIndices != null) ? rawIndices.Length / 3 : vCount / 3;
 
-                    EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, hybridFallbackSkel, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] alignedVerts, out Vector3[] alignedNorms);
+                    EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, hybridFallbackSkel, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] alignedVerts, out Vector3[] alignedNorms, out bool flipWinding);
 
                     if (hasExplicitSocketOffset)
                     {
@@ -1469,6 +1476,8 @@ namespace DeadlockPlayground.Importer
                         }
                     }
 
+                    int[] finalIndices = ReverseTriangleWindingIfNeeded(
+                        rawIndices, vCount, alignedVerts, alignedNorms, rawUvs, boneIndices, boneWeights, flipWinding);
                     var surfaceArrays = new Godot.Collections.Array();
                     surfaceArrays.Resize((int)Mesh.ArrayType.Max);
                     surfaceArrays[(int)Mesh.ArrayType.Vertex] = alignedVerts;
@@ -1477,9 +1486,9 @@ namespace DeadlockPlayground.Importer
                     {
                         surfaceArrays[(int)Mesh.ArrayType.TexUV] = rawUvs;
                     }
-                    if (rawIndices != null && rawIndices.Length > 0)
+                    if (finalIndices != null && finalIndices.Length > 0)
                     {
-                        surfaceArrays[(int)Mesh.ArrayType.Index] = rawIndices;
+                        surfaceArrays[(int)Mesh.ArrayType.Index] = finalIndices;
                     }
                     surfaceArrays[(int)Mesh.ArrayType.Bones] = boneIndices;
                     surfaceArrays[(int)Mesh.ArrayType.Weights] = boneWeights;

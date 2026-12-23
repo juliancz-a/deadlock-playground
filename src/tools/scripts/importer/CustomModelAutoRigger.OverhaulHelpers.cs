@@ -609,7 +609,7 @@ namespace DeadlockPlayground.Importer
                     totalVerts += vCount;
                     totalTris += (rawIndices != null) ? rawIndices.Length / 3 : vCount / 3;
 
-                    EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, sourceSkeleton, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] heroVerts, out Vector3[] heroNorms, useExplicitSkeleton: true);
+                    EvaluateMeshSurfaceInTargetSpace(srcMi, importedScene, options.AlignedTransform, sourceSkeleton, rawVerts, rawNorms, rawBones, rawWeights, out Vector3[] heroVerts, out Vector3[] heroNorms, out bool flipWinding, useExplicitSkeleton: true);
 
                     int srcStride = (rawBones != null && rawWeights != null && rawBones.Length >= vCount * 8 && rawWeights.Length >= vCount * 8) ? 8 : 4;
                     int[] srcBindToSkel = null;
@@ -658,12 +658,14 @@ namespace DeadlockPlayground.Importer
                         }
                     }
 
+                    int[] finalIndices = ReverseTriangleWindingIfNeeded(
+                        rawIndices, vCount, heroVerts, heroNorms, rawUvs, skinBones, outWeights, flipWinding);
                     var surfaceArrays = new Godot.Collections.Array();
                     surfaceArrays.Resize((int)Mesh.ArrayType.Max);
                     surfaceArrays[(int)Mesh.ArrayType.Vertex] = heroVerts;
                     surfaceArrays[(int)Mesh.ArrayType.Normal] = heroNorms;
                     if (rawUvs != null && rawUvs.Length == vCount) surfaceArrays[(int)Mesh.ArrayType.TexUV] = rawUvs;
-                    if (rawIndices != null && rawIndices.Length > 0) surfaceArrays[(int)Mesh.ArrayType.Index] = rawIndices;
+                    if (finalIndices != null && finalIndices.Length > 0) surfaceArrays[(int)Mesh.ArrayType.Index] = finalIndices;
                     surfaceArrays[(int)Mesh.ArrayType.Bones] = skinBones;
                     surfaceArrays[(int)Mesh.ArrayType.Weights] = outWeights;
 

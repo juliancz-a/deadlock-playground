@@ -1976,6 +1976,10 @@ public partial class PaintTabUI : VBoxContainer
                                             mE.HasBaseAlphaEdits = hasAlphaEdits;
                                             mE.EnableAlphaTransparency = _layerManager.EnableAlphaTransparency &&
                                                 string.Equals(_layerManager.ActiveMaterialKey, chCtxKey, StringComparison.OrdinalIgnoreCase);
+                                            var curChSet = _layerManager.GetChannelSetForMesh(sm.Mesh, chCtxKey);
+                                            mE.AlphaModeOverride = (curChSet != null && curChSet.AlphaModeOverride != MaterialAlphaMode.Auto)
+                                                ? curChSet.AlphaModeOverride.ToString()
+                                                : "";
 
                                             if (hasBaseEdits || hasAlphaEdits)
                                             {
@@ -2332,6 +2336,15 @@ public partial class PaintTabUI : VBoxContainer
                             hasBaseAlphaEdits: restoredHasAlphaEdits,
                             enableAlphaTransparency: restoredEnableAlphaTrans);
                         _flushedMaterialKeys.Add(chCtxKey);
+
+                        if (ch == MaterialTextureChannel.Color &&
+                            matEntry != null &&
+                            !string.IsNullOrEmpty(matEntry.AlphaModeOverride) &&
+                            Enum.TryParse<MaterialAlphaMode>(matEntry.AlphaModeOverride, true, out var parsedAlphaMode) &&
+                            parsedAlphaMode != MaterialAlphaMode.Auto)
+                        {
+                            _layerManager.SetAlphaModeOverride(parsedAlphaMode, chCtxKey);
+                        }
 
                         anyRestored = true;
                     }

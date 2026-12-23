@@ -179,6 +179,11 @@ namespace DeadlockPlayground.Importer
             /// <summary>True when exporting an in-game environment / gameplay prop (not a hero model).</summary>
             public bool IsEnvironmentProp { get; set; } = false;
             /// <summary>
+            /// Maximum power-of-two texture resolution for exported custom model textures.
+            /// Defaults to 4096 (preserving full native detail); callers can lower to 2048 or 1024 to shrink VPK size.
+            /// </summary>
+            public int MaxTextureResolution { get; set; } = 4096;
+            /// <summary>
             /// When true on a breakable environment prop (e.g. Sinner's Sacrifice Vault), spatially slices
             /// the imported custom replacement model across the vanilla prop's <c>BreakPieceList</c> pieces
             /// (Voronoi nearest-piece partitioning) and compiles each <c>piece*.vmdl_c</c> with convex physics.
@@ -683,17 +688,53 @@ namespace DeadlockPlayground.Importer
                             // If SkinLayerManager.SyncPass1MaterialBaseOverride temporarily hid Pass 1 by setting
                             // AlbedoColor.A = 0.0f and AlphaScissorThreshold = 1.0f while storing OrigAlbedoAlpha / OrigTransparency,
                             // restore the authentic original alpha and transparency enum for export!
-                            if (stdMat.HasMeta("OrigAlbedoAlpha"))
+                            // Check all candidate material refs (not only the first non-null stdMat).
+                            bool foundOrigAlpha = false;
+                            Godot.Material[] matCandidates = { stdMat, overrideMat, surfMat, origMetaMat };
+                            foreach (var cand in matCandidates)
                             {
-                                float origA = stdMat.GetMeta("OrigAlbedoAlpha").AsSingle();
-                                albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, origA);
+                                if (cand != null && cand.HasMeta("OrigAlbedoAlpha"))
+                                {
+                                    float origA = cand.GetMeta("OrigAlbedoAlpha").AsSingle();
+                                    albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, origA);
+                                    foundOrigAlpha = true;
+                                    break;
+                                }
+                            }
+                            if (!foundOrigAlpha && stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f)
+                            {
+                                bool hasPainterCtx = SkinLayerManager.Instance != null && (
+                                    albedoTex != null ||
+                                    (SkinLayerManager.Instance.MeshHierarchy?.Submeshes?.Any(smInfo =>
+                                        smInfo != null && smInfo.Mesh == meshInst && smInfo.SurfaceIndex == s) ?? false));
+                                if (hasPainterCtx)
+                                {
+                                    albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, 1.0f);
+                                }
                             }
 
-                            var effTransp = stdMat.HasMeta("OrigTransparency")
-                                ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("OrigTransparency").AsInt32()
-                                : (stdMat.HasMeta("SourceTransparencyMode") && stdMat.Transparency == BaseMaterial3D.TransparencyEnum.Disabled
-                                    ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
-                                    : stdMat.Transparency);
+                            BaseMaterial3D.TransparencyEnum effTransp = stdMat.Transparency;
+                            bool foundOrigTransp = false;
+                            foreach (var cand in matCandidates)
+                            {
+                                if (cand != null && cand.HasMeta("OrigTransparency"))
+                                {
+                                    effTransp = (BaseMaterial3D.TransparencyEnum)cand.GetMeta("OrigTransparency").AsInt32();
+                                    foundOrigTransp = true;
+                                    break;
+                                }
+                            }
+                            if (!foundOrigTransp)
+                            {
+                                if (stdMat.HasMeta("SourceTransparencyMode") && stdMat.Transparency == BaseMaterial3D.TransparencyEnum.Disabled)
+                                {
+                                    effTransp = (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32();
+                                }
+                                else if (stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f && stdMat.HasMeta("SourceTransparencyMode"))
+                                {
+                                    effTransp = (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32();
+                                }
+                            }
 
                             roughScalar = Mathf.Clamp(stdMat.Roughness, 0.05f, 1.0f);
                             metalScalar = Mathf.Clamp(stdMat.Metallic, 0.0f, 1.0f);
@@ -715,9 +756,9 @@ namespace DeadlockPlayground.Importer
                             // shadow-receive them unless they are inverted-hull ink outline shells or carry a SelfIllum mask.
                             isUnlit = isOutlineShell;
 
-                            albedoPng = ExtractTexturePngPowerOfTwo(albedoTex, albedoTint);
-                            normalPng = ExtractTexturePngPowerOfTwo(stdMat.NormalTexture, Colors.White);
-                            roughPng = ExtractTexturePngPowerOfTwo(stdMat.RoughnessTexture, Colors.White);
+                            albedoPng = ExtractTexturePngPowerOfTwo(albedoTex, albedoTint, bundle.MaxTextureResolution);
+                            normalPng = ExtractTexturePngPowerOfTwo(stdMat.NormalTexture, Colors.White, bundle.MaxTextureResolution);
+                            roughPng = ExtractTexturePngPowerOfTwo(stdMat.RoughnessTexture, Colors.White, bundle.MaxTextureResolution);
                             if (stdMat.MetallicTexture != null && metalScalar > 0.001f)
                             {
                                 metalPng = ExtractSingleChannelTexturePngPowerOfTwo(
@@ -725,7 +766,8 @@ namespace DeadlockPlayground.Importer
                                     (int)stdMat.MetallicTextureChannel,
                                     metalScalar,
                                     out bool isUniformMetal,
-                                    out float uniformMetalVal);
+                                    out float uniformMetalVal,
+                                    bundle.MaxTextureResolution);
                                 if (isUniformMetal)
                                 {
                                     // Uniform dielectric/metallic map (e.g. Roblox metallicRoughnessTexture with B=0):
@@ -734,7 +776,7 @@ namespace DeadlockPlayground.Importer
                                     metalPng = null;
                                 }
                             }
-                            aoPng = ExtractTexturePngPowerOfTwo(stdMat.AOTexture, Colors.White);
+                            aoPng = ExtractTexturePngPowerOfTwo(stdMat.AOTexture, Colors.White, bundle.MaxTextureResolution);
                         }
                         else if (primaryMat is ShaderMaterial sMat)
                         {
@@ -851,16 +893,63 @@ namespace DeadlockPlayground.Importer
                         tintMaskPng = ResolveMultiChannelPng(MaterialTextureChannel.TintMask, null);
 
                         // Skip 100%-invisible constant-alpha-0 translucent surfaces (e.g. Roblox R15 hidden under-body
-                        // meshes with alphaMode=BLEND & baseColorFactor.a=0 under layered clothing) unless painted,
-                        // preventing both wasted VPK material slots and F_WRITE_DEPTH_BEFORE_ALPHA_BLENDING depth holes.
+                        // meshes with alphaMode=BLEND & baseColorFactor.a=0 under layered clothing) unless painted
+                        // or carrying valid non-zero-alpha texture pixels / SkinLayerManager context.
                         bool hasPaintedColorOrAlpha = lm != null && matchedSubInfo != null &&
                             (lm.HasChannelEdits(matchedSubInfo, MaterialTextureChannel.Color) ||
                              lm.HasEditedAlphaForMaterial(!string.IsNullOrEmpty(matchedSubInfo.OriginalVmatPath)
                                  ? matchedSubInfo.OriginalVmatPath.ToLowerInvariant().Trim()
                                  : lm.GetMaterialKey(matchedSubInfo.Mesh, matchedSubInfo.SurfaceIndex)));
-                        if (isTranslucent && albedoTint.A <= 0.002f && !hasPaintedColorOrAlpha)
+                        bool hasAlbedoTexWithAlpha = albedoPng != null && albedoPng.Length > 0 && HasAnyNonZeroAlphaPixel(albedoPng);
+                        bool isConstantZeroAlphaHidden = isTranslucent && albedoTint.A <= 0.002f && !hasPaintedColorOrAlpha && !hasAlbedoTexWithAlpha;
+                        if (isConstantZeroAlphaHidden)
                         {
                             continue;
+                        }
+                        if (isTranslucent && albedoTint.A <= 0.002f && (hasPaintedColorOrAlpha || hasAlbedoTexWithAlpha))
+                        {
+                            albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, 1.0f);
+                        }
+
+                        // Smart alpha classification for imported alphaMode=BLEND / MASK materials:
+                        // When the user explicitly selected an Alpha Mode in the 2D UV Canvas channel bar,
+                        // honor it verbatim and bypass automatic heuristics.
+                        var alphaOverride = chSet?.AlphaModeOverride ?? MaterialAlphaMode.Auto;
+                        if (alphaOverride != MaterialAlphaMode.Auto)
+                        {
+                            switch (alphaOverride)
+                            {
+                                case MaterialAlphaMode.Opaque:
+                                    isTranslucent = false;
+                                    isAlphaTest = false;
+                                    break;
+                                case MaterialAlphaMode.AlphaTest:
+                                    isTranslucent = false;
+                                    isAlphaTest = true;
+                                    break;
+                                case MaterialAlphaMode.Translucent:
+                                    isTranslucent = true;
+                                    isAlphaTest = false;
+                                    break;
+                            }
+                        }
+                        else if ((isTranslucent || isAlphaTest) && albedoPng != null && albedoPng.Length > 0)
+                        {
+                            ComputeAlphaStats(albedoPng, out int minA, out int maxA, out float opaqueFrac, out float semiFrac);
+                            if (maxA == 0 && !hasPaintedColorOrAlpha)
+                            {
+                                continue;
+                            }
+                            if (minA >= 250)
+                            {
+                                isTranslucent = false;
+                                isAlphaTest = false;
+                            }
+                            else if (isTranslucent && (semiFrac < 0.01f || (opaqueFrac > 0.80f && semiFrac < 0.12f)))
+                            {
+                                isAlphaTest = true;
+                                isTranslucent = false;
+                            }
                         }
 
                         // If material has no texture image, bake its solid AlbedoColor into a 64x64 PNG
@@ -1355,7 +1444,69 @@ namespace DeadlockPlayground.Importer
             return true;
         }
 
-        private static byte[] ImageToPngBytesPowerOfTwo(Image srcImg)
+        private static bool HasAnyNonZeroAlphaPixel(byte[] rgbaPngBytes)
+        {
+            if (rgbaPngBytes == null || rgbaPngBytes.Length == 0) return false;
+            ComputeAlphaStats(rgbaPngBytes, out _, out int maxA, out _, out _);
+            return maxA > 0;
+        }
+
+        private static void ComputeAlphaStats(
+            byte[] rgbaPngBytes,
+            out int minAlpha,
+            out int maxAlpha,
+            out float opaqueFraction,
+            out float semiTransparentFraction)
+        {
+            minAlpha = 255;
+            maxAlpha = 255;
+            opaqueFraction = 1f;
+            semiTransparentFraction = 0f;
+            if (rgbaPngBytes == null || rgbaPngBytes.Length == 0) return;
+
+            using var img = new Image();
+            if (img.LoadPngFromBuffer(rgbaPngBytes) != Error.Ok || img.IsEmpty()) return;
+            if (img.GetFormat() != Image.Format.Rgba8)
+            {
+                img.Convert(Image.Format.Rgba8);
+            }
+
+            int w = img.GetWidth();
+            int h = img.GetHeight();
+            int total = w * h;
+            if (total <= 0) return;
+
+            byte[] data = img.GetData();
+            int stepX = Math.Max(1, w / 256);
+            int stepY = Math.Max(1, h / 256);
+            int minA = 255;
+            int maxA = 0;
+            int sampled = 0;
+            int opaque = 0;
+            int semi = 0;
+            for (int y = 0; y < h; y += stepY)
+            {
+                int rowOff = y * w * 4;
+                for (int x = 0; x < w; x += stepX)
+                {
+                    int a = data[rowOff + x * 4 + 3];
+                    if (a < minA) minA = a;
+                    if (a > maxA) maxA = a;
+                    if (a >= 250) opaque++;
+                    else if (a > 4) semi++;
+                    sampled++;
+                }
+            }
+            if (sampled > 0)
+            {
+                minAlpha = minA;
+                maxAlpha = maxA;
+                opaqueFraction = (float)opaque / sampled;
+                semiTransparentFraction = (float)semi / sampled;
+            }
+        }
+
+        private static byte[] ImageToPngBytesPowerOfTwo(Image srcImg, int maxResolution = 4096)
         {
             if (srcImg == null || srcImg.IsEmpty()) return null;
             using var img = (Image)srcImg.Duplicate();
@@ -1365,17 +1516,17 @@ namespace DeadlockPlayground.Importer
             {
                 return CreateSolidColorPngBytes(64, 64, uniColor);
             }
-            EnsurePowerOfTwoResolution(img);
+            EnsurePowerOfTwoResolution(img, maxResolution);
             return img.SavePngToBuffer();
         }
 
-        private static byte[] ExtractTexturePngPowerOfTwo(Texture2D tex, Color tint)
+        private static byte[] ExtractTexturePngPowerOfTwo(Texture2D tex, Color tint, int maxResolution = 4096)
         {
             if (tex == null) return null;
-            var img = tex.GetImage();
-            if (img == null || img.IsEmpty()) return null;
+            using var rawImg = tex.GetImage();
+            if (rawImg == null || rawImg.IsEmpty()) return null;
 
-            img = (Image)img.Duplicate();
+            using var img = (Image)rawImg.Duplicate();
             if (img.IsCompressed()) img.Decompress();
 
             bool applyTint = MathF.Abs(tint.R - 1.0f) > 0.004f ||
@@ -1412,7 +1563,7 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            EnsurePowerOfTwoResolution(img);
+            EnsurePowerOfTwoResolution(img, maxResolution);
             return img.SavePngToBuffer();
         }
 
@@ -1421,16 +1572,17 @@ namespace DeadlockPlayground.Importer
             int channelIndex,
             float scale,
             out bool isUniform,
-            out float uniformValue)
+            out float uniformValue,
+            int maxResolution = 4096)
         {
             isUniform = true;
             uniformValue = 0.0f;
             if (tex == null) return null;
 
-            var img = tex.GetImage();
-            if (img == null || img.IsEmpty()) return null;
+            using var rawImg = tex.GetImage();
+            if (rawImg == null || rawImg.IsEmpty()) return null;
 
-            img = (Image)img.Duplicate();
+            using var img = (Image)rawImg.Duplicate();
             if (img.IsCompressed()) img.Decompress();
             if (img.GetFormat() != Image.Format.Rgba8)
             {
@@ -1466,7 +1618,7 @@ namespace DeadlockPlayground.Importer
             isUniform = false;
             uniformValue = maxV / 255.0f;
             using var outImg = Image.CreateFromData(w, h, false, Image.Format.Rgba8, src);
-            EnsurePowerOfTwoResolution(outImg);
+            EnsurePowerOfTwoResolution(outImg, maxResolution);
             return outImg.SavePngToBuffer();
         }
 
@@ -1485,13 +1637,14 @@ namespace DeadlockPlayground.Importer
             return null;
         }
 
-        private static void EnsurePowerOfTwoResolution(Image img)
+        private static void EnsurePowerOfTwoResolution(Image img, int maxResolution = 4096)
         {
             if (img == null || img.IsEmpty()) return;
             int w = img.GetWidth();
             int h = img.GetHeight();
-            int potW = NearestPowerOfTwo(w, 64, 4096);
-            int potH = NearestPowerOfTwo(h, 64, 4096);
+            int maxCap = Math.Clamp(maxResolution, 64, 4096);
+            int potW = NearestPowerOfTwo(w, 64, maxCap);
+            int potH = NearestPowerOfTwo(h, 64, maxCap);
             if (w != potW || h != potH)
             {
                 img.Resize(potW, potH, Image.Interpolation.Bilinear);
@@ -2410,6 +2563,7 @@ namespace DeadlockPlayground.Importer
                     {
                         // 5a. Compile each .vmat (which automatically compiles its referenced _color.png / _normal.png -> .vtex_c in CSDK13!)
                         int matIdx = 0;
+                        var failedVmats = new List<string>();
                         foreach (var vmatPath in writtenVmatPaths)
                         {
                             ct.ThrowIfCancellationRequested();
@@ -2417,7 +2571,38 @@ namespace DeadlockPlayground.Importer
                             progress?.Report(new ExportProgressReport(
                                 0.50f + 0.20f * ((float)matIdx / Math.Max(1, writtenVmatPaths.Count)),
                                 $"[INFO] Compiling custom material ({matIdx}/{writtenVmatPaths.Count}): {Path.GetFileName(vmatPath)}..."));
-                            RunResourceCompiler(compilerExe, vmatPath, out string matLog);
+                            bool matOk = RunResourceCompiler(compilerExe, vmatPath, out string matLog);
+                            string vmatRelFromContent = Path.GetRelativePath(contentAddonRoot, vmatPath).Replace('\\', '/');
+                            string expectedVmatC = Path.Combine(gameAddonRoot, (vmatRelFromContent + "_c").Replace('/', Path.DirectorySeparatorChar));
+                            if (!matOk || !File.Exists(expectedVmatC))
+                            {
+                                string matName = Path.GetFileName(vmatPath);
+                                failedVmats.Add(matName);
+                                string errSnippet = string.IsNullOrWhiteSpace(matLog) ? "(no compiler log output)" : matLog.Trim();
+                                if (errSnippet.Length > 1400)
+                                {
+                                    var errLines = errSnippet.Split('\n')
+                                        .Select(l => l.TrimEnd('\r'))
+                                        .Where(l => l.Contains("ERROR", StringComparison.OrdinalIgnoreCase) ||
+                                                    l.Contains("Error", StringComparison.Ordinal) ||
+                                                    l.Contains("Cannot", StringComparison.OrdinalIgnoreCase) ||
+                                                    l.Contains("FAIL", StringComparison.Ordinal))
+                                        .ToList();
+                                    errSnippet = errLines.Count > 0
+                                        ? string.Join("\n", errLines)
+                                        : errSnippet.Substring(errSnippet.Length - 1400);
+                                }
+                                progress?.Report(new ExportProgressReport(
+                                    0.50f + 0.20f * ((float)matIdx / Math.Max(1, writtenVmatPaths.Count)),
+                                    $"[WARN] Material compilation failed or missing .vmat_c for '{matName}' (ok={matOk}, exists={File.Exists(expectedVmatC)}): {errSnippet}"));
+                                GD.PrintErr($"[CustomModelExporter] Material compile failed for '{vmatPath}': ok={matOk}, expected='{expectedVmatC}'\n{errSnippet}");
+                            }
+                        }
+                        if (failedVmats.Count > 0)
+                        {
+                            progress?.Report(new ExportProgressReport(
+                                0.71f,
+                                $"[WARN] {failedVmats.Count} custom material(s) failed to compile: {string.Join(", ", failedVmats)}"));
                         }
 
                         // 5b. Compile the patched .vmdl -> .vmdl_c
@@ -7819,19 +8004,34 @@ namespace DeadlockPlayground.Importer
             string defaultNprTransRel = $"{materialsFolderRel}/{defaultNprTransFile}";
             File.WriteAllBytes(Path.Combine(contentMatDir, defaultNprTransFile), CreateSolidColorPngBytes(64, 64, new Color(0.42f, 0.42f, 0.46f, 1.0f)));
 
+            // Content-hash deduplication: materials sharing identical textures reference one .png -> one .vtex_c.
+            var pngHashToRelPath = new Dictionary<string, string>(StringComparer.Ordinal);
+            string WriteDeduplicatedPng(byte[] bytes, string candidateFileName)
+            {
+                string hash = ComputeFastHash(bytes);
+                if (!string.IsNullOrEmpty(hash) && pngHashToRelPath.TryGetValue(hash, out string existingRel))
+                {
+                    return existingRel;
+                }
+                File.WriteAllBytes(Path.Combine(contentMatDir, candidateFileName), bytes);
+                string rel = $"{materialsFolderRel}/{candidateFileName}";
+                if (!string.IsNullOrEmpty(hash))
+                {
+                    pngHashToRelPath[hash] = rel;
+                }
+                return rel;
+            }
+
             foreach (var sub in bundle.Submeshes)
             {
                 string matName = SanitizeMaterialName(sub.MaterialName);
                 if (matMap.ContainsKey(matName)) continue;
 
-                string colorPngFile = $"{matName}_color.png";
-                string colorPngFull = Path.Combine(contentMatDir, colorPngFile);
-                string colorPngRel = $"{materialsFolderRel}/{colorPngFile}";
-
                 byte[] albedoBytes = sub.AlbedoPngBytes != null && sub.AlbedoPngBytes.Length > 0
                     ? sub.AlbedoPngBytes
                     : CreateSolidColorPngBytes(64, 64, sub.AlbedoTint);
-                File.WriteAllBytes(colorPngFull, albedoBytes);
+                albedoBytes = EnsurePngBytesPowerOfTwo(albedoBytes, bundle.MaxTextureResolution);
+                string colorPngRel = WriteDeduplicatedPng(albedoBytes, $"{matName}_color.png");
 
                 // Source 2's pbr.vfx material compiler reads the RED channel (.r) of TextureTranslucency
                 // (not the .a alpha channel!) when packing g_tColor.a into the compiled .vtex_c.
@@ -7840,52 +8040,39 @@ namespace DeadlockPlayground.Importer
                 string transMaskPngRel = colorPngRel;
                 if (sub.IsTranslucent || sub.IsAlphaTest)
                 {
-                    string transPngFile = $"{matName}_trans.png";
-                    string transPngFull = Path.Combine(contentMatDir, transPngFile);
                     byte[] transBytes = ExtractAlphaChannelAsGrayscalePngBytes(albedoBytes, sub.AlbedoTint.A);
-                    File.WriteAllBytes(transPngFull, transBytes);
-                    transMaskPngRel = $"{materialsFolderRel}/{transPngFile}";
+                    transMaskPngRel = WriteDeduplicatedPng(transBytes, $"{matName}_trans.png");
                 }
 
                 string normalPngRel = defaultNormalRel;
                 if (sub.NormalPngBytes != null && sub.NormalPngBytes.Length > 0)
                 {
-                    string normalPngFile = $"{matName}_normal.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, normalPngFile), sub.NormalPngBytes);
-                    normalPngRel = $"{materialsFolderRel}/{normalPngFile}";
+                    normalPngRel = WriteDeduplicatedPng(sub.NormalPngBytes, $"{matName}_normal.png");
                 }
 
                 string roughValueOrPath = defaultRoughRel;
                 if (sub.RoughnessPngBytes != null && sub.RoughnessPngBytes.Length > 0)
                 {
-                    string roughPngFile = $"{matName}_rough.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, roughPngFile), sub.RoughnessPngBytes);
-                    roughValueOrPath = $"{materialsFolderRel}/{roughPngFile}";
+                    roughValueOrPath = WriteDeduplicatedPng(sub.RoughnessPngBytes, $"{matName}_rough.png");
                 }
 
                 string metalTexturePngRel = null;
                 if (sub.MetalnessPngBytes != null && sub.MetalnessPngBytes.Length > 0)
                 {
-                    string metalPngFile = $"{matName}_metal.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, metalPngFile), sub.MetalnessPngBytes);
-                    metalTexturePngRel = $"{materialsFolderRel}/{metalPngFile}";
+                    metalTexturePngRel = WriteDeduplicatedPng(sub.MetalnessPngBytes, $"{matName}_metal.png");
                 }
 
                 string aoValueOrPath = defaultWhiteAoRel;
                 if (sub.AmbientOcclusionPngBytes != null && sub.AmbientOcclusionPngBytes.Length > 0)
                 {
-                    string aoPngFile = $"{matName}_ao.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, aoPngFile), sub.AmbientOcclusionPngBytes);
-                    aoValueOrPath = $"{materialsFolderRel}/{aoPngFile}";
+                    aoValueOrPath = WriteDeduplicatedPng(sub.AmbientOcclusionPngBytes, $"{matName}_ao.png");
                 }
 
                 bool hasCustomSelfIllum = sub.SelfIllumPngBytes != null && sub.SelfIllumPngBytes.Length > 0;
                 string selfIllumValueOrPath = defaultBlackMaskRel;
                 if (hasCustomSelfIllum)
                 {
-                    string selfIllumPngFile = $"{matName}_selfillum.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, selfIllumPngFile), sub.SelfIllumPngBytes);
-                    selfIllumValueOrPath = $"{materialsFolderRel}/{selfIllumPngFile}";
+                    selfIllumValueOrPath = WriteDeduplicatedPng(sub.SelfIllumPngBytes, $"{matName}_selfillum.png");
                 }
 
                 // Unlit / outline-shell materials require uniform self-illumination so map shadows do not crush flat-shaded anime or ink colors.
@@ -7898,17 +8085,13 @@ namespace DeadlockPlayground.Importer
                 string tintMaskValueOrPath = defaultBlackMaskRel;
                 if (hasCustomTintMask)
                 {
-                    string tintPngFile = $"{matName}_tintmask.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, tintPngFile), sub.TintMaskPngBytes);
-                    tintMaskValueOrPath = $"{materialsFolderRel}/{tintPngFile}";
+                    tintMaskValueOrPath = WriteDeduplicatedPng(sub.TintMaskPngBytes, $"{matName}_tintmask.png");
                 }
 
                 string shadowValueOrPath = defaultNprTransRel;
                 if (sub.ShadowPngBytes != null && sub.ShadowPngBytes.Length > 0)
                 {
-                    string shadowPngFile = $"{matName}_shadow.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, shadowPngFile), sub.ShadowPngBytes);
-                    shadowValueOrPath = $"{materialsFolderRel}/{shadowPngFile}";
+                    shadowValueOrPath = WriteDeduplicatedPng(sub.ShadowPngBytes, $"{matName}_shadow.png");
                 }
 
                 string vmatFull = Path.Combine(contentMatDir, $"{matName}.vmat");
@@ -7938,6 +8121,26 @@ namespace DeadlockPlayground.Importer
             }
 
             return matMap;
+        }
+
+        private static byte[] EnsurePngBytesPowerOfTwo(byte[] pngBytes, int maxResolution = 4096)
+        {
+            if (pngBytes == null || pngBytes.Length < 24) return pngBytes;
+            // Fast IHDR check: PNG signature (8 bytes) + length (4) + "IHDR" (4) + width BE32 (4) + height BE32 (4)
+            if (pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47)
+            {
+                int w = (pngBytes[16] << 24) | (pngBytes[17] << 16) | (pngBytes[18] << 8) | pngBytes[19];
+                int h = (pngBytes[20] << 24) | (pngBytes[21] << 16) | (pngBytes[22] << 8) | pngBytes[23];
+                int maxCap = Math.Clamp(maxResolution, 64, 4096);
+                bool isPotW = w >= 4 && w <= maxCap && (w & (w - 1)) == 0;
+                bool isPotH = h >= 4 && h <= maxCap && (h & (h - 1)) == 0;
+                if (isPotW && isPotH) return pngBytes;
+            }
+            using var img = new Image();
+            if (img.LoadPngFromBuffer(pngBytes) != Error.Ok || img.IsEmpty()) return pngBytes;
+            if (img.IsCompressed()) img.Decompress();
+            EnsurePowerOfTwoResolution(img, maxResolution);
+            return img.SavePngToBuffer();
         }
 
         private static byte[] ExtractAlphaChannelAsGrayscalePngBytes(byte[] rgbaPngBytes, float tintAlpha = 1.0f)
@@ -8014,7 +8217,12 @@ namespace DeadlockPlayground.Importer
             sb.AppendLine("\t//---- Rendering & NPR Lighting ----");
             sb.AppendLine("\tF_USE_NPR_LIGHTING 1");
             sb.AppendLine("\tF_USE_STATUS_EFFECTS_PROXY 1");
-            sb.AppendLine("\tF_WRITE_DEPTH_BEFORE_ALPHA_BLENDING 1");
+            if (!isTranslucent)
+            {
+                // Never write depth before alpha blending on F_TRANSLUCENT materials: transparent pixels on
+                // layered facial decals (eyebrows/eyelashes/irises) would punch depth holes through the face behind them.
+                sb.AppendLine("\tF_WRITE_DEPTH_BEFORE_ALPHA_BLENDING 1");
+            }
             if (isOutlineShell)
             {
                 sb.AppendLine("\tF_DISABLE_NPR_OUTLINE 1");

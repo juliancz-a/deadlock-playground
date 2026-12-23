@@ -1084,18 +1084,33 @@ public partial class ExportModDialog : CanvasLayer
             }
         }
 
-        int resolution = 2048;
-        if (selectedSubmeshes.Count > 0 && selectedSubmeshes[0].Mesh != null)
+        int resolution = 0;
+        foreach (var sm in selectedSubmeshes)
         {
+            if (sm?.Mesh == null) continue;
             var baseTex = SkinLayerManager.ExtractBaseTexture(
-                HeroMeshHierarchy.GetAuthenticMaterial(selectedSubmeshes[0].Mesh, selectedSubmeshes[0].SurfaceIndex)
-                ?? selectedSubmeshes[0].Mesh.GetSurfaceOverrideMaterial(selectedSubmeshes[0].SurfaceIndex)
-                ?? selectedSubmeshes[0].Mesh.MaterialOverride
+                HeroMeshHierarchy.GetAuthenticMaterial(sm.Mesh, sm.SurfaceIndex)
+                ?? sm.Mesh.GetSurfaceOverrideMaterial(sm.SurfaceIndex)
+                ?? sm.Mesh.MaterialOverride
             );
             if (baseTex != null)
             {
-                resolution = Mathf.Max(baseTex.GetWidth(), baseTex.GetHeight());
+                int dim = Mathf.Max(baseTex.GetWidth(), baseTex.GetHeight());
+                if (dim > resolution) resolution = dim;
             }
+        }
+        if (resolution <= 0)
+        {
+            resolution = 2048;
+        }
+        else
+        {
+            // Snap to nearest power of two in [256, 4096] so a tiny palette texture (e.g. 76x76)
+            // never forces non-POT export resolution across all submeshes.
+            int clamped = Mathf.Clamp(resolution, 256, 4096);
+            int pow2 = 256;
+            while (pow2 * 2 <= clamped) pow2 *= 2;
+            resolution = (clamped - pow2 < pow2 * 2 - clamped) ? pow2 : Math.Min(4096, pow2 * 2);
         }
 
         string modName = _txtModName?.Text.Trim();

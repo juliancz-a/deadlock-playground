@@ -3335,9 +3335,17 @@ namespace DeadlockPlayground.Painter
                     {
                         if (!stdMat.HasMeta("OrigTransparency"))
                         {
-                            stdMat.SetMeta("OrigTransparency", (int)stdMat.Transparency);
-                            stdMat.SetMeta("OrigAlphaScissorThreshold", stdMat.AlphaScissorThreshold);
-                            stdMat.SetMeta("OrigAlbedoAlpha", stdMat.AlbedoColor.A);
+                            // Guard against double-hiding clobbering the authentic original alpha with 0.0f
+                            // when the material is already in the Pass-1-hidden state (scissor=1.0, alpha=0.0).
+                            bool alreadyHidden = stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f;
+                            var origTransp = alreadyHidden && stdMat.HasMeta("SourceTransparencyMode")
+                                ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
+                                : stdMat.Transparency;
+                            float origScissor = alreadyHidden ? 0.5f : stdMat.AlphaScissorThreshold;
+                            float origAlpha = alreadyHidden ? 1.0f : stdMat.AlbedoColor.A;
+                            stdMat.SetMeta("OrigTransparency", (int)origTransp);
+                            stdMat.SetMeta("OrigAlphaScissorThreshold", origScissor);
+                            stdMat.SetMeta("OrigAlbedoAlpha", origAlpha);
                         }
                         stdMat.Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor;
                         stdMat.AlphaScissorThreshold = 1.0f;
@@ -3354,6 +3362,16 @@ namespace DeadlockPlayground.Painter
                         stdMat.RemoveMeta("OrigTransparency");
                         stdMat.RemoveMeta("OrigAlphaScissorThreshold");
                         stdMat.RemoveMeta("OrigAlbedoAlpha");
+                    }
+                    else if (stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f)
+                    {
+                        // Defensive recovery: Pass 1 was left hidden without OrigTransparency metadata.
+                        stdMat.Transparency = stdMat.HasMeta("SourceTransparencyMode")
+                            ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
+                            : BaseMaterial3D.TransparencyEnum.Alpha;
+                        stdMat.AlphaScissorThreshold = 0.5f;
+                        var c = stdMat.AlbedoColor;
+                        stdMat.AlbedoColor = new Color(c.R, c.G, c.B, 1.0f);
                     }
                 }
                 else if (mat is ShaderMaterial shMat)
@@ -4098,6 +4116,12 @@ namespace DeadlockPlayground.Painter
                     }
                 }
                 RecompositeInactiveContext(ctx);
+                if (!ctx.HasBaseTextureEdits && !ctx.HasBaseAlphaEdits)
+                {
+                    // Drop temporary base atlas buffer for inactive/unpainted material contexts to save RAM.
+                    ctx.BaseAtlasBuffer = null;
+                    ctx.PristineBaseAtlasBuffer = null;
+                }
             }
         }
 
