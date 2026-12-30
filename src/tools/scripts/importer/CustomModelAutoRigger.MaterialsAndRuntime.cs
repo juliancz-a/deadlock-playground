@@ -1471,6 +1471,45 @@ namespace DeadlockPlayground.Importer
                             }
                             stdMat.ShadingMode = BaseMaterial3D.ShadingModeEnum.Unshaded;
                         }
+                        else if (stdMat.Transparency == BaseMaterial3D.TransparencyEnum.Alpha && stdMat.AlbedoTexture != null)
+                        {
+                            // Classify alphaMode=BLEND textures so opaque-majority skin/body surfaces (e.g. cf_m_face_00,
+                            // cf_m_body where >80% of pixels are fully opaque) write clean depth via AlphaDepthPrePass,
+                            // while true translucent decals (eyebrows/eyelashes/irises) disable depth writes to prevent holes.
+                            using var alphaCheckImg = stdMat.AlbedoTexture.GetImage();
+                            if (alphaCheckImg != null && !alphaCheckImg.IsEmpty())
+                            {
+                                int iw = alphaCheckImg.GetWidth();
+                                int ih = alphaCheckImg.GetHeight();
+                                int sx = Math.Max(1, iw / 128);
+                                int sy = Math.Max(1, ih / 128);
+                                int sampled = 0, opaqueCount = 0, semiCount = 0;
+                                for (int y = 0; y < ih; y += sy)
+                                {
+                                    for (int x = 0; x < iw; x += sx)
+                                    {
+                                        float a = alphaCheckImg.GetPixel(x, y).A;
+                                        if (a >= 0.98f) opaqueCount++;
+                                        else if (a > 0.02f) semiCount++;
+                                        sampled++;
+                                    }
+                                }
+                                if (sampled > 0)
+                                {
+                                    float opaqueFrac = (float)opaqueCount / sampled;
+                                    float semiFrac = (float)semiCount / sampled;
+                                    if (opaqueFrac > 0.80f && semiFrac < 0.12f)
+                                    {
+                                        stdMat.Transparency = BaseMaterial3D.TransparencyEnum.AlphaDepthPrePass;
+                                        stdMat.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.OpaqueOnly;
+                                    }
+                                    else
+                                    {
+                                        stdMat.DepthDrawMode = BaseMaterial3D.DepthDrawModeEnum.Disabled;
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     if (!isOutline && (albedoUpdatedThisPass || DeadlockPlayground.Materials.MaterialChannelDiscovery.TryGetChannelSet(mat) == null))

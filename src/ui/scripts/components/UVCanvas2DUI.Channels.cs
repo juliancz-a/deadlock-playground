@@ -16,6 +16,7 @@ namespace DeadlockPlayground.UI
         private Button _btnResetChannelMap = null;
         private OptionButton _optColorVariant = null;
         private OptionButton _optExtraChannels = null;
+        private OptionButton _optAlphaMode = null;
         private FileDialog _channelImportDialog = null;
         private bool _subscribedChannelEvents = false;
 
@@ -223,6 +224,38 @@ namespace DeadlockPlayground.UI
                     }
                 };
                 _channelPillsFlow.AddChild(_optExtraChannels);
+            }
+
+            // Per-material Alpha Mode selector (Auto / Opaque / Alpha Test / Translucent)
+            if (chSet != null)
+            {
+                _optAlphaMode = new OptionButton
+                {
+                    CustomMinimumSize = new Vector2(108, 22),
+                    TooltipText = "Override this material's alpha/transparency mode in the 3D viewport and VPK export:\n" +
+                                  "• Auto: Infer from source metadata & texture alpha\n" +
+                                  "• Opaque: Solid, writes depth (ignores alpha)\n" +
+                                  "• Alpha Test: Sharp cutout (F_ALPHA_TEST 1), writes depth\n" +
+                                  "• Translucent: Smooth blend (F_TRANSLUCENT 1), no depth write"
+                };
+                _optAlphaMode.AddThemeFontSizeOverride("font_size", 11);
+                _optAlphaMode.AddItem("Alpha: Auto", (int)MaterialAlphaMode.Auto);
+                _optAlphaMode.AddItem("Alpha: Opaque", (int)MaterialAlphaMode.Opaque);
+                _optAlphaMode.AddItem("Alpha: Cutout", (int)MaterialAlphaMode.AlphaTest);
+                _optAlphaMode.AddItem("Alpha: Blend", (int)MaterialAlphaMode.Translucent);
+
+                int selAlphaIdx = Math.Clamp((int)chSet.AlphaModeOverride, 0, 3);
+                _optAlphaMode.Select(selAlphaIdx);
+                if (chSet.AlphaModeOverride != MaterialAlphaMode.Auto)
+                {
+                    _optAlphaMode.Modulate = new Color(1.0f, 0.88f, 0.48f, 1.0f);
+                }
+                _optAlphaMode.ItemSelected += (idx) =>
+                {
+                    int id = _optAlphaMode.GetItemId((int)idx);
+                    (_layerManager ?? SkinLayerManager.Instance)?.SetAlphaModeOverride((MaterialAlphaMode)id);
+                };
+                _channelPillsFlow.AddChild(_optAlphaMode);
             }
 
             // Action row: Color Variant selector, Solo 3D, Import Map..., Reset Channel

@@ -59,6 +59,54 @@ namespace DeadlockPlayground.Importer
         /// </summary>
         public class CustomModelExportBundle
         {
+            /// <summary>
+            /// Holds raw uncompressed image data captured once per unique texture on the main thread so
+            /// CPU-heavy zlib PNG encoding can run in parallel on background threads (and raw buffers are
+            /// freed immediately after encoding) without blocking the Godot UI or duplicating 4K images per surface.
+            /// </summary>
+            public sealed class DeferredPngSource
+            {
+                public int Width { get; set; }
+                public int Height { get; set; }
+                public Image.Format Format { get; set; }
+                public byte[] RawData { get; set; }
+                public int MaxResolution { get; set; } = 4096;
+                public bool IsUniformColor { get; set; }
+                public Color UniformColor { get; set; } = Colors.White;
+                public bool IsUniformSingleChannel { get; set; }
+                public float UniformSingleChannelValue { get; set; }
+                public string ContentHash { get; set; } = "";
+                public byte[] EncodedPngBytes { get; set; }
+
+                // Precomputed alpha stats directly on raw RGBA8 pixels (eliminates PNG encode->decode round-trip).
+                public bool HasAlphaStats { get; set; }
+                public int MinAlpha { get; set; } = 255;
+                public int MaxAlpha { get; set; } = 255;
+                public float OpaqueFraction { get; set; } = 1f;
+                public float SemiTransparentFraction { get; set; } = 0f;
+
+                public byte[] MaterializePng()
+                {
+                    if (EncodedPngBytes != null) return EncodedPngBytes;
+                    if (IsUniformSingleChannel) return null;
+                    if (IsUniformColor)
+                    {
+                        EncodedPngBytes = CreateSolidColorPngBytes(64, 64, UniformColor);
+                        RawData = null;
+                        return EncodedPngBytes;
+                    }
+                    byte[] raw = RawData;
+                    if (raw == null || raw.Length == 0 || Width <= 0 || Height <= 0) return null;
+                    using var img = Image.CreateFromData(Width, Height, false, Format, raw);
+                    if (img.IsCompressed()) img.Decompress();
+                    if (img.HasMipmaps()) img.ClearMipmaps();
+                    EnsurePowerOfTwoResolution(img, MaxResolution);
+                    EncodedPngBytes = img.SavePngToBuffer();
+                    RawData = null; // Immediately release uncompressed buffer (e.g. 64 MB for 4096x4096 RGBA8)
+                    return EncodedPngBytes;
+                }
+            }
+
             public class SubmeshData
             {
                 public string SubmeshName { get; set; } = "";
@@ -93,6 +141,14 @@ namespace DeadlockPlayground.Importer
                 public byte[] ShadowPngBytes { get; set; }
                 public byte[] SelfIllumPngBytes { get; set; }
                 public byte[] TintMaskPngBytes { get; set; }
+                public DeferredPngSource AlbedoSource { get; set; }
+                public DeferredPngSource NormalSource { get; set; }
+                public DeferredPngSource RoughnessSource { get; set; }
+                public DeferredPngSource MetalnessSource { get; set; }
+                public DeferredPngSource AmbientOcclusionSource { get; set; }
+                public DeferredPngSource ShadowSource { get; set; }
+                public DeferredPngSource SelfIllumSource { get; set; }
+                public DeferredPngSource TintMaskSource { get; set; }
                 public Color AlbedoTint { get; set; } = Colors.White;
                 public float RoughnessScalar { get; set; } = 0.6f;
                 public float MetallicScalar { get; set; } = 0.0f;
@@ -179,6 +235,11 @@ namespace DeadlockPlayground.Importer
             /// <summary>True when exporting an in-game environment / gameplay prop (not a hero model).</summary>
             public bool IsEnvironmentProp { get; set; } = false;
             /// <summary>
+            /// Maximum power-of-two texture resolution for exported custom model textures.
+            /// Defaults to 4096 (preserving full native detail); callers can lower to 2048 or 1024 to shrink VPK size.
+            /// </summary>
+            public int MaxTextureResolution { get; set; } = 4096;
+            /// <summary>
             /// When true on a breakable environment prop (e.g. Sinner's Sacrifice Vault), spatially slices
             /// the imported custom replacement model across the vanilla prop's <c>BreakPieceList</c> pieces
             /// (Voronoi nearest-piece partitioning) and compiles each <c>piece*.vmdl_c</c> with convex physics.
@@ -199,6 +260,81 @@ namespace DeadlockPlayground.Importer
             /// Pre-extracted external custom piece meshes loaded on the main thread before worker export.
             /// </summary>
             public Dictionary<int, List<BreakableShatterEngine.InputSubmesh>> PreloadedCustomBreakPieces { get; set; } = new();
+
+            /// <summary>
+            /// Encodes all unique <see cref="DeferredPngSource"/> textures in parallel on background threads,
+            /// populates each <see cref="SubmeshData"/>'s <c>*PngBytes</c> fields (preserving any explicit overrides),
+            /// and releases raw uncompressed pixel buffers immediately.
+            /// </summary>
+            public int MaterializeAllDeferredPngs(CancellationToken ct = default)
+            {
+                var uniqueSources = new HashSet<DeferredPngSource>();
+                void Collect(DeferredPngSource src, byte[] existingBytes)
+                {
+                    if (src != null && (existingBytes == null || existingBytes.Length == 0) && src.EncodedPngBytes == null)
+                        uniqueSources.Add(src);
+                }
+
+                foreach (var sub in Submeshes)
+                {
+                    if (sub == null) continue;
+                    Collect(sub.AlbedoSource, sub.AlbedoPngBytes);
+                    Collect(sub.NormalSource, sub.NormalPngBytes);
+                    Collect(sub.RoughnessSource, sub.RoughnessPngBytes);
+                    Collect(sub.MetalnessSource, sub.MetalnessPngBytes);
+                    Collect(sub.AmbientOcclusionSource, sub.AmbientOcclusionPngBytes);
+                    Collect(sub.ShadowSource, sub.ShadowPngBytes);
+                    Collect(sub.SelfIllumSource, sub.SelfIllumPngBytes);
+                    Collect(sub.TintMaskSource, sub.TintMaskPngBytes);
+                }
+
+                if (uniqueSources.Count > 0)
+                {
+                    var opts = new ParallelOptions
+                    {
+                        MaxDegreeOfParallelism = Math.Clamp(System.Environment.ProcessorCount, 1, 4),
+                        CancellationToken = ct
+                    };
+                    Parallel.ForEach(uniqueSources, opts, src =>
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        src.MaterializePng();
+                    });
+                }
+
+                foreach (var sub in Submeshes)
+                {
+                    if (sub == null) continue;
+                    if ((sub.AlbedoPngBytes == null || sub.AlbedoPngBytes.Length == 0) && sub.AlbedoSource != null)
+                        sub.AlbedoPngBytes = sub.AlbedoSource.EncodedPngBytes ?? sub.AlbedoSource.MaterializePng();
+                    if ((sub.NormalPngBytes == null || sub.NormalPngBytes.Length == 0) && sub.NormalSource != null)
+                        sub.NormalPngBytes = sub.NormalSource.EncodedPngBytes ?? sub.NormalSource.MaterializePng();
+                    if ((sub.RoughnessPngBytes == null || sub.RoughnessPngBytes.Length == 0) && sub.RoughnessSource != null)
+                        sub.RoughnessPngBytes = sub.RoughnessSource.EncodedPngBytes ?? sub.RoughnessSource.MaterializePng();
+                    if ((sub.MetalnessPngBytes == null || sub.MetalnessPngBytes.Length == 0) && sub.MetalnessSource != null)
+                        sub.MetalnessPngBytes = sub.MetalnessSource.EncodedPngBytes ?? sub.MetalnessSource.MaterializePng();
+                    if ((sub.AmbientOcclusionPngBytes == null || sub.AmbientOcclusionPngBytes.Length == 0) && sub.AmbientOcclusionSource != null)
+                        sub.AmbientOcclusionPngBytes = sub.AmbientOcclusionSource.EncodedPngBytes ?? sub.AmbientOcclusionSource.MaterializePng();
+                    if ((sub.ShadowPngBytes == null || sub.ShadowPngBytes.Length == 0) && sub.ShadowSource != null)
+                        sub.ShadowPngBytes = sub.ShadowSource.EncodedPngBytes ?? sub.ShadowSource.MaterializePng();
+                    if ((sub.SelfIllumPngBytes == null || sub.SelfIllumPngBytes.Length == 0) && sub.SelfIllumSource != null)
+                        sub.SelfIllumPngBytes = sub.SelfIllumSource.EncodedPngBytes ?? sub.SelfIllumSource.MaterializePng();
+                    if ((sub.TintMaskPngBytes == null || sub.TintMaskPngBytes.Length == 0) && sub.TintMaskSource != null)
+                        sub.TintMaskPngBytes = sub.TintMaskSource.EncodedPngBytes ?? sub.TintMaskSource.MaterializePng();
+
+                    // Clear references to DeferredPngSource once materialized so raw buffers can never linger.
+                    sub.AlbedoSource = null;
+                    sub.NormalSource = null;
+                    sub.RoughnessSource = null;
+                    sub.MetalnessSource = null;
+                    sub.AmbientOcclusionSource = null;
+                    sub.ShadowSource = null;
+                    sub.SelfIllumSource = null;
+                    sub.TintMaskSource = null;
+                }
+
+                return uniqueSources.Count;
+            }
         }
 
         public class ModelExportOptions
@@ -239,7 +375,8 @@ namespace DeadlockPlayground.Importer
             string stagingDir = null,
             string compilerExe = null,
             string deadlockGamePath = null,
-            IEnumerable<BoneChainDef> preservedChains = null)
+            IEnumerable<BoneChainDef> preservedChains = null,
+            bool deferPngEncoding = false)
         {
             string cleanHero = string.IsNullOrEmpty(heroCodename) ? "hero" : heroCodename.ToLowerInvariant();
             if (string.IsNullOrEmpty(heroModelVpkPath))
@@ -513,6 +650,9 @@ namespace DeadlockPlayground.Importer
             var materialInstanceToName = new Dictionary<ulong, string>();
             var textureHashToMatName = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var usedMatNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Cache raw texture captures across surfaces sharing the same Texture2D / Image / painted channel so
+            // multi-surface models sharing 4K textures extract each unique texture ONCE instead of N times!
+            var deferredTexCache = new Dictionary<string, CustomModelExportBundle.DeferredPngSource>(StringComparer.Ordinal);
 
             // For environment props (e.g. Sinner's Sacrifice Vault), build an authoritative remap from non-mesh
             // vanilla scaffolding/conversion bones (~ModelSkeletonBoneFlags.Mesh, such as Maya axis-conversion 'root'
@@ -642,14 +782,14 @@ namespace DeadlockPlayground.Importer
 
                         Godot.Material primaryMat = stdMat ?? overrideMat ?? surfMat ?? origMetaMat;
 
-                        byte[] albedoPng = null;
-                        byte[] normalPng = null;
-                        byte[] roughPng = null;
-                        byte[] metalPng = null;
-                        byte[] aoPng = null;
-                        byte[] shadowPng = null;
-                        byte[] selfIllumPng = null;
-                        byte[] tintMaskPng = null;
+                        CustomModelExportBundle.DeferredPngSource albedoSrc = null;
+                        CustomModelExportBundle.DeferredPngSource normalSrc = null;
+                        CustomModelExportBundle.DeferredPngSource roughSrc = null;
+                        CustomModelExportBundle.DeferredPngSource metalSrc = null;
+                        CustomModelExportBundle.DeferredPngSource aoSrc = null;
+                        CustomModelExportBundle.DeferredPngSource shadowSrc = null;
+                        CustomModelExportBundle.DeferredPngSource selfIllumSrc = null;
+                        CustomModelExportBundle.DeferredPngSource tintMaskSrc = null;
                         Color albedoTint = Colors.White;
                         float roughScalar = 0.6f;
                         float metalScalar = 0.0f;
@@ -660,16 +800,17 @@ namespace DeadlockPlayground.Importer
                         bool isAlphaTest = false;
                         bool isDoubleSided = false;
                         bool isUnlit = isOutlineShell;
+                        Texture2D stdAlbedoTex = null;
 
                         if (stdMat != null)
                         {
-                            Texture2D albedoTex = stdMat.AlbedoTexture ?? stdMat.EmissionTexture;
+                            stdAlbedoTex = stdMat.AlbedoTexture ?? stdMat.EmissionTexture;
                             albedoTint = stdMat.AlbedoColor;
                             bool isBlackAlbedo = albedoTint.R < 0.02f && albedoTint.G < 0.02f && albedoTint.B < 0.02f;
                             bool recoveredFromEmission = false;
                             if (isBlackAlbedo)
                             {
-                                if (albedoTex != null)
+                                if (stdAlbedoTex != null)
                                 {
                                     albedoTint = new Color(1f, 1f, 1f, albedoTint.A > 0f ? albedoTint.A : 1f);
                                 }
@@ -683,17 +824,53 @@ namespace DeadlockPlayground.Importer
                             // If SkinLayerManager.SyncPass1MaterialBaseOverride temporarily hid Pass 1 by setting
                             // AlbedoColor.A = 0.0f and AlphaScissorThreshold = 1.0f while storing OrigAlbedoAlpha / OrigTransparency,
                             // restore the authentic original alpha and transparency enum for export!
-                            if (stdMat.HasMeta("OrigAlbedoAlpha"))
+                            // Check all candidate material refs (not only the first non-null stdMat).
+                            bool foundOrigAlpha = false;
+                            Godot.Material[] matCandidates = { stdMat, overrideMat, surfMat, origMetaMat };
+                            foreach (var cand in matCandidates)
                             {
-                                float origA = stdMat.GetMeta("OrigAlbedoAlpha").AsSingle();
-                                albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, origA);
+                                if (cand != null && cand.HasMeta("OrigAlbedoAlpha"))
+                                {
+                                    float origA = cand.GetMeta("OrigAlbedoAlpha").AsSingle();
+                                    albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, origA);
+                                    foundOrigAlpha = true;
+                                    break;
+                                }
+                            }
+                            if (!foundOrigAlpha && stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f)
+                            {
+                                bool hasPainterCtx = SkinLayerManager.Instance != null && (
+                                    stdAlbedoTex != null ||
+                                    (SkinLayerManager.Instance.MeshHierarchy?.Submeshes?.Any(smInfo =>
+                                        smInfo != null && smInfo.Mesh == meshInst && smInfo.SurfaceIndex == s) ?? false));
+                                if (hasPainterCtx)
+                                {
+                                    albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, 1.0f);
+                                }
                             }
 
-                            var effTransp = stdMat.HasMeta("OrigTransparency")
-                                ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("OrigTransparency").AsInt32()
-                                : (stdMat.HasMeta("SourceTransparencyMode") && stdMat.Transparency == BaseMaterial3D.TransparencyEnum.Disabled
-                                    ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
-                                    : stdMat.Transparency);
+                            BaseMaterial3D.TransparencyEnum effTransp = stdMat.Transparency;
+                            bool foundOrigTransp = false;
+                            foreach (var cand in matCandidates)
+                            {
+                                if (cand != null && cand.HasMeta("OrigTransparency"))
+                                {
+                                    effTransp = (BaseMaterial3D.TransparencyEnum)cand.GetMeta("OrigTransparency").AsInt32();
+                                    foundOrigTransp = true;
+                                    break;
+                                }
+                            }
+                            if (!foundOrigTransp)
+                            {
+                                if (stdMat.HasMeta("SourceTransparencyMode") && stdMat.Transparency == BaseMaterial3D.TransparencyEnum.Disabled)
+                                {
+                                    effTransp = (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32();
+                                }
+                                else if (stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f && stdMat.HasMeta("SourceTransparencyMode"))
+                                {
+                                    effTransp = (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32();
+                                }
+                            }
 
                             roughScalar = Mathf.Clamp(stdMat.Roughness, 0.05f, 1.0f);
                             metalScalar = Mathf.Clamp(stdMat.Metallic, 0.0f, 1.0f);
@@ -714,43 +891,17 @@ namespace DeadlockPlayground.Importer
                             // used KHR_materials_unlit (ShadingMode=Unshaded); Deadlock pbr.vfx should still shade and
                             // shadow-receive them unless they are inverted-hull ink outline shells or carry a SelfIllum mask.
                             isUnlit = isOutlineShell;
-
-                            albedoPng = ExtractTexturePngPowerOfTwo(albedoTex, albedoTint);
-                            normalPng = ExtractTexturePngPowerOfTwo(stdMat.NormalTexture, Colors.White);
-                            roughPng = ExtractTexturePngPowerOfTwo(stdMat.RoughnessTexture, Colors.White);
-                            if (stdMat.MetallicTexture != null && metalScalar > 0.001f)
-                            {
-                                metalPng = ExtractSingleChannelTexturePngPowerOfTwo(
-                                    stdMat.MetallicTexture,
-                                    (int)stdMat.MetallicTextureChannel,
-                                    metalScalar,
-                                    out bool isUniformMetal,
-                                    out float uniformMetalVal);
-                                if (isUniformMetal)
-                                {
-                                    // Uniform dielectric/metallic map (e.g. Roblox metallicRoughnessTexture with B=0):
-                                    // collapse to exact scalar so we don't emit a bogus TextureMetalness1 "1.000".
-                                    metalScalar = uniformMetalVal;
-                                    metalPng = null;
-                                }
-                            }
-                            aoPng = ExtractTexturePngPowerOfTwo(stdMat.AOTexture, Colors.White);
                         }
-                        else if (primaryMat is ShaderMaterial sMat)
+                        else if (primaryMat is ShaderMaterial sMatFlags)
                         {
-                            albedoPng = ExtractShaderTexturePngPowerOfTwo(sMat, "albedo_texture", "texture_albedo", "g_tColor");
-                            normalPng = ExtractShaderTexturePngPowerOfTwo(sMat, "normal_texture", "texture_normal", "g_tNormal");
-                            roughPng = ExtractShaderTexturePngPowerOfTwo(sMat, "roughness_texture", "texture_roughness");
-                            aoPng = ExtractShaderTexturePngPowerOfTwo(sMat, "ao_texture", "texture_ambient_occlusion", "g_tAmbientOcclusion");
-
-                            var scVar = sMat.HasMeta("OrigAlphaScissorThreshold")
-                                ? sMat.GetMeta("OrigAlphaScissorThreshold")
-                                : sMat.GetShaderParameter("alpha_scissor_threshold");
+                            var scVar = sMatFlags.HasMeta("OrigAlphaScissorThreshold")
+                                ? sMatFlags.GetMeta("OrigAlphaScissorThreshold")
+                                : sMatFlags.GetShaderParameter("alpha_scissor_threshold");
                             if (scVar.VariantType == Variant.Type.Float && scVar.AsSingle() > 0.01f)
                             {
                                 isAlphaTest = true;
                             }
-                            var coVar = sMat.GetShaderParameter("enable_alpha_cutout");
+                            var coVar = sMatFlags.GetShaderParameter("enable_alpha_cutout");
                             if (coVar.VariantType == Variant.Type.Bool && coVar.AsBool())
                             {
                                 isAlphaTest = true;
@@ -794,79 +945,177 @@ namespace DeadlockPlayground.Importer
                         var lm = SkinLayerManager.Instance;
                         SubmeshNodeInfo matchedSubInfo = lm?.MeshHierarchy?.Submeshes?.FirstOrDefault(smInfo =>
                             smInfo != null && smInfo.Mesh == meshInst && smInfo.SurfaceIndex == s);
+                        string subMatKeyForCache = matchedSubInfo != null
+                            ? (!string.IsNullOrEmpty(matchedSubInfo.OriginalVmatPath)
+                                ? matchedSubInfo.OriginalVmatPath.ToLowerInvariant().Trim()
+                                : (lm?.GetMaterialKey(matchedSubInfo.Mesh, matchedSubInfo.SurfaceIndex) ?? ""))
+                            : "";
 
-                        byte[] ResolveMultiChannelPng(MaterialTextureChannel ch, byte[] fallbackBytes)
+                        // Single-pass cached resolver: checks SkinLayerManager -> MaterialChannelDiscovery -> fallback Texture2D,
+                        // caching raw buffers by Texture2D/Image/material key so shared 4K maps are read ONCE across all surfaces!
+                        CustomModelExportBundle.DeferredPngSource ResolveDeferredChannel(
+                            MaterialTextureChannel ch,
+                            Texture2D fallbackTex,
+                            Color fallbackTint,
+                            bool needAlphaStats)
                         {
                             if (lm != null && matchedSubInfo != null && lm.HasChannelEdits(matchedSubInfo, ch))
                             {
-                                using var baked = lm.BakeChannelImageForSubmesh(matchedSubInfo, ch);
-                                var bakedBytes = ImageToPngBytesPowerOfTwo(baked);
-                                if (bakedBytes != null && bakedBytes.Length > 0) return bakedBytes;
+                                string lmKey = $"lm:{subMatKeyForCache}:{(int)ch}:a{(needAlphaStats ? 1 : 0)}:m{bundle.MaxTextureResolution}";
+                                if (!deferredTexCache.TryGetValue(lmKey, out var cachedLm))
+                                {
+                                    using var baked = lm.BakeChannelImageForSubmesh(matchedSubInfo, ch);
+                                    cachedLm = CaptureDeferredFromImage(baked, Colors.White, bundle.MaxTextureResolution, needAlphaStats);
+                                    deferredTexCache[lmKey] = cachedLm;
+                                }
+                                if (cachedLm != null) return cachedLm;
                             }
+
                             var entry = chSet?.GetChannel(ch);
                             if (entry != null && !entry.IsDefaultFallback && entry.IsPresent && entry.IsEnabled)
                             {
                                 if (entry.SourceImage != null && !entry.SourceImage.IsEmpty())
                                 {
-                                    var bytes = ImageToPngBytesPowerOfTwo(entry.SourceImage);
-                                    if (bytes != null && bytes.Length > 0) return bytes;
+                                    string imgKey = $"img:{entry.SourceImage.GetInstanceId()}:a{(needAlphaStats ? 1 : 0)}:m{bundle.MaxTextureResolution}";
+                                    if (!deferredTexCache.TryGetValue(imgKey, out var cachedImg))
+                                    {
+                                        cachedImg = CaptureDeferredFromImage(entry.SourceImage, Colors.White, bundle.MaxTextureResolution, needAlphaStats);
+                                        deferredTexCache[imgKey] = cachedImg;
+                                    }
+                                    if (cachedImg != null) return cachedImg;
                                 }
                                 if (entry.Texture != null)
                                 {
-                                    var bytes = ExtractTexturePngPowerOfTwo(entry.Texture, Colors.White);
-                                    if (bytes != null && bytes.Length > 0) return bytes;
+                                    var cachedEntryTex = CaptureDeferredFromTextureCached(deferredTexCache, entry.Texture, Colors.White, bundle.MaxTextureResolution, needAlphaStats);
+                                    if (cachedEntryTex != null) return cachedEntryTex;
                                 }
                             }
-                            return fallbackBytes;
+
+                            if (fallbackTex != null)
+                            {
+                                return CaptureDeferredFromTextureCached(deferredTexCache, fallbackTex, fallbackTint, bundle.MaxTextureResolution, needAlphaStats);
+                            }
+                            return null;
                         }
 
-                        albedoPng = ResolveMultiChannelPng(MaterialTextureChannel.Color, albedoPng);
+                        Texture2D fallbackAlbedoTex = stdMat != null
+                            ? stdAlbedoTex
+                            : FindShaderTexture(primaryMat as ShaderMaterial, "albedo_texture", "texture_albedo", "g_tColor");
+                        Texture2D fallbackNormalTex = stdMat != null
+                            ? stdMat.NormalTexture
+                            : FindShaderTexture(primaryMat as ShaderMaterial, "normal_texture", "texture_normal", "g_tNormal");
+                        Texture2D fallbackRoughTex = stdMat != null
+                            ? stdMat.RoughnessTexture
+                            : FindShaderTexture(primaryMat as ShaderMaterial, "roughness_texture", "texture_roughness");
+                        Texture2D fallbackAoTex = stdMat != null
+                            ? stdMat.AOTexture
+                            : FindShaderTexture(primaryMat as ShaderMaterial, "ao_texture", "texture_ambient_occlusion", "g_tAmbientOcclusion");
+
+                        albedoSrc = ResolveDeferredChannel(MaterialTextureChannel.Color, fallbackAlbedoTex, albedoTint, needAlphaStats: true);
                         if (lm != null && matchedSubInfo != null && !isTranslucent && !isAlphaTest)
                         {
-                            string subMatKey = !string.IsNullOrEmpty(matchedSubInfo.OriginalVmatPath)
-                                ? matchedSubInfo.OriginalVmatPath.ToLowerInvariant().Trim()
-                                : lm.GetMaterialKey(matchedSubInfo.Mesh, matchedSubInfo.SurfaceIndex);
-                            if (lm.HasEditedAlphaForMaterial(subMatKey) ||
-                                (string.Equals(lm.ActiveBaseMaterialKey, subMatKey, StringComparison.OrdinalIgnoreCase) && lm.EnableAlphaTransparency))
+                            if (lm.HasEditedAlphaForMaterial(subMatKeyForCache) ||
+                                (string.Equals(lm.ActiveBaseMaterialKey, subMatKeyForCache, StringComparison.OrdinalIgnoreCase) && lm.EnableAlphaTransparency))
                             {
                                 isAlphaTest = true;
                             }
                         }
-                        normalPng = ResolveMultiChannelPng(MaterialTextureChannel.Normal, normalPng);
-                        roughPng = ResolveMultiChannelPng(MaterialTextureChannel.Roughness, roughPng);
+                        normalSrc = ResolveDeferredChannel(MaterialTextureChannel.Normal, fallbackNormalTex, Colors.White, needAlphaStats: false);
+                        roughSrc = ResolveDeferredChannel(MaterialTextureChannel.Roughness, fallbackRoughTex, Colors.White, needAlphaStats: false);
+
                         bool hasPaintedMetal = lm != null && matchedSubInfo != null &&
                                                lm.HasChannelEdits(matchedSubInfo, MaterialTextureChannel.Metalness);
                         if (hasPaintedMetal)
                         {
-                            metalPng = ResolveMultiChannelPng(MaterialTextureChannel.Metalness, metalPng);
+                            metalSrc = ResolveDeferredChannel(MaterialTextureChannel.Metalness, null, Colors.White, needAlphaStats: false);
                         }
-                        aoPng = ResolveMultiChannelPng(MaterialTextureChannel.AmbientOcclusion, aoPng);
-                        shadowPng = ResolveMultiChannelPng(MaterialTextureChannel.Shadow, null);
+                        else if (stdMat != null && stdMat.MetallicTexture != null && metalScalar > 0.001f)
+                        {
+                            metalSrc = CaptureDeferredSingleChannelCached(
+                                deferredTexCache,
+                                stdMat.MetallicTexture,
+                                (int)stdMat.MetallicTextureChannel,
+                                metalScalar,
+                                bundle.MaxTextureResolution);
+                            if (metalSrc != null && metalSrc.IsUniformSingleChannel)
+                            {
+                                // Uniform dielectric/metallic map (e.g. Roblox metallicRoughnessTexture with B=0):
+                                // collapse to exact scalar so we don't emit a bogus TextureMetalness1 "1.000".
+                                metalScalar = metalSrc.UniformSingleChannelValue;
+                                metalSrc = null;
+                            }
+                        }
+
+                        aoSrc = ResolveDeferredChannel(MaterialTextureChannel.AmbientOcclusion, fallbackAoTex, Colors.White, needAlphaStats: false);
+                        shadowSrc = ResolveDeferredChannel(MaterialTextureChannel.Shadow, null, Colors.White, needAlphaStats: false);
                         bool hasPaintedSelfIllum = lm != null && matchedSubInfo != null &&
                                                    lm.HasChannelEdits(matchedSubInfo, MaterialTextureChannel.SelfIllum);
                         bool allowExtractedSelfIllum = hasPaintedSelfIllum || stdMat == null || stdMat.EmissionEnabled;
-                        selfIllumPng = allowExtractedSelfIllum
-                            ? ResolveMultiChannelPng(MaterialTextureChannel.SelfIllum, null)
+                        selfIllumSrc = allowExtractedSelfIllum
+                            ? ResolveDeferredChannel(MaterialTextureChannel.SelfIllum, null, Colors.White, needAlphaStats: false)
                             : null;
-                        tintMaskPng = ResolveMultiChannelPng(MaterialTextureChannel.TintMask, null);
+                        tintMaskSrc = ResolveDeferredChannel(MaterialTextureChannel.TintMask, null, Colors.White, needAlphaStats: false);
 
                         // Skip 100%-invisible constant-alpha-0 translucent surfaces (e.g. Roblox R15 hidden under-body
-                        // meshes with alphaMode=BLEND & baseColorFactor.a=0 under layered clothing) unless painted,
-                        // preventing both wasted VPK material slots and F_WRITE_DEPTH_BEFORE_ALPHA_BLENDING depth holes.
+                        // meshes with alphaMode=BLEND & baseColorFactor.a=0 under layered clothing) unless painted
+                        // or carrying valid non-zero-alpha texture pixels / SkinLayerManager context.
                         bool hasPaintedColorOrAlpha = lm != null && matchedSubInfo != null &&
                             (lm.HasChannelEdits(matchedSubInfo, MaterialTextureChannel.Color) ||
-                             lm.HasEditedAlphaForMaterial(!string.IsNullOrEmpty(matchedSubInfo.OriginalVmatPath)
-                                 ? matchedSubInfo.OriginalVmatPath.ToLowerInvariant().Trim()
-                                 : lm.GetMaterialKey(matchedSubInfo.Mesh, matchedSubInfo.SurfaceIndex)));
-                        if (isTranslucent && albedoTint.A <= 0.002f && !hasPaintedColorOrAlpha)
+                             lm.HasEditedAlphaForMaterial(subMatKeyForCache));
+                        bool hasAlbedoTexWithAlpha = albedoSrc != null && albedoSrc.HasAlphaStats && albedoSrc.MaxAlpha > 0;
+                        bool isConstantZeroAlphaHidden = isTranslucent && albedoTint.A <= 0.002f && !hasPaintedColorOrAlpha && !hasAlbedoTexWithAlpha;
+                        if (isConstantZeroAlphaHidden)
                         {
                             continue;
                         }
-
-                        // If material has no texture image, bake its solid AlbedoColor into a 64x64 PNG
-                        if (albedoPng == null || albedoPng.Length == 0)
+                        if (isTranslucent && albedoTint.A <= 0.002f && (hasPaintedColorOrAlpha || hasAlbedoTexWithAlpha))
                         {
-                            albedoPng = CreateSolidColorPngBytes(64, 64, albedoTint);
+                            albedoTint = new Color(albedoTint.R, albedoTint.G, albedoTint.B, 1.0f);
+                        }
+
+                        // Smart alpha classification for imported alphaMode=BLEND / MASK materials:
+                        // Uses precomputed alpha stats directly from raw RGBA8 pixels (zero PNG decode!).
+                        var alphaOverride = chSet?.AlphaModeOverride ?? MaterialAlphaMode.Auto;
+                        if (alphaOverride != MaterialAlphaMode.Auto)
+                        {
+                            switch (alphaOverride)
+                            {
+                                case MaterialAlphaMode.Opaque:
+                                    isTranslucent = false;
+                                    isAlphaTest = false;
+                                    break;
+                                case MaterialAlphaMode.AlphaTest:
+                                    isTranslucent = false;
+                                    isAlphaTest = true;
+                                    break;
+                                case MaterialAlphaMode.Translucent:
+                                    isTranslucent = true;
+                                    isAlphaTest = false;
+                                    break;
+                            }
+                        }
+                        else if ((isTranslucent || isAlphaTest) && albedoSrc != null && albedoSrc.HasAlphaStats)
+                        {
+                            if (albedoSrc.MaxAlpha == 0 && !hasPaintedColorOrAlpha)
+                            {
+                                continue;
+                            }
+                            if (albedoSrc.MinAlpha >= 250)
+                            {
+                                isTranslucent = false;
+                                isAlphaTest = false;
+                            }
+                            else if (isTranslucent && (albedoSrc.SemiTransparentFraction < 0.01f || (albedoSrc.OpaqueFraction > 0.80f && albedoSrc.SemiTransparentFraction < 0.12f)))
+                            {
+                                isAlphaTest = true;
+                                isTranslucent = false;
+                            }
+                        }
+
+                        // If material has no texture image, represent its solid AlbedoColor as a lightweight uniform source
+                        if (albedoSrc == null)
+                        {
+                            albedoSrc = CreateUniformDeferredSource(albedoTint);
                         }
 
                         // Resolve candidate material name before deduplication so distinct materials (e.g. eye white vs pistol) never collide
@@ -896,7 +1145,12 @@ namespace DeadlockPlayground.Importer
                         // Deduplicate material name across submeshes sharing the same Material instance or identical (name + texture + flags)
                         string matName = null;
                         ulong matId = primaryMat != null ? primaryMat.GetInstanceId() : 0;
-                        string texHash = ComputeFastHash(albedoPng, normalPng, roughPng, metalPng, aoPng);
+                        string texHash = string.Join("_",
+                            albedoSrc?.ContentHash ?? "",
+                            normalSrc?.ContentHash ?? "",
+                            roughSrc?.ContentHash ?? "",
+                            metalSrc?.ContentHash ?? "",
+                            aoSrc?.ContentHash ?? "").Trim('_');
                         string dedupKey = !string.IsNullOrEmpty(texHash)
                             ? $"{baseSanitized}_{texHash}_{isOutlineShell}_{isTranslucent}_{isAlphaTest}_{metalScalar:F2}"
                             : "";
@@ -935,8 +1189,13 @@ namespace DeadlockPlayground.Importer
                             {
                                 if (cur.HasMeta("SlotHiddenTargets"))
                                 {
+                                    // Only inherit container-level SlotHiddenTargets for accessory/part slots (Custom_Accessory_*),
+                                    // NOT for the full character replacement container (Custom_Rigged_Character) whose SlotHiddenTargets
+                                    // lists every hidden vanilla mesh (including body + ult props). Full-character submeshes still carry
+                                    // explicit per-submesh ReplacesHeroSubmesh via repName above.
+                                    bool isFullCharContainer = cur.Name.ToString().Equals("Custom_Rigged_Character", StringComparison.OrdinalIgnoreCase);
                                     bool isAddOnly = cur.HasMeta("SlotIsAddAccessory") && cur.GetMeta("SlotIsAddAccessory").AsBool();
-                                    if (!isAddOnly)
+                                    if (!isAddOnly && !isFullCharContainer)
                                     {
                                         var arr = cur.GetMeta("SlotHiddenTargets").AsStringArray();
                                         if (arr != null)
@@ -970,14 +1229,14 @@ namespace DeadlockPlayground.Importer
                             BoneIndices = cappedBones,
                             BoneWeights = cappedWeights,
                             ClothEnableWeights = clothEnableWeights,
-                            AlbedoPngBytes = albedoPng,
-                            NormalPngBytes = normalPng,
-                            RoughnessPngBytes = roughPng,
-                            MetalnessPngBytes = metalPng,
-                            AmbientOcclusionPngBytes = aoPng,
-                            ShadowPngBytes = shadowPng,
-                            SelfIllumPngBytes = selfIllumPng,
-                            TintMaskPngBytes = tintMaskPng,
+                            AlbedoSource = albedoSrc,
+                            NormalSource = normalSrc,
+                            RoughnessSource = roughSrc,
+                            MetalnessSource = metalSrc,
+                            AmbientOcclusionSource = aoSrc,
+                            ShadowSource = shadowSrc,
+                            SelfIllumSource = selfIllumSrc,
+                            TintMaskSource = tintMaskSrc,
                             AlbedoTint = albedoTint,
                             RoughnessScalar = roughScalar,
                             MetallicScalar = metalScalar,
@@ -991,6 +1250,11 @@ namespace DeadlockPlayground.Importer
                         subCounter++;
                     }
                 }
+            }
+
+            if (!deferPngEncoding)
+            {
+                bundle.MaterializeAllDeferredPngs(CancellationToken.None);
             }
 
             return bundle;
@@ -1355,7 +1619,309 @@ namespace DeadlockPlayground.Importer
             return true;
         }
 
-        private static byte[] ImageToPngBytesPowerOfTwo(Image srcImg)
+        private static Texture2D FindShaderTexture(ShaderMaterial sMat, params string[] paramNames)
+        {
+            if (sMat == null) return null;
+            foreach (var p in paramNames)
+            {
+                var v = sMat.GetShaderParameter(p);
+                if (v.VariantType == Variant.Type.Object && v.AsGodotObject() is Texture2D tex)
+                {
+                    return tex;
+                }
+            }
+            return null;
+        }
+
+        public static CustomModelExportBundle.DeferredPngSource CreateUniformDeferredSource(Color color)
+        {
+            byte cr = (byte)Math.Clamp((int)MathF.Round(color.R * 255f), 0, 255);
+            byte cg = (byte)Math.Clamp((int)MathF.Round(color.G * 255f), 0, 255);
+            byte cb = (byte)Math.Clamp((int)MathF.Round(color.B * 255f), 0, 255);
+            byte ca = (byte)Math.Clamp((int)MathF.Round(color.A * 255f), 0, 255);
+            return new CustomModelExportBundle.DeferredPngSource
+            {
+                IsUniformColor = true,
+                UniformColor = color,
+                ContentHash = $"uni_{cr:X2}{cg:X2}{cb:X2}{ca:X2}",
+                HasAlphaStats = true,
+                MinAlpha = ca,
+                MaxAlpha = ca,
+                OpaqueFraction = ca >= 250 ? 1f : 0f,
+                SemiTransparentFraction = (ca > 4 && ca < 250) ? 1f : 0f
+            };
+        }
+
+        private static void ComputeAlphaStatsFromRgba8(
+            byte[] data,
+            int w,
+            int h,
+            out int minAlpha,
+            out int maxAlpha,
+            out float opaqueFraction,
+            out float semiTransparentFraction)
+        {
+            minAlpha = 255;
+            maxAlpha = 255;
+            opaqueFraction = 1f;
+            semiTransparentFraction = 0f;
+            if (data == null || data.Length < w * h * 4 || w <= 0 || h <= 0) return;
+
+            int stepX = Math.Max(1, w / 256);
+            int stepY = Math.Max(1, h / 256);
+            int minA = 255;
+            int maxA = 0;
+            int sampled = 0;
+            int opaque = 0;
+            int semi = 0;
+            for (int y = 0; y < h; y += stepY)
+            {
+                int rowOff = y * w * 4;
+                for (int x = 0; x < w; x += stepX)
+                {
+                    int a = data[rowOff + x * 4 + 3];
+                    if (a < minA) minA = a;
+                    if (a > maxA) maxA = a;
+                    if (a >= 250) opaque++;
+                    else if (a > 4) semi++;
+                    sampled++;
+                }
+            }
+            if (sampled > 0)
+            {
+                minAlpha = minA;
+                maxAlpha = maxA;
+                opaqueFraction = (float)opaque / sampled;
+                semiTransparentFraction = (float)semi / sampled;
+            }
+        }
+
+        public static CustomModelExportBundle.DeferredPngSource CaptureDeferredFromImage(
+            Image srcImg,
+            Color tint,
+            int maxResolution = 4096,
+            bool computeAlphaStats = false)
+        {
+            if (srcImg == null || srcImg.IsEmpty()) return null;
+            using var img = (Image)srcImg.Duplicate();
+            if (img.IsCompressed()) img.Decompress();
+            if (img.HasMipmaps()) img.ClearMipmaps();
+
+            bool applyTint = MathF.Abs(tint.R - 1.0f) > 0.004f ||
+                             MathF.Abs(tint.G - 1.0f) > 0.004f ||
+                             MathF.Abs(tint.B - 1.0f) > 0.004f ||
+                             MathF.Abs(tint.A - 1.0f) > 0.004f;
+
+            if (IsUniformColor(img, out Color uniColor))
+            {
+                if (applyTint)
+                {
+                    uniColor = new Color(uniColor.R * tint.R, uniColor.G * tint.G, uniColor.B * tint.B, uniColor.A * tint.A);
+                }
+                return CreateUniformDeferredSource(uniColor);
+            }
+
+            if ((applyTint || computeAlphaStats) && img.GetFormat() != Image.Format.Rgba8)
+            {
+                img.Convert(Image.Format.Rgba8);
+            }
+
+            int w = img.GetWidth();
+            int h = img.GetHeight();
+            Image.Format fmt = img.GetFormat();
+            byte[] data = img.GetData();
+            if (data == null || data.Length == 0) return null;
+
+            if (applyTint && fmt == Image.Format.Rgba8)
+            {
+                float tr = tint.R, tg = tint.G, tb = tint.B, ta = tint.A;
+                for (int i = 0; i + 3 < data.Length; i += 4)
+                {
+                    data[i] = (byte)Math.Clamp((int)MathF.Round(data[i] * tr), 0, 255);
+                    data[i + 1] = (byte)Math.Clamp((int)MathF.Round(data[i + 1] * tg), 0, 255);
+                    data[i + 2] = (byte)Math.Clamp((int)MathF.Round(data[i + 2] * tb), 0, 255);
+                    data[i + 3] = (byte)Math.Clamp((int)MathF.Round(data[i + 3] * ta), 0, 255);
+                }
+            }
+
+            var deferred = new CustomModelExportBundle.DeferredPngSource
+            {
+                Width = w,
+                Height = h,
+                Format = fmt,
+                RawData = data,
+                MaxResolution = maxResolution,
+                ContentHash = ComputeFastHash(data)
+            };
+
+            if (computeAlphaStats && fmt == Image.Format.Rgba8)
+            {
+                ComputeAlphaStatsFromRgba8(data, w, h, out int minA, out int maxA, out float opFrac, out float semiFrac);
+                deferred.HasAlphaStats = true;
+                deferred.MinAlpha = minA;
+                deferred.MaxAlpha = maxA;
+                deferred.OpaqueFraction = opFrac;
+                deferred.SemiTransparentFraction = semiFrac;
+            }
+
+            return deferred;
+        }
+
+        private static CustomModelExportBundle.DeferredPngSource CaptureDeferredFromTextureCached(
+            Dictionary<string, CustomModelExportBundle.DeferredPngSource> cache,
+            Texture2D tex,
+            Color tint,
+            int maxResolution,
+            bool computeAlphaStats)
+        {
+            if (tex == null) return null;
+            string tintKey = $"{(int)MathF.Round(tint.R * 255f)}_{(int)MathF.Round(tint.G * 255f)}_{(int)MathF.Round(tint.B * 255f)}_{(int)MathF.Round(tint.A * 255f)}";
+            string key = $"tex:{tex.GetInstanceId()}:t{tintKey}:a{(computeAlphaStats ? 1 : 0)}:m{maxResolution}";
+            if (cache.TryGetValue(key, out var cached)) return cached;
+
+            using var rawImg = tex.GetImage();
+            var result = CaptureDeferredFromImage(rawImg, tint, maxResolution, computeAlphaStats);
+            cache[key] = result;
+            return result;
+        }
+
+        private static CustomModelExportBundle.DeferredPngSource CaptureDeferredSingleChannelCached(
+            Dictionary<string, CustomModelExportBundle.DeferredPngSource> cache,
+            Texture2D tex,
+            int channelIndex,
+            float scale,
+            int maxResolution)
+        {
+            if (tex == null) return null;
+            int ch = Math.Clamp(channelIndex, 0, 3);
+            float clampedScale = Math.Clamp(scale, 0f, 1f);
+            string key = $"sc:{tex.GetInstanceId()}:c{ch}:s{clampedScale:F3}:m{maxResolution}";
+            if (cache.TryGetValue(key, out var cached)) return cached;
+
+            using var rawImg = tex.GetImage();
+            if (rawImg == null || rawImg.IsEmpty())
+            {
+                cache[key] = null;
+                return null;
+            }
+
+            using var img = (Image)rawImg.Duplicate();
+            if (img.IsCompressed()) img.Decompress();
+            if (img.HasMipmaps()) img.ClearMipmaps();
+            if (img.GetFormat() != Image.Format.Rgba8)
+            {
+                img.Convert(Image.Format.Rgba8);
+            }
+
+            int w = img.GetWidth();
+            int h = img.GetHeight();
+            byte[] src = img.GetData();
+
+            byte minV = 255;
+            byte maxV = 0;
+            for (int i = 0; i + 3 < src.Length; i += 4)
+            {
+                byte v = (byte)Math.Clamp((int)MathF.Round(src[i + ch] * clampedScale), 0, 255);
+                if (v < minV) minV = v;
+                if (v > maxV) maxV = v;
+                src[i] = v;
+                src[i + 1] = v;
+                src[i + 2] = v;
+                src[i + 3] = 255;
+            }
+
+            CustomModelExportBundle.DeferredPngSource result;
+            if (maxV - minV <= 3)
+            {
+                result = new CustomModelExportBundle.DeferredPngSource
+                {
+                    IsUniformSingleChannel = true,
+                    UniformSingleChannelValue = ((minV + maxV) * 0.5f) / 255.0f,
+                    ContentHash = $"sc_uni_{(int)MathF.Round(((minV + maxV) * 0.5f))}"
+                };
+            }
+            else
+            {
+                result = new CustomModelExportBundle.DeferredPngSource
+                {
+                    Width = w,
+                    Height = h,
+                    Format = Image.Format.Rgba8,
+                    RawData = src,
+                    MaxResolution = maxResolution,
+                    IsUniformSingleChannel = false,
+                    UniformSingleChannelValue = maxV / 255.0f,
+                    ContentHash = ComputeFastHash(src)
+                };
+            }
+
+            cache[key] = result;
+            return result;
+        }
+
+        private static bool HasAnyNonZeroAlphaPixel(byte[] rgbaPngBytes)
+        {
+            if (rgbaPngBytes == null || rgbaPngBytes.Length == 0) return false;
+            ComputeAlphaStats(rgbaPngBytes, out _, out int maxA, out _, out _);
+            return maxA > 0;
+        }
+
+        private static void ComputeAlphaStats(
+            byte[] rgbaPngBytes,
+            out int minAlpha,
+            out int maxAlpha,
+            out float opaqueFraction,
+            out float semiTransparentFraction)
+        {
+            minAlpha = 255;
+            maxAlpha = 255;
+            opaqueFraction = 1f;
+            semiTransparentFraction = 0f;
+            if (rgbaPngBytes == null || rgbaPngBytes.Length == 0) return;
+
+            using var img = new Image();
+            if (img.LoadPngFromBuffer(rgbaPngBytes) != Error.Ok || img.IsEmpty()) return;
+            if (img.GetFormat() != Image.Format.Rgba8)
+            {
+                img.Convert(Image.Format.Rgba8);
+            }
+
+            int w = img.GetWidth();
+            int h = img.GetHeight();
+            int total = w * h;
+            if (total <= 0) return;
+
+            byte[] data = img.GetData();
+            int stepX = Math.Max(1, w / 256);
+            int stepY = Math.Max(1, h / 256);
+            int minA = 255;
+            int maxA = 0;
+            int sampled = 0;
+            int opaque = 0;
+            int semi = 0;
+            for (int y = 0; y < h; y += stepY)
+            {
+                int rowOff = y * w * 4;
+                for (int x = 0; x < w; x += stepX)
+                {
+                    int a = data[rowOff + x * 4 + 3];
+                    if (a < minA) minA = a;
+                    if (a > maxA) maxA = a;
+                    if (a >= 250) opaque++;
+                    else if (a > 4) semi++;
+                    sampled++;
+                }
+            }
+            if (sampled > 0)
+            {
+                minAlpha = minA;
+                maxAlpha = maxA;
+                opaqueFraction = (float)opaque / sampled;
+                semiTransparentFraction = (float)semi / sampled;
+            }
+        }
+
+        private static byte[] ImageToPngBytesPowerOfTwo(Image srcImg, int maxResolution = 4096)
         {
             if (srcImg == null || srcImg.IsEmpty()) return null;
             using var img = (Image)srcImg.Duplicate();
@@ -1365,17 +1931,17 @@ namespace DeadlockPlayground.Importer
             {
                 return CreateSolidColorPngBytes(64, 64, uniColor);
             }
-            EnsurePowerOfTwoResolution(img);
+            EnsurePowerOfTwoResolution(img, maxResolution);
             return img.SavePngToBuffer();
         }
 
-        private static byte[] ExtractTexturePngPowerOfTwo(Texture2D tex, Color tint)
+        private static byte[] ExtractTexturePngPowerOfTwo(Texture2D tex, Color tint, int maxResolution = 4096)
         {
             if (tex == null) return null;
-            var img = tex.GetImage();
-            if (img == null || img.IsEmpty()) return null;
+            using var rawImg = tex.GetImage();
+            if (rawImg == null || rawImg.IsEmpty()) return null;
 
-            img = (Image)img.Duplicate();
+            using var img = (Image)rawImg.Duplicate();
             if (img.IsCompressed()) img.Decompress();
 
             bool applyTint = MathF.Abs(tint.R - 1.0f) > 0.004f ||
@@ -1412,7 +1978,7 @@ namespace DeadlockPlayground.Importer
                 }
             }
 
-            EnsurePowerOfTwoResolution(img);
+            EnsurePowerOfTwoResolution(img, maxResolution);
             return img.SavePngToBuffer();
         }
 
@@ -1421,16 +1987,17 @@ namespace DeadlockPlayground.Importer
             int channelIndex,
             float scale,
             out bool isUniform,
-            out float uniformValue)
+            out float uniformValue,
+            int maxResolution = 4096)
         {
             isUniform = true;
             uniformValue = 0.0f;
             if (tex == null) return null;
 
-            var img = tex.GetImage();
-            if (img == null || img.IsEmpty()) return null;
+            using var rawImg = tex.GetImage();
+            if (rawImg == null || rawImg.IsEmpty()) return null;
 
-            img = (Image)img.Duplicate();
+            using var img = (Image)rawImg.Duplicate();
             if (img.IsCompressed()) img.Decompress();
             if (img.GetFormat() != Image.Format.Rgba8)
             {
@@ -1466,7 +2033,7 @@ namespace DeadlockPlayground.Importer
             isUniform = false;
             uniformValue = maxV / 255.0f;
             using var outImg = Image.CreateFromData(w, h, false, Image.Format.Rgba8, src);
-            EnsurePowerOfTwoResolution(outImg);
+            EnsurePowerOfTwoResolution(outImg, maxResolution);
             return outImg.SavePngToBuffer();
         }
 
@@ -1485,13 +2052,14 @@ namespace DeadlockPlayground.Importer
             return null;
         }
 
-        private static void EnsurePowerOfTwoResolution(Image img)
+        private static void EnsurePowerOfTwoResolution(Image img, int maxResolution = 4096)
         {
             if (img == null || img.IsEmpty()) return;
             int w = img.GetWidth();
             int h = img.GetHeight();
-            int potW = NearestPowerOfTwo(w, 64, 4096);
-            int potH = NearestPowerOfTwo(h, 64, 4096);
+            int maxCap = Math.Clamp(maxResolution, 64, 4096);
+            int potW = NearestPowerOfTwo(w, 64, maxCap);
+            int potH = NearestPowerOfTwo(h, 64, maxCap);
             if (w != potW || h != potH)
             {
                 img.Resize(potW, potH, Image.Interpolation.Bilinear);
@@ -2043,6 +2611,14 @@ namespace DeadlockPlayground.Importer
                 {
                     ct.ThrowIfCancellationRequested();
 
+                    // Encode any deferred raw textures in parallel on background threads (releasing uncompressed 4K buffers immediately)
+                    progress?.Report(new ExportProgressReport(0.05f, "[INFO] Encoding custom model textures in background..."));
+                    int encodedCount = bundle.MaterializeAllDeferredPngs(ct);
+                    if (encodedCount > 0)
+                    {
+                        GD.Print($"[CustomModelExporter] Materialized {encodedCount} unique deferred texture(s) in parallel on background threads.");
+                    }
+
                     string hero = string.IsNullOrEmpty(bundle.HeroCodename) ? "hero" : bundle.HeroCodename.ToLowerInvariant();
                     string vmdlRel = string.IsNullOrEmpty(bundle.HeroModelVpkPath)
                         ? $"models/heroes_staging/{hero}/{hero}.vmdl_c"
@@ -2237,7 +2813,11 @@ namespace DeadlockPlayground.Importer
                         string matchedBgTarget = null;
                         List<string> extraTargets = null;
 
-                        if (primaryBodyKeptInVanillaDmx && sm?.ReplacedVanillaMeshTargets != null && sm.ReplacedVanillaMeshTargets.Count > 0)
+                        // Emit any custom accessory/submesh that explicitly replaces a non-primary vanilla BodyGroup mesh
+                        // (e.g. Rem's ult 'balloon', Venator's 'stake_only', 'primary_weapon_only') into its own RenderMeshFile
+                        // named after that vanilla BodyGroup mesh — whether the hero's main body is vanilla OR replaced by a
+                        // custom character — so Deadlock's runtime BodyGroupList toggles its visibility 1:1 with vanilla!
+                        if (sm?.ReplacedVanillaMeshTargets != null && sm.ReplacedVanillaMeshTargets.Count > 0)
                         {
                             foreach (string rawTarget in sm.ReplacedVanillaMeshTargets)
                             {
@@ -2293,6 +2873,7 @@ namespace DeadlockPlayground.Importer
                     }
 
                     var customRenderMeshes = new List<(string MeshName, string SmdRelativePath)>();
+                    var splitMeshSiblings = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
 
                     if (unifiedPrimarySubmeshes.Count > 0 || bodyGroupReplacementGroups.Count == 0)
                     {
@@ -2302,25 +2883,60 @@ namespace DeadlockPlayground.Importer
                         bool hasVertexColors = unifiedPrimarySubmeshes.Any(s => s?.VertexColors != null && s.VertexColors.Length > 0);
                         bool hasProxyClothEnable = unifiedPrimarySubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
                         bool emitPrimaryDmx = hasVertexColors || hasProxyClothEnable;
-                        string primaryMeshFileName = emitPrimaryDmx ? $"{modelBaseName}_body_custom.dmx" : $"{modelBaseName}_body_custom.smd";
-                        string primaryMeshFullPath = Path.Combine(contentModelDir, primaryMeshFileName);
-                        string primaryMeshRelPath = $"{modelFolderRel}/{primaryMeshFileName}";
+                        string ext = emitPrimaryDmx ? "dmx" : "smd";
 
-                        if (emitPrimaryDmx)
+                        // Source 2's GPU Animated Vertex Cache caps skinned RenderMeshFile nodes at 524,288 vertices,
+                        // and resourcecompiler.exe's SMD/DMX mesh compiler scales super-linearly (O(N^2)) above ~50k tris.
+                        // Automatically partition high-poly meshes into <= 45,000-triangle chunks across multiple RenderMeshFile
+                        // nodes so million-triangle sculpts / Tripo3D models compile cleanly instead of hanging at 85%!
+                        var primaryChunks = PartitionSubmeshesForRenderMeshLimit(unifiedPrimarySubmeshes, out int totalPrimaryTris, out int totalPrimaryVerts);
+                        if (primaryChunks.Count > 1)
                         {
-                            string dmxReason = hasProxyClothEnable
-                                ? (hasVertexColors ? "vertex-color + native cloth_enable$0" : "native cloth_enable$0")
-                                : "vertex-color";
-                            progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 {dmxReason} DMX '{primaryMeshFileName}' ({primaryCustomSubmeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
-                            WriteSourceSpaceDmx(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
-                        }
-                        else
-                        {
-                            progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 bind-pose SMD '{primaryMeshFileName}' ({primaryCustomSubmeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
-                            WriteSourceSpaceSmd(primaryMeshFullPath, bundle, unifiedPrimarySubmeshes, targetSkeletonBones);
+                            progress?.Report(new ExportProgressReport(0.37f,
+                                $"[INFO] High-poly mesh detected ({totalPrimaryTris:N0} tris, {totalPrimaryVerts:N0} verts); splitting across {primaryChunks.Count} RenderMeshFile chunks to stay within Source 2's 524,288 vertex cache limit and prevent compiler hangs..."));
                         }
 
-                        customRenderMeshes.Add((customSmdMeshName, primaryMeshRelPath));
+                        for (int ci = 0; ci < primaryChunks.Count; ci++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var chunkSubs = primaryChunks[ci];
+                            string chunkSuffix = ci == 0 ? "" : $"_part{ci + 1}";
+                            string chunkMeshName = ci == 0 ? customSmdMeshName : $"{customSmdMeshName}_part{ci + 1}";
+                            string primaryMeshFileName = $"{modelBaseName}_body_custom{chunkSuffix}.{ext}";
+                            string primaryMeshFullPath = Path.Combine(contentModelDir, primaryMeshFileName);
+                            string primaryMeshRelPath = $"{modelFolderRel}/{primaryMeshFileName}";
+
+                            if (emitPrimaryDmx)
+                            {
+                                if (ci == 0)
+                                {
+                                    string dmxReason = hasProxyClothEnable
+                                        ? (hasVertexColors ? "vertex-color + native cloth_enable$0" : "native cloth_enable$0")
+                                        : "vertex-color";
+                                    progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 {dmxReason} DMX '{primaryMeshFileName}' ({primaryCustomSubmeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
+                                }
+                                WriteSourceSpaceDmx(primaryMeshFullPath, bundle, chunkSubs, targetSkeletonBones);
+                            }
+                            else
+                            {
+                                if (ci == 0)
+                                {
+                                    progress?.Report(new ExportProgressReport(0.38f, $"[INFO] Writing unified Source 2 bind-pose SMD '{primaryMeshFileName}' ({primaryCustomSubmeshes.Count} custom + {bundle.PreservedVanillaSubmeshes.Count} kept vanilla surface(s))..."));
+                                }
+                                WriteSourceSpaceSmd(primaryMeshFullPath, bundle, chunkSubs, targetSkeletonBones);
+                            }
+
+                            customRenderMeshes.Add((chunkMeshName, primaryMeshRelPath));
+                            if (ci > 0)
+                            {
+                                if (!splitMeshSiblings.TryGetValue(customSmdMeshName, out var sibs))
+                                {
+                                    sibs = new List<string>();
+                                    splitMeshSiblings[customSmdMeshName] = sibs;
+                                }
+                                sibs.Add(chunkMeshName);
+                            }
+                        }
                     }
 
                     foreach (var kv in bodyGroupReplacementGroups)
@@ -2330,18 +2946,43 @@ namespace DeadlockPlayground.Importer
                         bool grpHasVc = grpSubmeshes.Any(s => s?.VertexColors != null && s.VertexColors.Length > 0);
                         bool grpHasCloth = grpSubmeshes.Any(s => s?.ClothEnableWeights != null && s.ClothEnableWeights.Length > 0);
                         bool emitGrpDmx = grpHasVc || grpHasCloth;
+                        string grpExt = emitGrpDmx ? "dmx" : "smd";
                         string safeBgSlug = SanitizeMaterialName(targetBgMeshName);
-                        string grpFileName = emitGrpDmx ? $"{modelBaseName}_replace_{safeBgSlug}.dmx" : $"{modelBaseName}_replace_{safeBgSlug}.smd";
-                        string grpFullPath = Path.Combine(contentModelDir, grpFileName);
-                        string grpRelPath = $"{modelFolderRel}/{grpFileName}";
 
-                        if (emitGrpDmx)
-                            WriteSourceSpaceDmx(grpFullPath, bundle, grpSubmeshes, targetSkeletonBones);
-                        else
-                            WriteSourceSpaceSmd(grpFullPath, bundle, grpSubmeshes, targetSkeletonBones);
+                        var grpChunks = PartitionSubmeshesForRenderMeshLimit(grpSubmeshes, out int grpTris, out int grpVerts);
+                        if (grpChunks.Count > 1)
+                        {
+                            progress?.Report(new ExportProgressReport(0.40f,
+                                $"[INFO] High-poly replacement '{targetBgMeshName}' ({grpTris:N0} tris, {grpVerts:N0} verts); splitting across {grpChunks.Count} RenderMeshFile chunks..."));
+                        }
 
-                        customRenderMeshes.Add((targetBgMeshName, grpRelPath));
-                        GD.Print($"[CustomModelExporter] Emitted BodyGroup-preserving replacement '{targetBgMeshName}' -> '{grpFileName}' ({grpSubmeshes.Count} surface(s)).");
+                        for (int ci = 0; ci < grpChunks.Count; ci++)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            string chunkSuffix = ci == 0 ? "" : $"_part{ci + 1}";
+                            string chunkMeshName = ci == 0 ? targetBgMeshName : $"{targetBgMeshName}_part{ci + 1}";
+                            string grpFileName = $"{modelBaseName}_replace_{safeBgSlug}{chunkSuffix}.{grpExt}";
+                            string grpFullPath = Path.Combine(contentModelDir, grpFileName);
+                            string grpRelPath = $"{modelFolderRel}/{grpFileName}";
+
+                            if (emitGrpDmx)
+                                WriteSourceSpaceDmx(grpFullPath, bundle, grpChunks[ci], targetSkeletonBones);
+                            else
+                                WriteSourceSpaceSmd(grpFullPath, bundle, grpChunks[ci], targetSkeletonBones);
+
+                            customRenderMeshes.Add((chunkMeshName, grpRelPath));
+                            if (ci > 0)
+                            {
+                                if (!splitMeshSiblings.TryGetValue(targetBgMeshName, out var sibs))
+                                {
+                                    sibs = new List<string>();
+                                    splitMeshSiblings[targetBgMeshName] = sibs;
+                                }
+                                sibs.Add(chunkMeshName);
+                            }
+                        }
+
+                        GD.Print($"[CustomModelExporter] Emitted BodyGroup-preserving replacement '{targetBgMeshName}' ({grpSubmeshes.Count} surface(s), {grpChunks.Count} chunk(s)).");
                     }
 
                     string animBindFileName = $"{modelBaseName}_anim_bind.smd";
@@ -2402,7 +3043,8 @@ namespace DeadlockPlayground.Importer
                         materialFiles.Keys.ToList(),
                         writtenSubfileNames,
                         includeAnimGraph2Nodes: includeAnimGraph2,
-                        replacedBodyGroupRedirects: replacedBodyGroupRedirects.Count > 0 ? replacedBodyGroupRedirects : null);
+                        replacedBodyGroupRedirects: replacedBodyGroupRedirects.Count > 0 ? replacedBodyGroupRedirects : null,
+                        splitMeshSiblings: splitMeshSiblings.Count > 0 ? splitMeshSiblings : null);
                     File.WriteAllText(vmdlFullPath, vmdlContent, new UTF8Encoding(false));
 
                     // 5. Compile with headless resourcecompiler.exe (CSDK13 native / CSDK12 fallback)
@@ -2410,6 +3052,7 @@ namespace DeadlockPlayground.Importer
                     {
                         // 5a. Compile each .vmat (which automatically compiles its referenced _color.png / _normal.png -> .vtex_c in CSDK13!)
                         int matIdx = 0;
+                        var failedVmats = new List<string>();
                         foreach (var vmatPath in writtenVmatPaths)
                         {
                             ct.ThrowIfCancellationRequested();
@@ -2417,12 +3060,44 @@ namespace DeadlockPlayground.Importer
                             progress?.Report(new ExportProgressReport(
                                 0.50f + 0.20f * ((float)matIdx / Math.Max(1, writtenVmatPaths.Count)),
                                 $"[INFO] Compiling custom material ({matIdx}/{writtenVmatPaths.Count}): {Path.GetFileName(vmatPath)}..."));
-                            RunResourceCompiler(compilerExe, vmatPath, out string matLog);
+                            bool matOk = RunResourceCompiler(compilerExe, vmatPath, out string matLog, ct, timeoutMs: 120_000);
+                            string vmatRelFromContent = Path.GetRelativePath(contentAddonRoot, vmatPath).Replace('\\', '/');
+                            string expectedVmatC = Path.Combine(gameAddonRoot, (vmatRelFromContent + "_c").Replace('/', Path.DirectorySeparatorChar));
+                            if (!matOk || !File.Exists(expectedVmatC))
+                            {
+                                string matName = Path.GetFileName(vmatPath);
+                                failedVmats.Add(matName);
+                                string errSnippet = string.IsNullOrWhiteSpace(matLog) ? "(no compiler log output)" : matLog.Trim();
+                                if (errSnippet.Length > 1400)
+                                {
+                                    var errLines = errSnippet.Split('\n')
+                                        .Select(l => l.TrimEnd('\r'))
+                                        .Where(l => l.Contains("ERROR", StringComparison.OrdinalIgnoreCase) ||
+                                                    l.Contains("Error", StringComparison.Ordinal) ||
+                                                    l.Contains("Cannot", StringComparison.OrdinalIgnoreCase) ||
+                                                    l.Contains("FAIL", StringComparison.Ordinal))
+                                        .ToList();
+                                    errSnippet = errLines.Count > 0
+                                        ? string.Join("\n", errLines)
+                                        : errSnippet.Substring(errSnippet.Length - 1400);
+                                }
+                                progress?.Report(new ExportProgressReport(
+                                    0.50f + 0.20f * ((float)matIdx / Math.Max(1, writtenVmatPaths.Count)),
+                                    $"[WARN] Material compilation failed or missing .vmat_c for '{matName}' (ok={matOk}, exists={File.Exists(expectedVmatC)}): {errSnippet}"));
+                                GD.PrintErr($"[CustomModelExporter] Material compile failed for '{vmatPath}': ok={matOk}, expected='{expectedVmatC}'\n{errSnippet}");
+                            }
+                        }
+                        if (failedVmats.Count > 0)
+                        {
+                            progress?.Report(new ExportProgressReport(
+                                0.71f,
+                                $"[WARN] {failedVmats.Count} custom material(s) failed to compile: {string.Join(", ", failedVmats)}"));
                         }
 
                         // 5b. Compile the patched .vmdl -> .vmdl_c
+                        ct.ThrowIfCancellationRequested();
                         progress?.Report(new ExportProgressReport(0.78f, $"[INFO] Compiling custom hero model '{Path.GetFileName(vmdlFullPath)}'..."));
-                        bool vmdlOk = RunResourceCompiler(compilerExe, vmdlFullPath, out string vmdlLog);
+                        bool vmdlOk = RunResourceCompiler(compilerExe, vmdlFullPath, out string vmdlLog, ct, timeoutMs: 300_000);
 
                         string expectedVmdlC = Path.Combine(gameAddonRoot, (vmdlRel + "_c").Replace('/', Path.DirectorySeparatorChar));
 
@@ -2443,9 +3118,11 @@ namespace DeadlockPlayground.Importer
                                 customRenderMeshes,
                                 materialFiles.Keys.ToList(),
                                 writtenSubfileNames,
-                                includeAnimGraph2Nodes: false);
+                                includeAnimGraph2Nodes: false,
+                                replacedBodyGroupRedirects: replacedBodyGroupRedirects.Count > 0 ? replacedBodyGroupRedirects : null,
+                                splitMeshSiblings: splitMeshSiblings.Count > 0 ? splitMeshSiblings : null);
                             File.WriteAllText(vmdlFullPath, fallbackVmdl, new UTF8Encoding(false));
-                            vmdlOk = RunResourceCompiler(compilerExe, vmdlFullPath, out vmdlLog);
+                            vmdlOk = RunResourceCompiler(compilerExe, vmdlFullPath, out vmdlLog, ct, timeoutMs: 300_000);
 
                             if (File.Exists(expectedVmdlC))
                             {
@@ -3536,7 +4213,8 @@ namespace DeadlockPlayground.Importer
             List<string> customMaterialNames,
             HashSet<string> availableSubfileNames,
             bool includeAnimGraph2Nodes = true,
-            Dictionary<string, string> replacedBodyGroupRedirects = null)
+            Dictionary<string, string> replacedBodyGroupRedirects = null,
+            Dictionary<string, List<string>> splitMeshSiblings = null)
         {
             string hero = string.IsNullOrEmpty(bundle.HeroCodename) ? "hero" : bundle.HeroCodename.ToLowerInvariant();
             var blocks = ParseRootNodeChildrenBlocks(decompiledVmdlText);
@@ -3919,15 +4597,27 @@ namespace DeadlockPlayground.Importer
                     {
                         string primaryBodyForBg = DetectPrimaryBodyGroupMeshName(decompiledVmdlText, hero);
                         var vanillaBgNames = ExtractBodyGroupMeshNames(decompiledVmdlText);
+                        var allSplitSiblingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        if (splitMeshSiblings != null)
+                        {
+                            foreach (var sibList in splitMeshSiblings.Values)
+                            {
+                                if (sibList == null) continue;
+                                foreach (string sName in sibList)
+                                    allSplitSiblingNames.Add(sName);
+                            }
+                        }
                         // Only inject always-visible auxiliary meshes (e.g. *_custom_accessories) into every
                         // primary-body BodyGroupChoice; custom meshes that directly replace a named vanilla
-                        // BodyGroup mesh (e.g. Venator's 'stake_only') already appear in their exact vanilla choices!
+                        // BodyGroup mesh (e.g. Venator's 'stake_only') already appear in their exact vanilla choices,
+                        // and split high-poly sibling chunks (*_part2..N) follow their parent mesh via splitMeshSiblings!
                         var auxBodyMeshes = customRenderMeshes
                             .Select(m => m.MeshName)
                             .Where(mn => !string.Equals(mn, primaryBodyForBg, StringComparison.OrdinalIgnoreCase) &&
-                                         !vanillaBgNames.Contains(mn))
+                                         !vanillaBgNames.Contains(mn) &&
+                                         !allSplitSiblingNames.Contains(mn))
                             .ToList();
-                        string patchedBg = PatchBodyGroupListBlock(blockText, validMeshNames, primaryBodyForBg, auxBodyMeshes, replacedBodyGroupRedirects);
+                        string patchedBg = PatchBodyGroupListBlock(blockText, validMeshNames, primaryBodyForBg, auxBodyMeshes, replacedBodyGroupRedirects, splitMeshSiblings);
                         outSb.AppendLine("\t\t\t" + patchedBg.TrimStart() + ",");
                         continue;
                     }
@@ -4141,7 +4831,8 @@ namespace DeadlockPlayground.Importer
             HashSet<string> validMeshNames,
             string primaryBodyMeshName = null,
             List<string> auxiliaryBodyMeshes = null,
-            Dictionary<string, string> replacedBodyGroupRedirects = null)
+            Dictionary<string, string> replacedBodyGroupRedirects = null,
+            Dictionary<string, List<string>> splitMeshSiblings = null)
         {
             return Regex.Replace(
                 bodyGroupBlock,
@@ -4165,6 +4856,14 @@ namespace DeadlockPlayground.Importer
                         {
                             if (keptSet.Add(mName))
                                 kept.Add($"\"{mName}\"");
+                            if (splitMeshSiblings != null && splitMeshSiblings.TryGetValue(mName, out var siblings))
+                            {
+                                foreach (string sib in siblings)
+                                {
+                                    if (!string.IsNullOrEmpty(sib) && validMeshNames.Contains(sib) && keptSet.Add(sib))
+                                        kept.Add($"\"{sib}\"");
+                                }
+                            }
                             if (!string.IsNullOrEmpty(primaryBodyMeshName) &&
                                 string.Equals(mName, primaryBodyMeshName, StringComparison.OrdinalIgnoreCase))
                             {
@@ -4179,6 +4878,14 @@ namespace DeadlockPlayground.Importer
                             if (!string.IsNullOrEmpty(aux) && validMeshNames.Contains(aux) && keptSet.Add(aux))
                             {
                                 kept.Add($"\"{aux}\"");
+                                if (splitMeshSiblings != null && splitMeshSiblings.TryGetValue(aux, out var auxSibs))
+                                {
+                                    foreach (string sib in auxSibs)
+                                    {
+                                        if (!string.IsNullOrEmpty(sib) && validMeshNames.Contains(sib) && keptSet.Add(sib))
+                                            kept.Add($"\"{sib}\"");
+                                    }
+                                }
                             }
                         }
                     }
@@ -7285,6 +7992,218 @@ namespace DeadlockPlayground.Importer
         /// .vmdl's _class = "Skeleton" block 1:1, and whose vertex positions/normals are transformed
         /// via the exact inverse of VRF's SourceToGltfRotation (-0.5, -0.5, -0.5, 0.5) & InchesToMeters (0.0254).
         /// </summary>
+        /// <summary>
+        /// Safe per-RenderMeshFile triangle/vertex caps so skinned meshes stay well below Source 2's
+        /// 524,288 GPU Animated Vertex Cache limit AND inside resourcecompiler.exe's fast linear compile zone
+        /// (avoiding O(N^2) hangs on million-triangle sculpts / Tripo3D models).
+        /// </summary>
+        public const int MaxTrianglesPerRenderMesh = 45_000;
+        public const int MaxVerticesPerRenderMesh = 135_000;
+
+        /// <summary>
+        /// Partitions a list of submeshes into one or more RenderMeshFile chunks such that each chunk
+        /// stays within <paramref name="maxTrisPerChunk"/> triangles and <paramref name="maxVertsPerChunk"/> vertices.
+        /// Normal game-ready models below the thresholds are returned untouched as a single chunk with zero copies.
+        /// </summary>
+        public static List<List<CustomModelExportBundle.SubmeshData>> PartitionSubmeshesForRenderMeshLimit(
+            List<CustomModelExportBundle.SubmeshData> submeshes,
+            out int totalTriangles,
+            out int totalVertices,
+            int maxTrisPerChunk = MaxTrianglesPerRenderMesh,
+            int maxVertsPerChunk = MaxVerticesPerRenderMesh)
+        {
+            totalTriangles = 0;
+            totalVertices = 0;
+            if (submeshes == null || submeshes.Count == 0)
+                return new List<List<CustomModelExportBundle.SubmeshData>> { new List<CustomModelExportBundle.SubmeshData>() };
+
+            foreach (var sub in submeshes)
+            {
+                if (sub?.Vertices == null || sub.Vertices.Length == 0 || sub.Indices == null || sub.Indices.Length < 3)
+                    continue;
+                totalTriangles += sub.Indices.Length / 3;
+                totalVertices += sub.Vertices.Length;
+            }
+
+            if (totalTriangles <= maxTrisPerChunk && totalVertices <= maxVertsPerChunk)
+            {
+                return new List<List<CustomModelExportBundle.SubmeshData>> { submeshes };
+            }
+
+            var chunks = new List<List<CustomModelExportBundle.SubmeshData>>();
+            var currentChunk = new List<CustomModelExportBundle.SubmeshData>();
+            int curTris = 0;
+            int curVerts = 0;
+
+            void FlushCurrentChunk()
+            {
+                if (currentChunk.Count > 0)
+                {
+                    chunks.Add(currentChunk);
+                    currentChunk = new List<CustomModelExportBundle.SubmeshData>();
+                    curTris = 0;
+                    curVerts = 0;
+                }
+            }
+
+            foreach (var sub in submeshes)
+            {
+                if (sub?.Vertices == null || sub.Vertices.Length == 0 || sub.Indices == null || sub.Indices.Length < 3)
+                    continue;
+
+                int subTris = sub.Indices.Length / 3;
+                int subVerts = sub.Vertices.Length;
+
+                if (subTris <= maxTrisPerChunk && subVerts <= maxVertsPerChunk)
+                {
+                    if (currentChunk.Count > 0 && (curTris + subTris > maxTrisPerChunk || curVerts + subVerts > maxVertsPerChunk))
+                        FlushCurrentChunk();
+
+                    currentChunk.Add(sub);
+                    curTris += subTris;
+                    curVerts += subVerts;
+                    continue;
+                }
+
+                // Submesh itself exceeds the per-RenderMeshFile ceiling: slice its triangles into compact chunks.
+                FlushCurrentChunk();
+                int triStep = Math.Max(1, Math.Min(maxTrisPerChunk, maxVertsPerChunk / 3));
+                int[] remap = new int[subVerts];
+                Array.Fill(remap, -1);
+                var usedOldVerts = new List<int>(Math.Min(subVerts, triStep * 3));
+
+                for (int tStart = 0; tStart < subTris; tStart += triStep)
+                {
+                    int tCount = Math.Min(triStep, subTris - tStart);
+                    var sliced = SliceSubmeshRange(sub, tStart, tCount, remap, usedOldVerts);
+                    if (sliced != null && sliced.Indices.Length >= 3)
+                    {
+                        chunks.Add(new List<CustomModelExportBundle.SubmeshData> { sliced });
+                    }
+                }
+            }
+
+            FlushCurrentChunk();
+            if (chunks.Count == 0)
+                chunks.Add(submeshes);
+
+            return chunks;
+        }
+
+        private static CustomModelExportBundle.SubmeshData SliceSubmeshRange(
+            CustomModelExportBundle.SubmeshData src,
+            int triStart,
+            int triCount,
+            int[] remap,
+            List<int> usedOldVerts)
+        {
+            int srcVCount = src.Vertices.Length;
+            int idxStart = triStart * 3;
+            int idxCount = triCount * 3;
+            var newIndices = new List<int>(idxCount);
+            usedOldVerts.Clear();
+
+            for (int t = 0; t < triCount; t++)
+            {
+                int baseIdx = idxStart + t * 3;
+                int i0 = src.Indices[baseIdx];
+                int i1 = src.Indices[baseIdx + 1];
+                int i2 = src.Indices[baseIdx + 2];
+                if (i0 < 0 || i0 >= srcVCount || i1 < 0 || i1 >= srcVCount || i2 < 0 || i2 >= srcVCount)
+                    continue;
+                if (i0 == i1 || i1 == i2 || i2 == i0)
+                    continue;
+
+                if (remap[i0] < 0) { remap[i0] = usedOldVerts.Count; usedOldVerts.Add(i0); }
+                if (remap[i1] < 0) { remap[i1] = usedOldVerts.Count; usedOldVerts.Add(i1); }
+                if (remap[i2] < 0) { remap[i2] = usedOldVerts.Count; usedOldVerts.Add(i2); }
+
+                newIndices.Add(remap[i0]);
+                newIndices.Add(remap[i1]);
+                newIndices.Add(remap[i2]);
+            }
+
+            int nv = usedOldVerts.Count;
+            if (nv == 0 || newIndices.Count < 3)
+            {
+                for (int k = 0; k < usedOldVerts.Count; k++) remap[usedOldVerts[k]] = -1;
+                return null;
+            }
+
+            var newVerts = new Vector3[nv];
+            var newNorms = new Vector3[nv];
+            var newUvs = new Vector2[nv];
+            bool hasNorms = src.Normals != null && src.Normals.Length >= srcVCount;
+            bool hasUvs = src.UVs != null && src.UVs.Length >= srcVCount;
+            bool hasVc = src.VertexColors != null && src.VertexColors.Length >= srcVCount;
+            bool hasSkin = src.BoneIndices != null && src.BoneWeights != null && src.BoneIndices.Length >= srcVCount * 4 && src.BoneWeights.Length >= srcVCount * 4;
+            bool hasCloth = src.ClothEnableWeights != null && src.ClothEnableWeights.Length >= srcVCount;
+
+            Color[] newVc = hasVc ? new Color[nv] : null;
+            int[] newBoneIndices = hasSkin ? new int[nv * 4] : Array.Empty<int>();
+            float[] newBoneWeights = hasSkin ? new float[nv * 4] : Array.Empty<float>();
+            float[] newCloth = hasCloth ? new float[nv] : null;
+
+            for (int k = 0; k < nv; k++)
+            {
+                int oldIdx = usedOldVerts[k];
+                newVerts[k] = src.Vertices[oldIdx];
+                newNorms[k] = hasNorms ? src.Normals[oldIdx] : Vector3.Up;
+                newUvs[k] = hasUvs ? src.UVs[oldIdx] : Vector2.Zero;
+                if (hasVc) newVc[k] = src.VertexColors[oldIdx];
+                if (hasCloth) newCloth[k] = src.ClothEnableWeights[oldIdx];
+                if (hasSkin)
+                {
+                    int srcOff = oldIdx * 4;
+                    int dstOff = k * 4;
+                    newBoneIndices[dstOff] = src.BoneIndices[srcOff];
+                    newBoneIndices[dstOff + 1] = src.BoneIndices[srcOff + 1];
+                    newBoneIndices[dstOff + 2] = src.BoneIndices[srcOff + 2];
+                    newBoneIndices[dstOff + 3] = src.BoneIndices[srcOff + 3];
+                    newBoneWeights[dstOff] = src.BoneWeights[srcOff];
+                    newBoneWeights[dstOff + 1] = src.BoneWeights[srcOff + 1];
+                    newBoneWeights[dstOff + 2] = src.BoneWeights[srcOff + 2];
+                    newBoneWeights[dstOff + 3] = src.BoneWeights[srcOff + 3];
+                }
+                remap[oldIdx] = -1;
+            }
+
+            var slice = new CustomModelExportBundle.SubmeshData
+            {
+                SubmeshName = src.SubmeshName,
+                OriginalHeroReplacementName = src.OriginalHeroReplacementName,
+                MaterialName = src.MaterialName,
+                Vertices = newVerts,
+                Normals = newNorms,
+                UVs = newUvs,
+                VertexColors = newVc,
+                Indices = newIndices.ToArray(),
+                BoneIndices = newBoneIndices,
+                BoneWeights = newBoneWeights,
+                ClothEnableWeights = newCloth,
+                AlbedoPngBytes = src.AlbedoPngBytes,
+                NormalPngBytes = src.NormalPngBytes,
+                RoughnessPngBytes = src.RoughnessPngBytes,
+                MetalnessPngBytes = src.MetalnessPngBytes,
+                AmbientOcclusionPngBytes = src.AmbientOcclusionPngBytes,
+                ShadowPngBytes = src.ShadowPngBytes,
+                SelfIllumPngBytes = src.SelfIllumPngBytes,
+                TintMaskPngBytes = src.TintMaskPngBytes,
+                AlbedoTint = src.AlbedoTint,
+                RoughnessScalar = src.RoughnessScalar,
+                MetallicScalar = src.MetallicScalar,
+                IsOutlineShell = src.IsOutlineShell,
+                IsTranslucent = src.IsTranslucent,
+                IsAlphaTest = src.IsAlphaTest,
+                IsDoubleSided = src.IsDoubleSided,
+                IsUnlit = src.IsUnlit,
+                PreserveVanillaVmatPath = src.PreserveVanillaVmatPath
+            };
+            if (src.ReplacedVanillaMeshTargets != null && src.ReplacedVanillaMeshTargets.Count > 0)
+                slice.ReplacedVanillaMeshTargets.AddRange(src.ReplacedVanillaMeshTargets);
+            return slice;
+        }
+
         public static void WriteSourceSpaceSmd(
             string outputSmdPath,
             CustomModelExportBundle bundle,
@@ -7326,12 +8245,20 @@ namespace DeadlockPlayground.Importer
                 godotBoneToSmdBone[b] = resolved >= 0 ? resolved : pelvisSmdIdx;
             }
 
-            var sb = new StringBuilder(1024 * 1024);
-            var ic = CultureInfo.InvariantCulture;
-            AppendSmdHeaderAndSkeleton(sb, smdBones);
+            string outDir = Path.GetDirectoryName(outputSmdPath);
+            if (!string.IsNullOrEmpty(outDir)) Directory.CreateDirectory(outDir);
 
-            sb.AppendLine("triangles");
-            var mergedSmdWeights = new Dictionary<int, float>(4);
+            var headerSb = new StringBuilder(8192);
+            AppendSmdHeaderAndSkeleton(headerSb, smdBones);
+
+            var ic = CultureInfo.InvariantCulture;
+            Span<int> linkBones = stackalloc int[4];
+            Span<float> linkWeights = stackalloc float[4];
+            Span<int> triVerts = stackalloc int[3];
+
+            using var sw = new StreamWriter(outputSmdPath, false, new UTF8Encoding(false), 1 << 16);
+            sw.Write(headerSb.ToString());
+            sw.WriteLine("triangles");
 
             foreach (var sub in submeshesToWrite)
             {
@@ -7340,6 +8267,7 @@ namespace DeadlockPlayground.Importer
 
                 string matName = SanitizeMaterialName(sub.MaterialName);
                 int vCount = sub.Vertices.Length;
+                bool hasSkin = sub.BoneIndices != null && sub.BoneWeights != null;
 
                 for (int t = 0; t + 2 < sub.Indices.Length; t += 3)
                 {
@@ -7355,9 +8283,11 @@ namespace DeadlockPlayground.Importer
                     // whereas Source 2 .smd expects right-handed CCW winding (i0, i2, i1).
                     // Never flip per-triangle based on faceCross.Dot(avgNorm), which corrupts custom bent anime
                     // normals on faces/bangs and flips inverted-hull outline shells outward!
-                    int[] triVerts = new[] { i0, i2, i1 };
+                    triVerts[0] = i0;
+                    triVerts[1] = i2;
+                    triVerts[2] = i1;
 
-                    sb.AppendLine(matName);
+                    sw.WriteLine(matName);
 
                     for (int corner = 0; corner < 3; corner++)
                     {
@@ -7369,52 +8299,93 @@ namespace DeadlockPlayground.Importer
                         float u = uv.X;
                         float v = 1.0f - uv.Y; // Flip V from glTF top-left to Source 2 bottom-left SMD convention
 
-                        mergedSmdWeights.Clear();
-                        if (sub.BoneIndices != null && sub.BoneWeights != null && sub.BoneIndices.Length >= (vi + 1) * 4)
+                        int linkCount = 0;
+                        if (hasSkin && sub.BoneIndices.Length >= (vi + 1) * 4 && sub.BoneWeights.Length >= (vi + 1) * 4)
                         {
+                            int baseOff = vi * 4;
                             for (int k = 0; k < 4; k++)
                             {
-                                float w = sub.BoneWeights[vi * 4 + k];
+                                float w = sub.BoneWeights[baseOff + k];
                                 if (w <= 0.0001f) continue;
-                                int gBone = sub.BoneIndices[vi * 4 + k];
+                                int gBone = sub.BoneIndices[baseOff + k];
                                 int smdBone = (gBone >= 0 && gBone < godotBoneToSmdBone.Length)
                                     ? godotBoneToSmdBone[gBone]
                                     : pelvisSmdIdx;
-                                mergedSmdWeights[smdBone] = mergedSmdWeights.GetValueOrDefault(smdBone, 0f) + w;
+                                int existing = -1;
+                                for (int m = 0; m < linkCount; m++)
+                                {
+                                    if (linkBones[m] == smdBone) { existing = m; break; }
+                                }
+                                if (existing >= 0)
+                                {
+                                    linkWeights[existing] += w;
+                                }
+                                else if (linkCount < 4)
+                                {
+                                    linkBones[linkCount] = smdBone;
+                                    linkWeights[linkCount] = w;
+                                    linkCount++;
+                                }
                             }
                         }
 
-                        if (mergedSmdWeights.Count == 0)
+                        if (linkCount == 0)
                         {
-                            mergedSmdWeights[pelvisSmdIdx] = 1.0f;
+                            linkBones[0] = pelvisSmdIdx;
+                            linkWeights[0] = 1.0f;
+                            linkCount = 1;
+                        }
+                        else if (linkCount > 1)
+                        {
+                            // Insertion sort descending by weight (at most 4 elements)
+                            for (int a = 1; a < linkCount; a++)
+                            {
+                                int kb = linkBones[a];
+                                float kw = linkWeights[a];
+                                int j = a - 1;
+                                while (j >= 0 && linkWeights[j] < kw)
+                                {
+                                    linkBones[j + 1] = linkBones[j];
+                                    linkWeights[j + 1] = linkWeights[j];
+                                    j--;
+                                }
+                                linkBones[j + 1] = kb;
+                                linkWeights[j + 1] = kw;
+                            }
                         }
 
-                        var links = mergedSmdWeights.OrderByDescending(kv => kv.Value).Take(4).ToList();
                         float wSum = 0f;
-                        for (int l = 0; l < links.Count; l++) wSum += links[l].Value;
+                        for (int l = 0; l < linkCount; l++) wSum += linkWeights[l];
                         if (wSum <= 0.0001f) wSum = 1.0f;
 
-                        int parentBone = links[0].Key;
-                        sb.Append(string.Format(ic,
-                            "{0} {1:F6} {2:F6} {3:F6} {4:F6} {5:F6} {6:F6} {7:F6} {8:F6} {9}",
-                            parentBone, p.X, p.Y, p.Z, n.X, n.Y, n.Z, u, v, links.Count));
+                        int parentBone = linkBones[0];
+                        sw.Write(parentBone.ToString(ic));
+                        sw.Write(' '); sw.Write(p.X.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(p.Y.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(p.Z.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(n.X.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(n.Y.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(n.Z.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(u.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(v.ToString("F6", ic));
+                        sw.Write(' '); sw.Write(linkCount.ToString(ic));
 
                         float assigned = 0f;
-                        for (int l = 0; l < links.Count; l++)
+                        for (int l = 0; l < linkCount; l++)
                         {
-                            float nw = (l == links.Count - 1)
+                            float nw = (l == linkCount - 1)
                                 ? Math.Max(0f, 1.0f - assigned)
-                                : (links[l].Value / wSum);
+                                : (linkWeights[l] / wSum);
                             assigned += nw;
-                            sb.Append(string.Format(ic, " {0} {1:F6}", links[l].Key, nw));
+                            sw.Write(' '); sw.Write(linkBones[l].ToString(ic));
+                            sw.Write(' '); sw.Write(nw.ToString("F6", ic));
                         }
-                        sb.AppendLine();
+                        sw.WriteLine();
                     }
                 }
             }
 
-            sb.AppendLine("end");
-            File.WriteAllText(outputSmdPath, sb.ToString(), new UTF8Encoding(false));
+            sw.WriteLine("end");
         }
 
         /// <summary>
@@ -7819,19 +8790,34 @@ namespace DeadlockPlayground.Importer
             string defaultNprTransRel = $"{materialsFolderRel}/{defaultNprTransFile}";
             File.WriteAllBytes(Path.Combine(contentMatDir, defaultNprTransFile), CreateSolidColorPngBytes(64, 64, new Color(0.42f, 0.42f, 0.46f, 1.0f)));
 
+            // Content-hash deduplication: materials sharing identical textures reference one .png -> one .vtex_c.
+            var pngHashToRelPath = new Dictionary<string, string>(StringComparer.Ordinal);
+            string WriteDeduplicatedPng(byte[] bytes, string candidateFileName)
+            {
+                string hash = ComputeFastHash(bytes);
+                if (!string.IsNullOrEmpty(hash) && pngHashToRelPath.TryGetValue(hash, out string existingRel))
+                {
+                    return existingRel;
+                }
+                File.WriteAllBytes(Path.Combine(contentMatDir, candidateFileName), bytes);
+                string rel = $"{materialsFolderRel}/{candidateFileName}";
+                if (!string.IsNullOrEmpty(hash))
+                {
+                    pngHashToRelPath[hash] = rel;
+                }
+                return rel;
+            }
+
             foreach (var sub in bundle.Submeshes)
             {
                 string matName = SanitizeMaterialName(sub.MaterialName);
                 if (matMap.ContainsKey(matName)) continue;
 
-                string colorPngFile = $"{matName}_color.png";
-                string colorPngFull = Path.Combine(contentMatDir, colorPngFile);
-                string colorPngRel = $"{materialsFolderRel}/{colorPngFile}";
-
                 byte[] albedoBytes = sub.AlbedoPngBytes != null && sub.AlbedoPngBytes.Length > 0
                     ? sub.AlbedoPngBytes
                     : CreateSolidColorPngBytes(64, 64, sub.AlbedoTint);
-                File.WriteAllBytes(colorPngFull, albedoBytes);
+                albedoBytes = EnsurePngBytesPowerOfTwo(albedoBytes, bundle.MaxTextureResolution);
+                string colorPngRel = WriteDeduplicatedPng(albedoBytes, $"{matName}_color.png");
 
                 // Source 2's pbr.vfx material compiler reads the RED channel (.r) of TextureTranslucency
                 // (not the .a alpha channel!) when packing g_tColor.a into the compiled .vtex_c.
@@ -7840,52 +8826,39 @@ namespace DeadlockPlayground.Importer
                 string transMaskPngRel = colorPngRel;
                 if (sub.IsTranslucent || sub.IsAlphaTest)
                 {
-                    string transPngFile = $"{matName}_trans.png";
-                    string transPngFull = Path.Combine(contentMatDir, transPngFile);
                     byte[] transBytes = ExtractAlphaChannelAsGrayscalePngBytes(albedoBytes, sub.AlbedoTint.A);
-                    File.WriteAllBytes(transPngFull, transBytes);
-                    transMaskPngRel = $"{materialsFolderRel}/{transPngFile}";
+                    transMaskPngRel = WriteDeduplicatedPng(transBytes, $"{matName}_trans.png");
                 }
 
                 string normalPngRel = defaultNormalRel;
                 if (sub.NormalPngBytes != null && sub.NormalPngBytes.Length > 0)
                 {
-                    string normalPngFile = $"{matName}_normal.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, normalPngFile), sub.NormalPngBytes);
-                    normalPngRel = $"{materialsFolderRel}/{normalPngFile}";
+                    normalPngRel = WriteDeduplicatedPng(sub.NormalPngBytes, $"{matName}_normal.png");
                 }
 
                 string roughValueOrPath = defaultRoughRel;
                 if (sub.RoughnessPngBytes != null && sub.RoughnessPngBytes.Length > 0)
                 {
-                    string roughPngFile = $"{matName}_rough.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, roughPngFile), sub.RoughnessPngBytes);
-                    roughValueOrPath = $"{materialsFolderRel}/{roughPngFile}";
+                    roughValueOrPath = WriteDeduplicatedPng(sub.RoughnessPngBytes, $"{matName}_rough.png");
                 }
 
                 string metalTexturePngRel = null;
                 if (sub.MetalnessPngBytes != null && sub.MetalnessPngBytes.Length > 0)
                 {
-                    string metalPngFile = $"{matName}_metal.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, metalPngFile), sub.MetalnessPngBytes);
-                    metalTexturePngRel = $"{materialsFolderRel}/{metalPngFile}";
+                    metalTexturePngRel = WriteDeduplicatedPng(sub.MetalnessPngBytes, $"{matName}_metal.png");
                 }
 
                 string aoValueOrPath = defaultWhiteAoRel;
                 if (sub.AmbientOcclusionPngBytes != null && sub.AmbientOcclusionPngBytes.Length > 0)
                 {
-                    string aoPngFile = $"{matName}_ao.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, aoPngFile), sub.AmbientOcclusionPngBytes);
-                    aoValueOrPath = $"{materialsFolderRel}/{aoPngFile}";
+                    aoValueOrPath = WriteDeduplicatedPng(sub.AmbientOcclusionPngBytes, $"{matName}_ao.png");
                 }
 
                 bool hasCustomSelfIllum = sub.SelfIllumPngBytes != null && sub.SelfIllumPngBytes.Length > 0;
                 string selfIllumValueOrPath = defaultBlackMaskRel;
                 if (hasCustomSelfIllum)
                 {
-                    string selfIllumPngFile = $"{matName}_selfillum.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, selfIllumPngFile), sub.SelfIllumPngBytes);
-                    selfIllumValueOrPath = $"{materialsFolderRel}/{selfIllumPngFile}";
+                    selfIllumValueOrPath = WriteDeduplicatedPng(sub.SelfIllumPngBytes, $"{matName}_selfillum.png");
                 }
 
                 // Unlit / outline-shell materials require uniform self-illumination so map shadows do not crush flat-shaded anime or ink colors.
@@ -7898,17 +8871,13 @@ namespace DeadlockPlayground.Importer
                 string tintMaskValueOrPath = defaultBlackMaskRel;
                 if (hasCustomTintMask)
                 {
-                    string tintPngFile = $"{matName}_tintmask.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, tintPngFile), sub.TintMaskPngBytes);
-                    tintMaskValueOrPath = $"{materialsFolderRel}/{tintPngFile}";
+                    tintMaskValueOrPath = WriteDeduplicatedPng(sub.TintMaskPngBytes, $"{matName}_tintmask.png");
                 }
 
                 string shadowValueOrPath = defaultNprTransRel;
                 if (sub.ShadowPngBytes != null && sub.ShadowPngBytes.Length > 0)
                 {
-                    string shadowPngFile = $"{matName}_shadow.png";
-                    File.WriteAllBytes(Path.Combine(contentMatDir, shadowPngFile), sub.ShadowPngBytes);
-                    shadowValueOrPath = $"{materialsFolderRel}/{shadowPngFile}";
+                    shadowValueOrPath = WriteDeduplicatedPng(sub.ShadowPngBytes, $"{matName}_shadow.png");
                 }
 
                 string vmatFull = Path.Combine(contentMatDir, $"{matName}.vmat");
@@ -7938,6 +8907,26 @@ namespace DeadlockPlayground.Importer
             }
 
             return matMap;
+        }
+
+        private static byte[] EnsurePngBytesPowerOfTwo(byte[] pngBytes, int maxResolution = 4096)
+        {
+            if (pngBytes == null || pngBytes.Length < 24) return pngBytes;
+            // Fast IHDR check: PNG signature (8 bytes) + length (4) + "IHDR" (4) + width BE32 (4) + height BE32 (4)
+            if (pngBytes[0] == 0x89 && pngBytes[1] == 0x50 && pngBytes[2] == 0x4E && pngBytes[3] == 0x47)
+            {
+                int w = (pngBytes[16] << 24) | (pngBytes[17] << 16) | (pngBytes[18] << 8) | pngBytes[19];
+                int h = (pngBytes[20] << 24) | (pngBytes[21] << 16) | (pngBytes[22] << 8) | pngBytes[23];
+                int maxCap = Math.Clamp(maxResolution, 64, 4096);
+                bool isPotW = w >= 4 && w <= maxCap && (w & (w - 1)) == 0;
+                bool isPotH = h >= 4 && h <= maxCap && (h & (h - 1)) == 0;
+                if (isPotW && isPotH) return pngBytes;
+            }
+            using var img = new Image();
+            if (img.LoadPngFromBuffer(pngBytes) != Error.Ok || img.IsEmpty()) return pngBytes;
+            if (img.IsCompressed()) img.Decompress();
+            EnsurePowerOfTwoResolution(img, maxResolution);
+            return img.SavePngToBuffer();
         }
 
         private static byte[] ExtractAlphaChannelAsGrayscalePngBytes(byte[] rgbaPngBytes, float tintAlpha = 1.0f)
@@ -8014,7 +9003,12 @@ namespace DeadlockPlayground.Importer
             sb.AppendLine("\t//---- Rendering & NPR Lighting ----");
             sb.AppendLine("\tF_USE_NPR_LIGHTING 1");
             sb.AppendLine("\tF_USE_STATUS_EFFECTS_PROXY 1");
-            sb.AppendLine("\tF_WRITE_DEPTH_BEFORE_ALPHA_BLENDING 1");
+            if (!isTranslucent)
+            {
+                // Never write depth before alpha blending on F_TRANSLUCENT materials: transparent pixels on
+                // layered facial decals (eyebrows/eyelashes/irises) would punch depth holes through the face behind them.
+                sb.AppendLine("\tF_WRITE_DEPTH_BEFORE_ALPHA_BLENDING 1");
+            }
             if (isOutlineShell)
             {
                 sb.AppendLine("\tF_DISABLE_NPR_OUTLINE 1");
@@ -8714,7 +9708,7 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
                 progress?.Report(new ExportProgressReport(0.86f + 0.03f * ((float)pIdx / pieceModels.Count),
                     $"[INFO] Compiling auto-shatter piece ({pIdx + 1}/{pieceModels.Count}): {pieceBase}.vmdl ({pieceRes.Triangles.Count} tris)..."));
 
-                if (RunResourceCompiler(compilerExe, pieceVmdlFull, out _))
+                if (RunResourceCompiler(compilerExe, pieceVmdlFull, out _, ct, timeoutMs: 120_000))
                 {
                     string compiledPieceC = Path.Combine(gameAddonRoot, (pieceVmdlRel + "_c").Replace('/', Path.DirectorySeparatorChar));
                     if (File.Exists(compiledPieceC))
@@ -8771,11 +9765,17 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
             return Vector3.Zero;
         }
 
-        private static bool RunResourceCompiler(string compilerExe, string inputFilePath, out string logOutput)
+        private static bool RunResourceCompiler(
+            string compilerExe,
+            string inputFilePath,
+            out string logOutput,
+            CancellationToken ct = default,
+            int timeoutMs = 300_000)
         {
             logOutput = "";
             try
             {
+                ct.ThrowIfCancellationRequested();
                 var psi = new ProcessStartInfo
                 {
                     FileName = compilerExe,
@@ -8792,15 +9792,63 @@ $@"<!-- kv3 encoding:text:version{{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d}} format
                     GD.Print($"[CustomModelExporter] {healthDiag}");
                 }
 
-                using var proc = Process.Start(psi);
-                if (proc == null) return false;
+                var outSb = new StringBuilder();
+                var errSb = new StringBuilder();
+                object logLock = new object();
 
-                string stdout = proc.StandardOutput.ReadToEnd();
-                string stderr = proc.StandardError.ReadToEnd();
-                proc.WaitForExit(120_000);
+                using var proc = new Process { StartInfo = psi };
+                proc.OutputDataReceived += (_, e) =>
+                {
+                    if (e.Data == null) return;
+                    lock (logLock) outSb.AppendLine(e.Data);
+                };
+                proc.ErrorDataReceived += (_, e) =>
+                {
+                    if (e.Data == null) return;
+                    lock (logLock) errSb.AppendLine(e.Data);
+                };
 
-                logOutput = stdout + "\n" + stderr;
+                if (!proc.Start()) return false;
+                proc.BeginOutputReadLine();
+                proc.BeginErrorReadLine();
+
+                bool exited;
+                using (ct.Register(() =>
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                }))
+                {
+                    exited = proc.WaitForExit(timeoutMs);
+                    if (exited)
+                    {
+                        // Flush async stdout/stderr callbacks before reading StringBuilders
+                        proc.WaitForExit();
+                    }
+                }
+
+                if (ct.IsCancellationRequested)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    throw new OperationCanceledException(ct);
+                }
+
+                if (!exited)
+                {
+                    try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+                    lock (logLock)
+                    {
+                        errSb.AppendLine($"resourcecompiler.exe timed out after {timeoutMs / 1000}s compiling '{Path.GetFileName(inputFilePath)}'.");
+                    }
+                    logOutput = outSb + "\n" + errSb;
+                    return false;
+                }
+
+                logOutput = outSb + "\n" + errSb;
                 return proc.ExitCode == 0;
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {

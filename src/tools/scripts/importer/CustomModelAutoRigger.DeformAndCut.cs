@@ -2031,11 +2031,37 @@ namespace DeadlockPlayground.Importer
             out Vector3[] outNorms,
             bool useExplicitSkeleton = false)
         {
+            EvaluateMeshSurfaceInTargetSpace(
+                mi, sourceRoot, prefixTransform, fallbackSkeleton,
+                rawVerts, rawNorms, rawBones, rawWeights,
+                out outVerts, out outNorms, out _, useExplicitSkeleton);
+        }
+
+        /// <summary>
+        /// Evaluates rest-pose vertices and normals into root/hero space and reports whether the
+        /// effective baked transform has negative handedness (<c>Determinant() &lt; 0</c>), requiring
+        /// triangle winding reversal when placed on an identity-transform mesh.
+        /// </summary>
+        public static void EvaluateMeshSurfaceInTargetSpace(
+            MeshInstance3D mi,
+            Node3D sourceRoot,
+            Transform3D prefixTransform,
+            Skeleton3D fallbackSkeleton,
+            Vector3[] rawVerts,
+            Vector3[] rawNorms,
+            int[] rawBones,
+            float[] rawWeights,
+            out Vector3[] outVerts,
+            out Vector3[] outNorms,
+            out bool flipWinding,
+            bool useExplicitSkeleton = false)
+        {
             int vCount = rawVerts.Length;
             outVerts = new Vector3[vCount];
             outNorms = new Vector3[vCount];
 
             Transform3D fallbackXform = ComputeImportedMeshToHeroTransform(mi, sourceRoot, prefixTransform);
+            flipWinding = fallbackXform.Basis.Determinant() < 0f;
 
             Skeleton3D skel = null;
             if (useExplicitSkeleton && fallbackSkeleton != null)
@@ -2077,6 +2103,7 @@ namespace DeadlockPlayground.Importer
             int skelBoneCount = skel.GetBoneCount();
             var bindToHero = new Transform3D[bindCount];
             var bindNormToHero = new Basis[bindCount];
+            var bindWeightTotals = new float[bindCount];
             for (int bi = 0; bi < bindCount; bi++)
             {
                 int boneIdx = ResolveSkinBindBone(mi.Skin, bi, skel);
@@ -2086,6 +2113,45 @@ namespace DeadlockPlayground.Importer
                 bindNormToHero[bi] = MathF.Abs(bt.Basis.Determinant()) > 1e-8f
                     ? bt.Basis.Inverse().Transposed()
                     : bt.Basis;
+            }
+
+            int primaryBindIdx = -1;
+            float negWeightSum = 0f;
+            float posWeightSum = 0f;
+            for (int v = 0; v < vCount; v++)
+            {
+                int baseOff = v * stride;
+                for (int k = 0; k < stride; k++)
+                {
+                    float w = rawWeights[baseOff + k];
+                    if (w <= 0.0001f) continue;
+                    int bi = rawBones[baseOff + k];
+                    if (bi < 0 || bi >= bindCount) continue;
+                    bindWeightTotals[bi] += w;
+                    if (bindToHero[bi].Basis.Determinant() < 0f) negWeightSum += w;
+                    else posWeightSum += w;
+                }
+            }
+            float maxBindW = 0f;
+            for (int bi = 0; bi < bindCount; bi++)
+            {
+                if (bindWeightTotals[bi] > maxBindW)
+                {
+                    maxBindW = bindWeightTotals[bi];
+                    primaryBindIdx = bi;
+                }
+            }
+            if (negWeightSum + posWeightSum > 1e-4f)
+            {
+                flipWinding = negWeightSum > posWeightSum;
+            }
+            else if (primaryBindIdx >= 0)
+            {
+                flipWinding = bindToHero[primaryBindIdx].Basis.Determinant() < 0f;
+            }
+            else
+            {
+                flipWinding = skelToHero.Basis.Determinant() < 0f;
             }
 
             Vector3[] vertsOut = outVerts;
@@ -2131,6 +2197,65 @@ namespace DeadlockPlayground.Importer
                 System.Threading.Tasks.Parallel.For(0, vCount, evalVertex);
             else
                 for (int v = 0; v < vCount; v++) evalVertex(v);
+        }
+
+        /// <summary>
+        /// Reverses triangle winding order when a mesh baked from a negative-determinant transform
+        /// is placed on an identity-transform <see cref="MeshInstance3D"/>.
+        /// For indexed meshes, returns a copy of <paramref name="rawIndices"/> with indices <c>t+1</c> and <c>t+2</c> swapped.
+        /// For non-indexed meshes, swaps vertex slots <c>t+1</c> and <c>t+2</c> in-place across the supplied parallel arrays.
+        /// </summary>
+        public static int[] ReverseTriangleWindingIfNeeded(
+            int[] rawIndices,
+            int vCount,
+            Vector3[] verts,
+            Vector3[] norms,
+            Vector2[] uvs,
+            int[] bones,
+            float[] weights,
+            bool flipWinding)
+        {
+            if (!flipWinding) return rawIndices;
+
+            if (rawIndices != null && rawIndices.Length >= 3)
+            {
+                int[] flipped = (int[])rawIndices.Clone();
+                for (int t = 0; t + 2 < flipped.Length; t += 3)
+                {
+                    int tmp = flipped[t + 1];
+                    flipped[t + 1] = flipped[t + 2];
+                    flipped[t + 2] = tmp;
+                }
+                return flipped;
+            }
+
+            if (vCount >= 3)
+            {
+                int bStride = (bones != null && bones.Length >= vCount * 4) ? bones.Length / vCount : 0;
+                int wStride = (weights != null && weights.Length >= vCount * 4) ? weights.Length / vCount : 0;
+                for (int t = 0; t + 2 < vCount; t += 3)
+                {
+                    int a = t + 1;
+                    int b = t + 2;
+                    if (verts != null && verts.Length == vCount)
+                        (verts[a], verts[b]) = (verts[b], verts[a]);
+                    if (norms != null && norms.Length == vCount)
+                        (norms[a], norms[b]) = (norms[b], norms[a]);
+                    if (uvs != null && uvs.Length == vCount)
+                        (uvs[a], uvs[b]) = (uvs[b], uvs[a]);
+                    if (bStride > 0 && bones.Length >= (b + 1) * bStride)
+                    {
+                        for (int k = 0; k < bStride; k++)
+                            (bones[a * bStride + k], bones[b * bStride + k]) = (bones[b * bStride + k], bones[a * bStride + k]);
+                    }
+                    if (wStride > 0 && weights.Length >= (b + 1) * wStride)
+                    {
+                        for (int k = 0; k < wStride; k++)
+                            (weights[a * wStride + k], weights[b * wStride + k]) = (weights[b * wStride + k], weights[a * wStride + k]);
+                    }
+                }
+            }
+            return rawIndices;
         }
 
         /// <summary>

@@ -409,6 +409,94 @@ public partial class SkinLayerManager : Node
         ChannelSetUpdated?.Invoke(chSet);
     }
 
+    public void SetAlphaModeOverride(MaterialAlphaMode mode, string baseMatKey = null)
+    {
+        baseMatKey ??= ActiveBaseMaterialKey;
+        var chSet = string.IsNullOrEmpty(baseMatKey)
+            ? GetActiveChannelSet()
+            : GetChannelSetForMesh(_targetMesh, baseMatKey) ?? GetActiveChannelSet();
+        if (chSet == null) return;
+
+        chSet.AlphaModeOverride = mode;
+        ApplyAlphaModeOverrideToMaterials(chSet, baseMatKey);
+        ChannelSetUpdated?.Invoke(chSet);
+    }
+
+    private void ApplyAlphaModeOverrideToMaterials(MaterialChannelSet chSet, string baseMatKey)
+    {
+        if (chSet == null || MeshHierarchy == null) return;
+
+        foreach (var sub in MeshHierarchy.Submeshes)
+        {
+            if (sub?.Mesh == null || !GodotObject.IsInstanceValid(sub.Mesh)) continue;
+            string subKey = GetMaterialKey(sub.Mesh, sub.SurfaceIndex);
+            if (!string.IsNullOrEmpty(baseMatKey) &&
+                !AreMaterialKeysEquivalent(subKey, baseMatKey) &&
+                !AreMaterialKeysEquivalent(sub.OriginalVmatPath, baseMatKey))
+            {
+                continue;
+            }
+
+            void ApplyToStd(Material mat)
+            {
+                if (mat is not StandardMaterial3D stdMat) return;
+
+                BaseMaterial3D.TransparencyEnum targetTransp;
+                BaseMaterial3D.DepthDrawModeEnum targetDepth = BaseMaterial3D.DepthDrawModeEnum.OpaqueOnly;
+                float targetScissor = stdMat.HasMeta("SourceAlphaScissorThreshold")
+                    ? Math.Clamp(stdMat.GetMeta("SourceAlphaScissorThreshold").AsSingle(), 0.05f, 0.95f)
+                    : Math.Clamp(chSet.SourceAlphaCutoff, 0.05f, 0.95f);
+
+                switch (chSet.AlphaModeOverride)
+                {
+                    case MaterialAlphaMode.Opaque:
+                        targetTransp = BaseMaterial3D.TransparencyEnum.Disabled;
+                        targetDepth = BaseMaterial3D.DepthDrawModeEnum.OpaqueOnly;
+                        break;
+                    case MaterialAlphaMode.AlphaTest:
+                        targetTransp = BaseMaterial3D.TransparencyEnum.AlphaScissor;
+                        targetDepth = BaseMaterial3D.DepthDrawModeEnum.OpaqueOnly;
+                        break;
+                    case MaterialAlphaMode.Translucent:
+                        targetTransp = BaseMaterial3D.TransparencyEnum.Alpha;
+                        targetDepth = BaseMaterial3D.DepthDrawModeEnum.Disabled;
+                        break;
+                    default:
+                        targetTransp = stdMat.HasMeta("SourceTransparencyMode")
+                            ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
+                            : (chSet.IsSourceTranslucent
+                                ? BaseMaterial3D.TransparencyEnum.Alpha
+                                : (chSet.IsSourceAlphaTest
+                                    ? BaseMaterial3D.TransparencyEnum.AlphaScissor
+                                    : BaseMaterial3D.TransparencyEnum.Disabled));
+                        targetDepth = targetTransp == BaseMaterial3D.TransparencyEnum.Alpha
+                            ? BaseMaterial3D.DepthDrawModeEnum.Disabled
+                            : BaseMaterial3D.DepthDrawModeEnum.OpaqueOnly;
+                        break;
+                }
+
+                // If Pass 1 is currently hidden by SyncPass1MaterialBaseOverride, update Orig* meta instead
+                // so it restores cleanly to the newly chosen mode when Pass 1 re-emerges.
+                if (stdMat.HasMeta("OrigTransparency"))
+                {
+                    stdMat.SetMeta("OrigTransparency", (int)targetTransp);
+                    stdMat.SetMeta("OrigAlphaScissorThreshold", targetScissor);
+                }
+                else
+                {
+                    stdMat.Transparency = targetTransp;
+                    stdMat.DepthDrawMode = targetDepth;
+                    if (targetTransp == BaseMaterial3D.TransparencyEnum.AlphaScissor)
+                        stdMat.AlphaScissorThreshold = targetScissor;
+                }
+            }
+
+            ApplyToStd(sub.OriginalMaterial);
+            ApplyToStd(sub.Mesh.GetSurfaceOverrideMaterial(sub.SurfaceIndex));
+            ApplyToStd(sub.Mesh.Mesh?.SurfaceGetMaterial(sub.SurfaceIndex));
+        }
+    }
+
     public void SetSoloChannelPreview(bool solo)
     {
         var chSet = GetActiveChannelSet();

@@ -3335,9 +3335,17 @@ namespace DeadlockPlayground.Painter
                     {
                         if (!stdMat.HasMeta("OrigTransparency"))
                         {
-                            stdMat.SetMeta("OrigTransparency", (int)stdMat.Transparency);
-                            stdMat.SetMeta("OrigAlphaScissorThreshold", stdMat.AlphaScissorThreshold);
-                            stdMat.SetMeta("OrigAlbedoAlpha", stdMat.AlbedoColor.A);
+                            // Guard against double-hiding clobbering the authentic original alpha with 0.0f
+                            // when the material is already in the Pass-1-hidden state (scissor=1.0, alpha=0.0).
+                            bool alreadyHidden = stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f;
+                            var origTransp = alreadyHidden && stdMat.HasMeta("SourceTransparencyMode")
+                                ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
+                                : stdMat.Transparency;
+                            float origScissor = alreadyHidden ? 0.5f : stdMat.AlphaScissorThreshold;
+                            float origAlpha = alreadyHidden ? 1.0f : stdMat.AlbedoColor.A;
+                            stdMat.SetMeta("OrigTransparency", (int)origTransp);
+                            stdMat.SetMeta("OrigAlphaScissorThreshold", origScissor);
+                            stdMat.SetMeta("OrigAlbedoAlpha", origAlpha);
                         }
                         stdMat.Transparency = BaseMaterial3D.TransparencyEnum.AlphaScissor;
                         stdMat.AlphaScissorThreshold = 1.0f;
@@ -3354,6 +3362,16 @@ namespace DeadlockPlayground.Painter
                         stdMat.RemoveMeta("OrigTransparency");
                         stdMat.RemoveMeta("OrigAlphaScissorThreshold");
                         stdMat.RemoveMeta("OrigAlbedoAlpha");
+                    }
+                    else if (stdMat.AlphaScissorThreshold >= 0.999f && stdMat.AlbedoColor.A <= 0.002f)
+                    {
+                        // Defensive recovery: Pass 1 was left hidden without OrigTransparency metadata.
+                        stdMat.Transparency = stdMat.HasMeta("SourceTransparencyMode")
+                            ? (BaseMaterial3D.TransparencyEnum)stdMat.GetMeta("SourceTransparencyMode").AsInt32()
+                            : BaseMaterial3D.TransparencyEnum.Alpha;
+                        stdMat.AlphaScissorThreshold = 0.5f;
+                        var c = stdMat.AlbedoColor;
+                        stdMat.AlbedoColor = new Color(c.R, c.G, c.B, 1.0f);
                     }
                 }
                 else if (mat is ShaderMaterial shMat)
@@ -4098,6 +4116,12 @@ namespace DeadlockPlayground.Painter
                     }
                 }
                 RecompositeInactiveContext(ctx);
+                if (!ctx.HasBaseTextureEdits && !ctx.HasBaseAlphaEdits)
+                {
+                    // Drop temporary base atlas buffer for inactive/unpainted material contexts to save RAM.
+                    ctx.BaseAtlasBuffer = null;
+                    ctx.PristineBaseAtlasBuffer = null;
+                }
             }
         }
 
@@ -6404,6 +6428,27 @@ namespace DeadlockPlayground.Painter
             }
             int bufferLen = atlasW * atlasH * 8;
 
+            // Never clobber an already-populated edited/restored Base Texture (e.g. from .dpp restore or user
+            // Base Texture painting/import) when UI docks/tabs call RebuildBaseAtlasBuffer() on open!
+            if (updateActiveContextAndGpu &&
+                resolvedChannel == MaterialTextureChannel.Color &&
+                (HasBaseTextureEdits || HasBaseAlphaEdits) &&
+                _hasPopulatedBaseAtlasBuffer &&
+                _baseAtlasBuffer != null &&
+                _baseAtlasBuffer.Length == bufferLen)
+            {
+                var rdKeep = RenderingServer.GetRenderingDevice();
+                if (rdKeep != null && _activeAtlasManager != null && GodotObject.IsInstanceValid(_activeAtlasManager))
+                {
+                    var baseRidVal = _activeAtlasManager.Get("base_texture_rid");
+                    if (baseRidVal.VariantType == Variant.Type.Rid && baseRidVal.AsRid().IsValid && rdKeep.TextureIsValid(baseRidVal.AsRid()))
+                    {
+                        rdKeep.TextureUpdate(baseRidVal.AsRid(), 0, _baseAtlasBuffer);
+                    }
+                }
+                return;
+            }
+
             if (_baseAtlasBuffer == null || _baseAtlasBuffer.Length != bufferLen)
             {
                 _baseAtlasBuffer = new byte[bufferLen];
@@ -6426,9 +6471,17 @@ namespace DeadlockPlayground.Painter
 
             // Resolve native texture for the target submesh & texture channel
             Texture2D baseTex = null;
+            if (updateActiveContextAndGpu &&
+                resolvedChannel == MaterialTextureChannel.Color &&
+                (HasBaseTextureEdits || HasBaseAlphaEdits) &&
+                _currentContext?.BakedEditedBaseTexture != null &&
+                GodotObject.IsInstanceValid(_currentContext.BakedEditedBaseTexture))
+            {
+                baseTex = _currentContext.BakedEditedBaseTexture;
+            }
             var chSet = GetChannelSetForMesh(targetMesh, StripChannelSuffix(_activeMaterialKey));
             var activeChEntry = chSet?.GetChannel(resolvedChannel);
-            if (activeChEntry != null)
+            if (baseTex == null && activeChEntry != null)
             {
                 activeChEntry.EnsureMaterialized();
                 if (activeChEntry.OriginalTexture != null && GodotObject.IsInstanceValid(activeChEntry.OriginalTexture))
@@ -6450,6 +6503,7 @@ namespace DeadlockPlayground.Painter
                         baseTex = gt;
                 }
             }
+            Material fallbackColorMat = null;
             if (baseTex == null && resolvedChannel == MaterialTextureChannel.Color)
             {
                 int sCount = targetMesh.Mesh != null ? targetMesh.Mesh.GetSurfaceCount() : 1;
@@ -6461,6 +6515,7 @@ namespace DeadlockPlayground.Painter
                                ?? targetMesh.MaterialOverride;
                     if (origMat != null)
                     {
+                        fallbackColorMat ??= origMat;
                         baseTex = ExtractBaseTexture(origMat);
                         if (baseTex != null) break;
                     }
@@ -6469,6 +6524,65 @@ namespace DeadlockPlayground.Painter
 
             if (baseTex == null)
             {
+                // Solid-color textureless StandardMaterial3D (e.g. custom GLB parts with AlbedoTexture == null
+                // like Railgun Scope): populate _baseAtlasBuffer and GPU base_texture_rid with its authentic
+                // AlbedoColor instead of aborting and leaving base_texture_rid solid white!
+                if (resolvedChannel == MaterialTextureChannel.Color && fallbackColorMat is BaseMaterial3D solidBaseMat)
+                {
+                    Color sc = solidBaseMat.AlbedoColor;
+                    float origAlpha = solidBaseMat.HasMeta("OrigAlbedoAlpha")
+                        ? solidBaseMat.GetMeta("OrigAlbedoAlpha").AsSingle()
+                        : (sc.A <= 0.002f && solidBaseMat.AlphaScissorThreshold >= 0.999f ? 1.0f : sc.A);
+                    Color lin = new Color(sc.R, sc.G, sc.B, 1.0f).SrgbToLinear();
+                    Half hR = (Half)lin.R;
+                    Half hG = (Half)lin.G;
+                    Half hB = (Half)lin.B;
+                    Half hA = (Half)Mathf.Clamp(origAlpha, 0f, 1f);
+                    int solidPixelCount = atlasW * atlasH;
+                    unsafe
+                    {
+                        fixed (byte* pBase = _baseAtlasBuffer)
+                        {
+                            Half* hBase = (Half*)pBase;
+                            for (int i = 0; i < solidPixelCount; i++)
+                            {
+                                int dst = i * 4;
+                                hBase[dst]     = hR;
+                                hBase[dst + 1] = hG;
+                                hBase[dst + 2] = hB;
+                                hBase[dst + 3] = hA;
+                            }
+                        }
+                    }
+
+                    _hasPopulatedBaseAtlasBuffer = true;
+                    if (!updateActiveContextAndGpu) return;
+                    if (_pristineBaseAtlasBuffer == null || _pristineBaseAtlasBuffer.Length != bufferLen)
+                    {
+                        _pristineBaseAtlasBuffer = (byte[])_baseAtlasBuffer.Clone();
+                    }
+                    if (_currentContext != null)
+                    {
+                        _currentContext.BaseAtlasBuffer = _baseAtlasBuffer;
+                        _currentContext.PristineBaseAtlasBuffer ??= _pristineBaseAtlasBuffer;
+                    }
+                    EnsureBaseLayer();
+                    var solidRd = RenderingServer.GetRenderingDevice();
+                    if (solidRd != null)
+                    {
+                        var baseRidVal = _activeAtlasManager.Get("base_texture_rid");
+                        if (baseRidVal.VariantType == Variant.Type.Rid)
+                        {
+                            Rid baseRid = baseRidVal.AsRid();
+                            if (baseRid.IsValid && solidRd.TextureIsValid(baseRid))
+                            {
+                                solidRd.TextureUpdate(baseRid, 0, _baseAtlasBuffer);
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 _hasPopulatedBaseAtlasBuffer = false;
                 _baseAtlasBuffer = null;
                 return;

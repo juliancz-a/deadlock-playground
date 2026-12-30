@@ -1552,6 +1552,9 @@ namespace DeadlockPlayground.Workspace
 
         [JsonPropertyName("is_additive")]
         public bool IsAdditive { get; set; } = false;
+
+        [JsonPropertyName("clip_patcher_version")]
+        public int ClipPatcherVersion { get; set; } = 0;
     }
 
     public class WorkspaceAnimationTrackData
@@ -1633,6 +1636,9 @@ namespace DeadlockPlayground.Workspace
 
         [JsonPropertyName("enable_alpha_transparency")]
         public bool EnableAlphaTransparency { get; set; } = false;
+
+        [JsonPropertyName("alpha_mode_override")]
+        public string AlphaModeOverride { get; set; } = "";
 
         [JsonPropertyName("param_overrides")]
         public WorkspaceMaterialParamOverrides ParamOverrides { get; set; } = null;
@@ -2640,6 +2646,7 @@ namespace DeadlockPlayground.Workspace
                 animEntry.Duration = (float)godotAnim.Length;
                 animEntry.IsLooping = godotAnim.LoopMode != Godot.Animation.LoopModeEnum.None;
                 animEntry.IsAdditive = fileModel.IsAdditive;
+                animEntry.ClipPatcherVersion = DeadlockPlayground.Animation.Source2ClipPatcher.CurrentClipPatcherVersion;
 
                 Manifest.LastActiveHeroId = heroId;
                 Manifest.LastActiveAssetType = "CharacterModel";
@@ -2655,6 +2662,84 @@ namespace DeadlockPlayground.Workspace
             {
                 GD.PrintErr($"[ModWorkspaceSession] Error staging animation: {ex.Message}");
             }
+        }
+
+        /// <summary>
+        /// Automatically re-patches any staged .vnmclip_c files for <paramref name="heroId"/> whose
+        /// <see cref="WorkspaceAnimationEntry.ClipPatcherVersion"/> is older than
+        /// <see cref="DeadlockPlayground.Animation.Source2ClipPatcher.CurrentClipPatcherVersion"/>
+        /// directly from their lossless .json track data (so legacy .dpp projects get fixed clips
+        /// automatically on export without manual re-saving).
+        /// </summary>
+        public int UpgradeOutdatedStagedAnimationsForHero(string heroId, Skeleton3D skeleton)
+        {
+            if (string.IsNullOrWhiteSpace(heroId) || skeleton == null || !GodotObject.IsInstanceValid(skeleton))
+                return 0;
+            if (Manifest?.Heroes == null || !Manifest.Heroes.TryGetValue(heroId, out var heroEntry) || heroEntry?.Assets == null)
+                return 0;
+
+            int upgradedCount = 0;
+            foreach (var asset in heroEntry.Assets)
+            {
+                if (asset?.Animations == null || asset.Animations.Count == 0) continue;
+                foreach (var animEntry in asset.Animations)
+                {
+                    if (animEntry == null) continue;
+                    if (animEntry.ClipPatcherVersion >= DeadlockPlayground.Animation.Source2ClipPatcher.CurrentClipPatcherVersion)
+                        continue;
+                    if (string.IsNullOrWhiteSpace(animEntry.RelativeJsonPath))
+                        continue;
+
+                    string fullJsonPath = Path.Combine(SessionDir, animEntry.RelativeJsonPath);
+                    if (!File.Exists(fullJsonPath))
+                        continue;
+
+                    try
+                    {
+                        var godotAnim = LoadStagedAnimationToGodot(animEntry, skeleton);
+                        if (godotAnim == null) continue;
+
+                        string targetVpkPath = !string.IsNullOrWhiteSpace(animEntry.TargetVpkPath)
+                            ? animEntry.TargetVpkPath
+                            : DeadlockPlayground.Tools.DeadlockAnimLoader.ResolveHeroClipVpkPath(heroId, asset.VpkPath, animEntry.CleanName);
+
+                        byte[] patchedBytes = DeadlockPlayground.Animation.Source2ClipPatcher.CreateOrPatchClip(
+                            null,
+                            godotAnim,
+                            skeleton,
+                            animEntry.CleanName,
+                            animEntry.Fps > 0 ? animEntry.Fps : 30f,
+                            targetVpkPath,
+                            heroId);
+
+                        if (patchedBytes != null && patchedBytes.Length > 0)
+                        {
+                            string relClipPath = !string.IsNullOrWhiteSpace(animEntry.RelativeVnmclipPath)
+                                ? animEntry.RelativeVnmclipPath
+                                : Path.ChangeExtension(animEntry.RelativeJsonPath, ".vnmclip_c").Replace('\\', '/');
+                            string fullClipPath = Path.Combine(SessionDir, relClipPath);
+                            string clipDir = Path.GetDirectoryName(fullClipPath);
+                            if (!string.IsNullOrEmpty(clipDir)) Directory.CreateDirectory(clipDir);
+
+                            File.WriteAllBytes(fullClipPath, patchedBytes);
+                            animEntry.RelativeVnmclipPath = relClipPath;
+                            animEntry.ClipPatcherVersion = DeadlockPlayground.Animation.Source2ClipPatcher.CurrentClipPatcherVersion;
+                            upgradedCount++;
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        GD.PrintErr($"[ModWorkspaceSession] Failed auto-upgrading animation '{animEntry.CleanName}': {ex.Message}");
+                    }
+                }
+            }
+
+            if (upgradedCount > 0)
+            {
+                SaveManifest();
+                GD.Print($"[ModWorkspaceSession] Auto-upgraded {upgradedCount} staged animation clip(s) for '{heroId}' to Source2ClipPatcher v{DeadlockPlayground.Animation.Source2ClipPatcher.CurrentClipPatcherVersion}.");
+            }
+            return upgradedCount;
         }
 
         public void DiscardAnimation(string heroId, string cleanName)
