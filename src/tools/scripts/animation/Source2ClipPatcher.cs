@@ -21,6 +21,7 @@ namespace DeadlockPlayground.Animation
     public static class Source2ClipPatcher
     {
         // Source 2 (Z-up, inches) <-> Godot / glTF (Y-up, meters)
+        public const int CurrentClipPatcherVersion = 2;
         private const float InchesToMeters = 0.0254f;
         private const float MetersToInches = 1.0f / InchesToMeters;
         private static readonly System.Numerics.Quaternion GltfToSourceRotation = new(0.5f, 0.5f, 0.5f, 0.5f);
@@ -245,6 +246,60 @@ namespace DeadlockPlayground.Animation
                 boneTracks[b] = (pTrack, rTrack);
             }
 
+            // Determine once whether root_motion carries SourceToGltfRotation (-0.5,-0.5,-0.5,0.5) in this Godot clip.
+            // On 2-root heroes (pelvis parentless), pelvis is always in Godot Y-up and needs GltfToSourceRotation.
+            // On single-root heroes (e.g. deadpack / Deadman Danny where pelvis, weaponPivot, and IK targets are
+            // children of root_motion in Godot Skeleton3D):
+            //   - When root_motion carries SourceToGltfRotation (clips decoded from .vnmskel), its children are ALREADY
+            //     in Source 2 Z-up local space and MUST NOT be rotated by GltfToSourceRotation again (which rotated
+            //     pelvis 120° sideways and shifted it 95 inches off!).
+            //   - When root_motion is in Godot Y-up (e.g. Identity on ui_main_menu / VMDL rest space), root_motion is
+            //     exported as Z-up yaw/identity and all direct children of root_motion ARE in Y-up and MUST be rotated
+            //     by GltfToSourceRotation into .vnmskel Z-up space!
+            int rmGodotIdx = skeleton.FindBone("root_motion");
+            if (rmGodotIdx < 0) rmGodotIdx = skeleton.FindBone("root");
+            int rmTargetIdx = -1;
+            for (int b = 0; b < boneCount; b++)
+            {
+                string bn = targetBones != null ? targetBones[b].Name : skeleton.GetBoneName(b);
+                if (bn.Equals("root_motion", StringComparison.OrdinalIgnoreCase) || bn.Equals("root", StringComparison.OrdinalIgnoreCase))
+                {
+                    rmTargetIdx = b;
+                    break;
+                }
+            }
+
+            bool rootMotionUsesSourceToGltf = false;
+            if (rmGodotIdx != -1)
+            {
+                var rmRestRot = skeleton.GetBoneRest(rmGodotIdx).Basis.GetRotationQuaternion();
+                var rmRestNum = new System.Numerics.Quaternion(rmRestRot.X, rmRestRot.Y, rmRestRot.Z, rmRestRot.W);
+                bool restUsesSourceToGltf = MathF.Abs(System.Numerics.Quaternion.Dot(
+                    System.Numerics.Quaternion.Normalize(GltfToSourceRotation * rmRestNum),
+                    System.Numerics.Quaternion.Identity)) > 0.99f;
+
+                int rmRotTrack = rmTargetIdx >= 0 ? boneTracks[rmTargetIdx].RotTrack : -1;
+                if (rmRotTrack != -1 && godotAnim.TrackGetKeyCount(rmRotTrack) > 0)
+                {
+                    var gRot0 = godotAnim.RotationTrackInterpolate(rmRotTrack, 0.0).Normalized();
+                    var trackRotNum = new System.Numerics.Quaternion(gRot0.X, gRot0.Y, gRot0.Z, gRot0.W);
+                    var convertedTrackRot = System.Numerics.Quaternion.Normalize(GltfToSourceRotation * trackRotNum);
+
+                    bool convertedIsZUpYaw = MathF.Abs(convertedTrackRot.X) < 0.20f && MathF.Abs(convertedTrackRot.Y) < 0.20f;
+                    bool rawIsYUpYaw = MathF.Abs(trackRotNum.X) < 0.20f && MathF.Abs(trackRotNum.Z) < 0.20f;
+                    if (convertedIsZUpYaw && !rawIsYUpYaw)
+                        rootMotionUsesSourceToGltf = true;
+                    else if (rawIsYUpYaw && !convertedIsZUpYaw)
+                        rootMotionUsesSourceToGltf = false;
+                    else
+                        rootMotionUsesSourceToGltf = restUsesSourceToGltf;
+                }
+                else
+                {
+                    rootMotionUsesSourceToGltf = restUsesSourceToGltf;
+                }
+            }
+
             // Pose samples in Source 2 coordinate space [frame, bone]
             var samplePos = new System.Numerics.Vector3[numFrames, boneCount];
             var sampleRot = new System.Numerics.Quaternion[numFrames, boneCount];
@@ -260,10 +315,14 @@ namespace DeadlockPlayground.Animation
                     int gBoneIdx = skeleton.FindBone(bName);
                     var (pTrack, rTrack) = boneTracks[b];
 
-                    bool isPelvis = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase);
                     bool isRootMotion = bName.Equals("root_motion", StringComparison.OrdinalIgnoreCase) ||
                                         bName.Equals("root", StringComparison.OrdinalIgnoreCase);
-                    bool isParentlessInGodot = gBoneIdx != -1 && skeleton.GetBoneParent(gBoneIdx) == -1;
+                    int gParentIdx = gBoneIdx != -1 ? skeleton.GetBoneParent(gBoneIdx) : -1;
+                    bool isParentlessInGodot = gBoneIdx != -1 && gParentIdx == -1;
+                    bool isChildOfRootMotionInGodot = gParentIdx != -1 && (
+                        gParentIdx == rmGodotIdx ||
+                        skeleton.GetBoneName(gParentIdx).Equals("root_motion", StringComparison.OrdinalIgnoreCase) ||
+                        skeleton.GetBoneName(gParentIdx).Equals("root", StringComparison.OrdinalIgnoreCase));
                     bool isSourceRootChild = targetBones == null ||
                                              targetBones[b].Parent == null ||
                                              targetBones[b].Parent.Name.Equals("root_motion", StringComparison.OrdinalIgnoreCase) ||
@@ -286,37 +345,9 @@ namespace DeadlockPlayground.Animation
                             gRot = godotAnim.RotationTrackInterpolate(rTrack, time).Normalized();
                         }
 
-                        if (isPelvis || (isParentlessInGodot && !isRootMotion && isSourceRootChild))
+                        if (isRootMotion)
                         {
-                            // Root-level bones in Godot (pelvis and other parentless bones that are direct children of root_motion in .vnmskel)
-                            // have SourceToGltfRotation applied during import to stand upright.
-                            // During export, GltfToSourceRotation converts Y-up coordinates and orientation back to Source 2 Z-up!
-                            sPos = new System.Numerics.Vector3(gPos.X, gPos.Y, gPos.Z) * MetersToInches;
-                            sPos = System.Numerics.Vector3.Transform(sPos, GltfToSourceRotation);
-                            sRot = new System.Numerics.Quaternion(gRot.X, gRot.Y, gRot.Z, gRot.W);
-                            sRot = System.Numerics.Quaternion.Normalize(GltfToSourceRotation * sRot);
-                        }
-                        else if (isRootMotion)
-                        {
-                            // In Source 2 AnimGraph 2 (.vnmskel), root_motion is the top-level ground reference frame (Z-up, X-forward).
-                            // DeadlockAnimLoader applies SourceToGltfRotation = Q(-0.5, -0.5, -0.5, 0.5) to parentless root_motion
-                            // on VRF-imported heroes, whereas custom Y-up rigs may leave root_motion rest at Identity.
-                            var restRot = skeleton.GetBoneRest(gBoneIdx).Basis.GetRotationQuaternion();
-                            var restNum = new System.Numerics.Quaternion(restRot.X, restRot.Y, restRot.Z, restRot.W);
-                            var trackRotNum = new System.Numerics.Quaternion(gRot.X, gRot.Y, gRot.Z, gRot.W);
-                            var convertedTrackRot = System.Numerics.Quaternion.Normalize(GltfToSourceRotation * trackRotNum);
-
-                            bool isDecodedByAnimLoader = godotAnim.HasMeta("decoded_by_anim_loader") && godotAnim.GetMeta("decoded_by_anim_loader").AsBool();
-                            bool restUsesSourceToGltf = MathF.Abs(System.Numerics.Quaternion.Dot(
-                                System.Numerics.Quaternion.Normalize(GltfToSourceRotation * restNum),
-                                System.Numerics.Quaternion.Identity)) > 0.99f;
-                            bool trackUsesSourceToGltf = rTrack != -1 &&
-                                (MathF.Abs(trackRotNum.X) > 0.1f || MathF.Abs(trackRotNum.Z) > 0.1f) &&
-                                MathF.Abs(convertedTrackRot.X) < 0.05f && MathF.Abs(convertedTrackRot.Y) < 0.05f;
-
-                            bool rootUsesSourceToGltf = isDecodedByAnimLoader || restUsesSourceToGltf || trackUsesSourceToGltf;
-
-                            if (rootUsesSourceToGltf)
+                            if (rootMotionUsesSourceToGltf)
                             {
                                 sPos = pTrack == -1
                                     ? System.Numerics.Vector3.Zero
@@ -348,9 +379,21 @@ namespace DeadlockPlayground.Animation
                                 }
                             }
                         }
+                        else if ((isParentlessInGodot && isSourceRootChild) ||
+                                 (isChildOfRootMotionInGodot && !rootMotionUsesSourceToGltf))
+                        {
+                            // Parentless root-level bones in Godot (e.g. pelvis on 2-root heroes) AND direct children of
+                            // a Y-up root_motion (e.g. deadpack ui_main_menu) are in Godot Y-up space and must be rotated
+                            // by GltfToSourceRotation into Source 2 Z-up .vnmskel space.
+                            sPos = new System.Numerics.Vector3(gPos.X, gPos.Y, gPos.Z) * MetersToInches;
+                            sPos = System.Numerics.Vector3.Transform(sPos, GltfToSourceRotation);
+                            sRot = new System.Numerics.Quaternion(gRot.X, gRot.Y, gRot.Z, gRot.W);
+                            sRot = System.Numerics.Quaternion.Normalize(GltfToSourceRotation * sRot);
+                        }
                         else
                         {
-                            // Standard child bone: local rotation & position relative to parent
+                            // Standard child bone (including direct children of root_motion when root_motion already
+                            // carries SourceToGltfRotation): local rotation & position are already in Source 2 space.
                             sPos = new System.Numerics.Vector3(gPos.X, gPos.Y, gPos.Z) * MetersToInches;
                             sRot = new System.Numerics.Quaternion(gRot.X, gRot.Y, gRot.Z, gRot.W);
                         }

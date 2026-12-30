@@ -359,6 +359,82 @@ namespace DeadlockPlayground.UI
                 _accReplaceCheckboxes.Add(repChk);
                 _boxAccReplaceList.AddChild(repChk);
             }
+
+            // When a complete custom character replacement is active, _heroKeepCheckboxes only lists the custom
+            // replacement's own submeshes. Also expose the hero's vanilla BodyGroup / ability meshes (e.g. Rem's
+            // ult 'balloon' [bone: balloon_top], Venator's 'stake_only') so users can still replace ability-toggled
+            // BodyGroup props on top of a custom hero model without them staying permanently visible in-game!
+            if (_hasActiveCompleteReplacement && _liveHeroNode != null && GodotObject.IsInstanceValid(_liveHeroNode))
+            {
+                var existingKeys = new HashSet<string>(
+                    _accReplaceCheckboxes
+                        .Where(c => GodotObject.IsInstanceValid(c) && c.HasMeta("SubmeshName"))
+                        .Select(c => c.GetMeta("SubmeshName").AsString()),
+                    StringComparer.OrdinalIgnoreCase);
+
+                var vanillaHeroMeshes = CustomModelAutoRigger.CollectOriginalHeroMeshes(_liveHeroNode);
+                var vanillaEntries = new List<(string RawName, string DisplayName, HeroPartSkinSummary Summary)>();
+                foreach (var vMi in vanillaHeroMeshes)
+                {
+                    if (vMi?.Mesh == null) continue;
+                    string rawName = vMi.Name.ToString();
+                    if (string.IsNullOrWhiteSpace(rawName) || existingKeys.Contains(rawName)) continue;
+                    existingKeys.Add(rawName);
+                    string display = rawName.TrimStart('_');
+                    var summary = TryGetHeroPartSummary(rawName);
+                    vanillaEntries.Add((rawName, display, summary));
+                }
+
+                if (vanillaEntries.Count > 0)
+                {
+                    var hdr = new Label
+                    {
+                        Text = "Hero BodyGroup / Ability Slots (ult props, weapons):",
+                        AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                        SizeFlagsHorizontal = Control.SizeFlags.ExpandFill
+                    };
+                    hdr.AddThemeColorOverride("font_color", new Color(0.68f, 0.78f, 0.92f));
+                    hdr.AddThemeFontSizeOverride("font_size", 11);
+                    _boxAccReplaceList.AddChild(hdr);
+
+                    foreach (var (rawName, displayName, summary) in vanillaEntries)
+                    {
+                        string boneHint = (summary != null && !string.IsNullOrEmpty(summary.DominantBoneName))
+                            ? $"  [bone: {summary.DominantBoneName}]"
+                            : "";
+                        var repChk = new CheckBox
+                        {
+                            Text = displayName + boneHint,
+                            ButtonPressed = false,
+                            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+                            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                            TooltipText = (summary != null && !string.IsNullOrEmpty(summary.DominantBoneName))
+                                ? $"Binds this accessory to vanilla BodyGroup slot '{rawName}' so Deadlock toggles its visibility in-game (e.g. ult/ability props) and auto-anchors to '{summary.DominantBoneName}'."
+                                : $"Binds this accessory to vanilla BodyGroup slot '{rawName}' so Deadlock toggles its visibility in-game."
+                        };
+                        repChk.SetMeta("SubmeshName", rawName);
+                        repChk.SetMeta("IsVanillaBodyGroupSlot", true);
+                        repChk.Toggled += (replacePressed) =>
+                        {
+                            if (_isSyncingAccUi) return;
+                            UpdatePreviewHeroKeepAndGhostMaterials();
+
+                            if (replacePressed && summary != null && !string.IsNullOrEmpty(summary.DominantBoneName) &&
+                                _previewHeroSkeleton != null && _previewHeroSkeleton.FindBone(summary.DominantBoneName) >= 0)
+                            {
+                                SelectAccAnchorBone(summary.DominantBoneName, autoDetectedFromPart: displayName, triggerUpdate: true);
+                                SetBottomStatus($"Replacing BodyGroup '{displayName}' → auto-anchored to '{summary.DominantBoneName}'. Click Auto-Fit to match its position & size.", StatusTone.Success);
+                            }
+                            else
+                            {
+                                RedrawAccAnchorVisualGuide();
+                            }
+                        };
+                        _accReplaceCheckboxes.Add(repChk);
+                        _boxAccReplaceList.AddChild(repChk);
+                    }
+                }
+            }
         }
 
         private void SnapAccessoryToSelectedBone() => SnapAccessoryToSelectedBone(preserveCurrentScale: false);

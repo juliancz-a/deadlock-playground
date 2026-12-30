@@ -6474,6 +6474,7 @@ namespace DeadlockPlayground.Painter
                         baseTex = gt;
                 }
             }
+            Material fallbackColorMat = null;
             if (baseTex == null && resolvedChannel == MaterialTextureChannel.Color)
             {
                 int sCount = targetMesh.Mesh != null ? targetMesh.Mesh.GetSurfaceCount() : 1;
@@ -6485,6 +6486,7 @@ namespace DeadlockPlayground.Painter
                                ?? targetMesh.MaterialOverride;
                     if (origMat != null)
                     {
+                        fallbackColorMat ??= origMat;
                         baseTex = ExtractBaseTexture(origMat);
                         if (baseTex != null) break;
                     }
@@ -6493,6 +6495,65 @@ namespace DeadlockPlayground.Painter
 
             if (baseTex == null)
             {
+                // Solid-color textureless StandardMaterial3D (e.g. custom GLB parts with AlbedoTexture == null
+                // like Railgun Scope): populate _baseAtlasBuffer and GPU base_texture_rid with its authentic
+                // AlbedoColor instead of aborting and leaving base_texture_rid solid white!
+                if (resolvedChannel == MaterialTextureChannel.Color && fallbackColorMat is BaseMaterial3D solidBaseMat)
+                {
+                    Color sc = solidBaseMat.AlbedoColor;
+                    float origAlpha = solidBaseMat.HasMeta("OrigAlbedoAlpha")
+                        ? solidBaseMat.GetMeta("OrigAlbedoAlpha").AsSingle()
+                        : (sc.A <= 0.002f && solidBaseMat.AlphaScissorThreshold >= 0.999f ? 1.0f : sc.A);
+                    Color lin = new Color(sc.R, sc.G, sc.B, 1.0f).SrgbToLinear();
+                    Half hR = (Half)lin.R;
+                    Half hG = (Half)lin.G;
+                    Half hB = (Half)lin.B;
+                    Half hA = (Half)Mathf.Clamp(origAlpha, 0f, 1f);
+                    int solidPixelCount = atlasW * atlasH;
+                    unsafe
+                    {
+                        fixed (byte* pBase = _baseAtlasBuffer)
+                        {
+                            Half* hBase = (Half*)pBase;
+                            for (int i = 0; i < solidPixelCount; i++)
+                            {
+                                int dst = i * 4;
+                                hBase[dst]     = hR;
+                                hBase[dst + 1] = hG;
+                                hBase[dst + 2] = hB;
+                                hBase[dst + 3] = hA;
+                            }
+                        }
+                    }
+
+                    _hasPopulatedBaseAtlasBuffer = true;
+                    if (!updateActiveContextAndGpu) return;
+                    if (_pristineBaseAtlasBuffer == null || _pristineBaseAtlasBuffer.Length != bufferLen)
+                    {
+                        _pristineBaseAtlasBuffer = (byte[])_baseAtlasBuffer.Clone();
+                    }
+                    if (_currentContext != null)
+                    {
+                        _currentContext.BaseAtlasBuffer = _baseAtlasBuffer;
+                        _currentContext.PristineBaseAtlasBuffer ??= _pristineBaseAtlasBuffer;
+                    }
+                    EnsureBaseLayer();
+                    var solidRd = RenderingServer.GetRenderingDevice();
+                    if (solidRd != null)
+                    {
+                        var baseRidVal = _activeAtlasManager.Get("base_texture_rid");
+                        if (baseRidVal.VariantType == Variant.Type.Rid)
+                        {
+                            Rid baseRid = baseRidVal.AsRid();
+                            if (baseRid.IsValid && solidRd.TextureIsValid(baseRid))
+                            {
+                                solidRd.TextureUpdate(baseRid, 0, _baseAtlasBuffer);
+                            }
+                        }
+                    }
+                    return;
+                }
+
                 _hasPopulatedBaseAtlasBuffer = false;
                 _baseAtlasBuffer = null;
                 return;

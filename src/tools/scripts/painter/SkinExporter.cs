@@ -211,158 +211,8 @@ namespace DeadlockPlayground.Painter
                 return _layerManager != null && _layerManager.HasChannelEdits(smInfo, MaterialTextureChannel.Color);
             }
 
-var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-         if (config.TargetSubmeshes != null)
-         {
-             foreach (var sm in config.TargetSubmeshes)
-             {
-                 if (sm?.Mesh == null || sm.IsCustomImportedMesh) continue;
-                 string matKeySm = _layerManager?.GetMaterialKey(sm.Mesh, sm.SurfaceIndex) ?? sm.MaterialName;
-                 bool hasActualPaint = (_layerManager != null && (
-                     _layerManager.HasPaintStrokes(matKeySm) ||
-                     _layerManager.HasEditedBaseTextureForMaterial(matKeySm) ||
-                     _layerManager.HasEditedAlphaForMaterial(matKeySm))) || HasAnyChannelEdits(sm);
-                 if (hasActualPaint)
-                     actuallyPaintedNonCustomKeys.Add(ResolveSubmeshKey(sm));
-             }
-         }
-
-            var candidateSubmeshes = config.TargetSubmeshes?.Where(s => s.IsSelected && (s.IsDirty || HasAnyChannelEdits(s))).ToList();
-            if (candidateSubmeshes == null || candidateSubmeshes.Count == 0)
-            {
-                candidateSubmeshes = config.TargetSubmeshes ?? new List<SubmeshNodeInfo>();
-            }
-
-            if (_layerManager != null)
-            {
-                config.PreserveBaseAlpha = _layerManager.PreserveBaseAlpha;
-            }
-
-            foreach (var submesh in candidateSubmeshes)
-            {
-                if (submesh == null) continue;
-                int sIdx = submesh.SurfaceIndex;
-                string subKey = ResolveSubmeshKey(submesh);
-                string matKeySub = submesh.Mesh != null ? (_layerManager?.GetMaterialKey(submesh.Mesh, sIdx) ?? submesh.OriginalVmatPath) : submesh.OriginalVmatPath;
-
-                if (_layerManager != null && _layerManager.HasEditedAlphaForMaterial(matKeySub))
-                {
-                    config.SubmeshesWithEditedAlpha.Add(subKey);
-                }
-                if (_layerManager != null && _layerManager.HasEditedBaseTextureForMaterial(matKeySub))
-                {
-                    config.SubmeshesWithEditedBaseTexture.Add(subKey);
-                }
-
-                if (!config.PreBakedAtlasesBySubmesh.ContainsKey(subKey))
-                {
-                    var baked = _layerManager?.BakeCompositeImageForSubmesh(submesh);
-                    if (baked != null && !baked.IsEmpty())
-                    {
-                        config.PreBakedAtlasesBySubmesh[subKey] = baked;
-                        config.PreBakedAtlasesBySurface[sIdx] = baked;
-                    }
-                    else if (candidateSubmeshes.Count == 1 && config.PreBakedAtlas != null && !config.PreBakedAtlas.IsEmpty())
-                    {
-                        // Only allow the single-atlas fallback when exporting a single submesh;
-                        // on multi-material heroes, assigning PreBakedAtlas (the active material's atlas)
-                        // to other submeshes duplicates the active material's texture across all materials!
-                        config.PreBakedAtlasesBySubmesh[subKey] = config.PreBakedAtlas;
-                        config.PreBakedAtlasesBySurface[sIdx] = config.PreBakedAtlas;
-                    }
-                }
-
-                // Pre-bake edited non-color material channels on the main thread
-                foreach (var ch in exportableChannels)
-                {
-                    bool hasEdits = (_layerManager != null && _layerManager.HasChannelEdits(submesh, ch))
-                                 || (submesh.Channels?.GetChannel(ch)?.IsDirty ?? false);
-                    if (hasEdits && !config.PreBakedChannelsBySubmesh.ContainsKey((subKey, ch)))
-                    {
-                        var chBaked = _layerManager?.BakeChannelImageForSubmesh(submesh, ch)
-                                   ?? submesh.Channels?.GetChannel(ch)?.SourceImage;
-                        if (chBaked != null && !chBaked.IsEmpty())
-                        {
-                            config.PreBakedChannelsBySubmesh[(subKey, ch)] = (Image)chBaked.Duplicate();
-                        }
-                    }
-
-                    // Also snapshot Normal/Roughness originals on main thread if either side is edited (for g_tNormalRoughness repacking)
-                    if ((ch == MaterialTextureChannel.Normal || ch == MaterialTextureChannel.Roughness) &&
-                        !config.PreExtractedChannelOriginalsBySubmesh.ContainsKey((subKey, ch)))
-                    {
-                        var origImg = submesh.Channels?.GetChannel(ch)?.SourceImage
-                                   ?? submesh.Channels?.GetChannel(ch)?.Texture?.GetImage();
-                        if (origImg != null && !origImg.IsEmpty())
-                        {
-                            config.PreExtractedChannelOriginalsBySubmesh[(subKey, ch)] = (Image)origImg.Duplicate();
-                        }
-                    }
-                }
-
-                if (!config.PreExtractedBaseImagesBySubmesh.ContainsKey(subKey) && submesh.Mesh != null)
-                {
-                    if (config.SubmeshesWithEditedBaseTexture.Contains(subKey) && _layerManager != null)
-                    {
-                        var editedBaseImg = _layerManager.ExportBaseTextureToImage(matKeySub);
-                        if (editedBaseImg != null && !editedBaseImg.IsEmpty())
-                        {
-                            config.PreExtractedBaseImagesBySubmesh[subKey] = editedBaseImg;
-                            config.PreExtractedBaseImages[sIdx] = editedBaseImg;
-                        }
-                    }
-
-                    if (!config.PreExtractedBaseImagesBySubmesh.ContainsKey(subKey))
-                    {
-                        var mat = HeroMeshHierarchy.GetAuthenticMaterial(submesh.Mesh, submesh.SurfaceIndex)
-                               ?? submesh.Mesh.GetSurfaceOverrideMaterial(submesh.SurfaceIndex) 
-                               ?? submesh.Mesh.Mesh?.SurfaceGetMaterial(submesh.SurfaceIndex)
-                               ?? submesh.Mesh.MaterialOverride;
-
-                        if (mat != null)
-                        {
-                            var baseTex = SkinLayerManager.ExtractBaseTexture(mat);
-                            if (baseTex != null)
-                            {
-                                var bImg = baseTex.GetImage();
-                                if (bImg != null && !bImg.IsEmpty())
-                                {
-                                    if (bImg.IsCompressed()) bImg.Decompress();
-                                    var dup = (Image)bImg.Duplicate();
-                                    if (dup.HasMipmaps()) dup.ClearMipmaps();
-                                    if (dup.GetFormat() != Image.Format.Rgba8) dup.Convert(Image.Format.Rgba8);
-                                    byte[] bData = dup.GetData();
-                                    if (bData != null)
-                                    {
-                                        int expectedBytes = dup.GetWidth() * dup.GetHeight() * 4;
-                                        if (bData.Length > expectedBytes)
-                                        {
-                                            Array.Resize(ref bData, expectedBytes);
-                                            dup = Image.CreateFromData(dup.GetWidth(), dup.GetHeight(), false, Image.Format.Rgba8, bData);
-                                        }
-                                    }
-                                    config.PreExtractedBaseImagesBySubmesh[subKey] = dup;
-                                    config.PreExtractedBaseImages[sIdx] = dup;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (!config.SubmeshAtlasRectsBySubmesh.ContainsKey(subKey) && submesh.Mesh != null && submesh.Mesh.MaterialOverlay is ShaderMaterial sm)
-                {
-                    var posVar = sm.GetShaderParameter("position_in_atlas");
-                    var sizeVar = sm.GetShaderParameter("size_in_atlas");
-                    if (posVar.VariantType == Variant.Type.Vector2 && sizeVar.VariantType == Variant.Type.Vector2)
-                    {
-                        var rect = (posVar.AsVector2(), sizeVar.AsVector2());
-                        config.SubmeshAtlasRectsBySubmesh[subKey] = rect;
-                        config.SubmeshAtlasRects[sIdx] = rect;
-                    }
-                }
-            }
-
-            // Ensure IsCustomImportedMesh is populated on the main thread for all custom submeshes
+            // Ensure IsCustomImportedMesh is populated on the main thread BEFORE pre-baking so custom imported
+            // meshes skip unused vanilla-only Normal/Roughness channel snapshots and redundant per-surface bakes!
             if (config.TargetSubmeshes != null)
             {
                 foreach (var sm in config.TargetSubmeshes)
@@ -391,6 +241,220 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                                 curr = curr.GetParent();
                             }
                         }
+                    }
+                }
+            }
+
+            var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (config.TargetSubmeshes != null)
+            {
+                foreach (var sm in config.TargetSubmeshes)
+                {
+                    if (sm?.Mesh == null || sm.IsCustomImportedMesh) continue;
+                    string matKeySm = _layerManager?.GetMaterialKey(sm.Mesh, sm.SurfaceIndex) ?? sm.MaterialName;
+                    bool hasActualPaint = (_layerManager != null && (
+                        _layerManager.HasPaintStrokes(matKeySm) ||
+                        _layerManager.HasEditedBaseTextureForMaterial(matKeySm) ||
+                        _layerManager.HasEditedAlphaForMaterial(matKeySm))) || HasAnyChannelEdits(sm);
+                    if (hasActualPaint)
+                        actuallyPaintedNonCustomKeys.Add(ResolveSubmeshKey(sm));
+                }
+            }
+
+            var candidateSubmeshes = config.TargetSubmeshes?.Where(s => s.IsSelected && (s.IsDirty || HasAnyChannelEdits(s))).ToList();
+            if (candidateSubmeshes == null || candidateSubmeshes.Count == 0)
+            {
+                candidateSubmeshes = config.TargetSubmeshes ?? new List<SubmeshNodeInfo>();
+            }
+
+            if (_layerManager != null)
+            {
+                config.PreserveBaseAlpha = _layerManager.PreserveBaseAlpha;
+            }
+
+            // Track temporary Godot Images created during pre-baking so they are deterministically disposed
+            // after export (never disposing config.PreBakedAtlas which is owned by the caller), and deduplicate
+            // shared-material bakes by matKey so 7 surfaces sharing one 4K material bake ONCE (64 MB vs 448 MB)!
+            var ownedTempExportImages = new HashSet<Image>();
+            var bakedAtlasByMatKey = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+            var baseImgByMatKey = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var submesh in candidateSubmeshes)
+            {
+                if (submesh == null) continue;
+                int sIdx = submesh.SurfaceIndex;
+                string subKey = ResolveSubmeshKey(submesh);
+                string matKeySub = submesh.Mesh != null ? (_layerManager?.GetMaterialKey(submesh.Mesh, sIdx) ?? submesh.OriginalVmatPath) : submesh.OriginalVmatPath;
+                string normMatKey = !string.IsNullOrWhiteSpace(matKeySub) ? matKeySub.Trim().ToLowerInvariant() : "";
+
+                if (_layerManager != null && _layerManager.HasEditedAlphaForMaterial(matKeySub))
+                {
+                    config.SubmeshesWithEditedAlpha.Add(subKey);
+                }
+                if (_layerManager != null && _layerManager.HasEditedBaseTextureForMaterial(matKeySub))
+                {
+                    config.SubmeshesWithEditedBaseTexture.Add(subKey);
+                }
+
+                // For custom imported meshes without paint/base edits, CustomModelExporter.BuildExportBundle
+                // extracts their textures directly — skip redundant 4K Image baking & base duplication here!
+                bool customNeedsPaintPreBake = !submesh.IsCustomImportedMesh ||
+                    (_layerManager != null && (
+                        _layerManager.HasPaintStrokes(matKeySub) ||
+                        _layerManager.HasEditedBaseTextureForMaterial(matKeySub) ||
+                        _layerManager.HasEditedAlphaForMaterial(matKeySub))) ||
+                    submesh.IsDirty;
+
+                if (customNeedsPaintPreBake && !config.PreBakedAtlasesBySubmesh.ContainsKey(subKey))
+                {
+                    Image baked = null;
+                    if (!string.IsNullOrEmpty(normMatKey) && bakedAtlasByMatKey.TryGetValue(normMatKey, out var cachedBaked))
+                    {
+                        baked = cachedBaked;
+                    }
+                    else
+                    {
+                        baked = _layerManager?.BakeCompositeImageForSubmesh(submesh);
+                        if (baked != null && !baked.IsEmpty())
+                        {
+                            ownedTempExportImages.Add(baked);
+                            if (!string.IsNullOrEmpty(normMatKey)) bakedAtlasByMatKey[normMatKey] = baked;
+                        }
+                    }
+
+                    if (baked != null && !baked.IsEmpty())
+                    {
+                        config.PreBakedAtlasesBySubmesh[subKey] = baked;
+                        config.PreBakedAtlasesBySurface[sIdx] = baked;
+                    }
+                    else if (candidateSubmeshes.Count == 1 && config.PreBakedAtlas != null && !config.PreBakedAtlas.IsEmpty())
+                    {
+                        // Only allow the single-atlas fallback when exporting a single submesh;
+                        // on multi-material heroes, assigning PreBakedAtlas (the active material's atlas)
+                        // to other submeshes duplicates the active material's texture across all materials!
+                        config.PreBakedAtlasesBySubmesh[subKey] = config.PreBakedAtlas;
+                        config.PreBakedAtlasesBySurface[sIdx] = config.PreBakedAtlas;
+                    }
+                }
+
+                // Pre-bake edited non-color material channels on the main thread (non-custom vanilla/mod .vtex_c only;
+                // custom imported meshes resolve their own edited channels inside CustomModelExporter.BuildExportBundle).
+                if (!submesh.IsCustomImportedMesh)
+                {
+                    bool anyNormalOrRoughEdited = false;
+                    foreach (var ch in exportableChannels)
+                    {
+                        bool hasEdits = (_layerManager != null && _layerManager.HasChannelEdits(submesh, ch))
+                                     || (submesh.Channels?.GetChannel(ch)?.IsDirty ?? false);
+                        if (hasEdits && (ch == MaterialTextureChannel.Normal || ch == MaterialTextureChannel.Roughness))
+                            anyNormalOrRoughEdited = true;
+
+                        if (hasEdits && !config.PreBakedChannelsBySubmesh.ContainsKey((subKey, ch)))
+                        {
+                            var chBaked = _layerManager?.BakeChannelImageForSubmesh(submesh, ch)
+                                       ?? submesh.Channels?.GetChannel(ch)?.SourceImage;
+                            if (chBaked != null && !chBaked.IsEmpty())
+                            {
+                                var chDup = (Image)chBaked.Duplicate();
+                                ownedTempExportImages.Add(chDup);
+                                config.PreBakedChannelsBySubmesh[(subKey, ch)] = chDup;
+                            }
+                        }
+                    }
+
+                    // Only snapshot Normal/Roughness originals when either Normal or Roughness was actually edited
+                    // (needed for g_tNormalRoughness repacking; skipping when unedited avoids >1 GB of 4K duplicates!).
+                    if (anyNormalOrRoughEdited)
+                    {
+                        foreach (var ch in new[] { MaterialTextureChannel.Normal, MaterialTextureChannel.Roughness })
+                        {
+                            if (!config.PreExtractedChannelOriginalsBySubmesh.ContainsKey((subKey, ch)))
+                            {
+                                var origImg = submesh.Channels?.GetChannel(ch)?.SourceImage
+                                           ?? submesh.Channels?.GetChannel(ch)?.Texture?.GetImage();
+                                if (origImg != null && !origImg.IsEmpty())
+                                {
+                                    var origDup = (Image)origImg.Duplicate();
+                                    ownedTempExportImages.Add(origDup);
+                                    config.PreExtractedChannelOriginalsBySubmesh[(subKey, ch)] = origDup;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (customNeedsPaintPreBake && !config.PreExtractedBaseImagesBySubmesh.ContainsKey(subKey) && submesh.Mesh != null)
+                {
+                    if (!string.IsNullOrEmpty(normMatKey) && baseImgByMatKey.TryGetValue(normMatKey, out var cachedBase) && cachedBase != null && !cachedBase.IsEmpty())
+                    {
+                        config.PreExtractedBaseImagesBySubmesh[subKey] = cachedBase;
+                        config.PreExtractedBaseImages[sIdx] = cachedBase;
+                    }
+                    else
+                    {
+                        if (config.SubmeshesWithEditedBaseTexture.Contains(subKey) && _layerManager != null)
+                        {
+                            var editedBaseImg = _layerManager.ExportBaseTextureToImage(matKeySub);
+                            if (editedBaseImg != null && !editedBaseImg.IsEmpty())
+                            {
+                                ownedTempExportImages.Add(editedBaseImg);
+                                if (!string.IsNullOrEmpty(normMatKey)) baseImgByMatKey[normMatKey] = editedBaseImg;
+                                config.PreExtractedBaseImagesBySubmesh[subKey] = editedBaseImg;
+                                config.PreExtractedBaseImages[sIdx] = editedBaseImg;
+                            }
+                        }
+
+                        if (!config.PreExtractedBaseImagesBySubmesh.ContainsKey(subKey))
+                        {
+                            var mat = HeroMeshHierarchy.GetAuthenticMaterial(submesh.Mesh, submesh.SurfaceIndex)
+                                   ?? submesh.Mesh.GetSurfaceOverrideMaterial(submesh.SurfaceIndex) 
+                                   ?? submesh.Mesh.Mesh?.SurfaceGetMaterial(submesh.SurfaceIndex)
+                                   ?? submesh.Mesh.MaterialOverride;
+
+                            if (mat != null)
+                            {
+                                var baseTex = SkinLayerManager.ExtractBaseTexture(mat);
+                                if (baseTex != null)
+                                {
+                                    using var bImg = baseTex.GetImage();
+                                    if (bImg != null && !bImg.IsEmpty())
+                                    {
+                                        if (bImg.IsCompressed()) bImg.Decompress();
+                                        var dup = (Image)bImg.Duplicate();
+                                        if (dup.HasMipmaps()) dup.ClearMipmaps();
+                                        if (dup.GetFormat() != Image.Format.Rgba8) dup.Convert(Image.Format.Rgba8);
+                                        byte[] bData = dup.GetData();
+                                        if (bData != null)
+                                        {
+                                            int expectedBytes = dup.GetWidth() * dup.GetHeight() * 4;
+                                            if (bData.Length > expectedBytes)
+                                            {
+                                                Array.Resize(ref bData, expectedBytes);
+                                                var resizedDup = Image.CreateFromData(dup.GetWidth(), dup.GetHeight(), false, Image.Format.Rgba8, bData);
+                                                dup.Dispose();
+                                                dup = resizedDup;
+                                            }
+                                        }
+                                        ownedTempExportImages.Add(dup);
+                                        if (!string.IsNullOrEmpty(normMatKey)) baseImgByMatKey[normMatKey] = dup;
+                                        config.PreExtractedBaseImagesBySubmesh[subKey] = dup;
+                                        config.PreExtractedBaseImages[sIdx] = dup;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!config.SubmeshAtlasRectsBySubmesh.ContainsKey(subKey) && submesh.Mesh != null && submesh.Mesh.MaterialOverlay is ShaderMaterial sm)
+                {
+                    var posVar = sm.GetShaderParameter("position_in_atlas");
+                    var sizeVar = sm.GetShaderParameter("size_in_atlas");
+                    if (posVar.VariantType == Variant.Type.Vector2 && sizeVar.VariantType == Variant.Type.Vector2)
+                    {
+                        var rect = (posVar.AsVector2(), sizeVar.AsVector2());
+                        config.SubmeshAtlasRectsBySubmesh[subKey] = rect;
+                        config.SubmeshAtlasRects[sIdx] = rect;
                     }
                 }
             }
@@ -502,7 +566,8 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                     heroModelVpkPath: resolvedHeroVmdlPath,
                     compilerExe: config.ResourceCompilerPath,
                     deadlockGamePath: config.DeadlockGamePath,
-                    preservedChains: exportedPhysicsChains
+                    preservedChains: exportedPhysicsChains,
+                    deferPngEncoding: true
                 );
                 if (preExtractedCustomBundle != null)
                 {
@@ -627,6 +692,7 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                 // If the user did NOT paint strokes on that submesh, leave the original custom texture/color untouched!
   if (preExtractedCustomBundle != null && config.TargetSubmeshes != null)
              {
+                 var mergedCustomPaintMatKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                  foreach (var sm in config.TargetSubmeshes)
                  {
                      if (sm?.Mesh == null || !sm.IsCustomImportedMesh) continue;
@@ -637,6 +703,10 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                          _layerManager.HasEditedBaseTextureForMaterial(matKey) ||
                          _layerManager.HasEditedAlphaForMaterial(matKey))) || sm.IsDirty;
                      if (!hasPaint) continue;
+
+                     // Deduplicate by material key so 7 surfaces sharing one 4K material blend ONCE, not 7 times!
+                     string dedupPaintKey = !string.IsNullOrWhiteSpace(matKey) ? matKey.Trim() : smKey;
+                     if (!mergedCustomPaintMatKeys.Add(dedupPaintKey)) continue;
 
                      int targetRes = config.Resolution > 0 ? config.Resolution : 2048;
                      var smBaseTex = SkinLayerManager.ExtractBaseTexture(
@@ -660,8 +730,9 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                          {
                              blendedImg.Resize(targetRes, targetRes, Image.Interpolation.Bilinear);
                          }
-                         byte[] paintedPng = blendedImg.SavePngToBuffer();
-                         if (paintedPng != null && paintedPng.Length > 0)
+                         // Defer CPU-heavy zlib PNG encoding to the background Task.Run thread (zero main-thread freeze!)
+                         var paintedDeferred = CustomModelExporter.CaptureDeferredFromImage(blendedImg, Colors.White, targetRes, computeAlphaStats: false);
+                         if (paintedDeferred != null)
                          {
                              string meshName = sm.Mesh.Name.ToString();
                              string rawName = sm.RawName ?? "";
@@ -681,7 +752,8 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
 
                                  if (match)
                                  {
-                                     bundleSub.AlbedoPngBytes = paintedPng;
+                                     bundleSub.AlbedoSource = paintedDeferred;
+                                     bundleSub.AlbedoPngBytes = null;
                                      bundleSub.AlbedoTint = new Color(bundleSub.AlbedoTint.R, bundleSub.AlbedoTint.G, bundleSub.AlbedoTint.B, 1.0f);
                                      if (!string.IsNullOrWhiteSpace(bundleSub.MaterialName))
                                          matchedMatNames.Add(bundleSub.MaterialName);
@@ -694,7 +766,8 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                                  {
                                      if (!string.IsNullOrWhiteSpace(bundleSub.MaterialName) && matchedMatNames.Contains(bundleSub.MaterialName))
                                      {
-                                         bundleSub.AlbedoPngBytes = paintedPng;
+                                         bundleSub.AlbedoSource = paintedDeferred;
+                                         bundleSub.AlbedoPngBytes = null;
                                          bundleSub.AlbedoTint = new Color(bundleSub.AlbedoTint.R, bundleSub.AlbedoTint.G, bundleSub.AlbedoTint.B, 1.0f);
                                      }
                                  }
@@ -703,6 +776,34 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                      }
                  }
              }
+            }
+
+            // Auto-upgrade any legacy staged .vnmclip_c animations in the workspace from their lossless .json tracks
+            // on the main thread (needs Skeleton3D) so older .dpp projects get fixed clips automatically on export!
+            var wsSessionForAnimUpgrade = DeadlockPlayground.Workspace.ModWorkspaceSession.Instance;
+            if (wsSessionForAnimUpgrade != null && !string.IsNullOrWhiteSpace(config.HeroCodename))
+            {
+                Skeleton3D animUpgradeSkel = null;
+                var anyMesh = config.TargetSubmeshes?.FirstOrDefault(sm => sm?.Mesh != null && GodotObject.IsInstanceValid(sm.Mesh))?.Mesh;
+                if (anyMesh != null)
+                {
+                    if (!anyMesh.Skeleton.IsEmpty)
+                        animUpgradeSkel = anyMesh.GetNodeOrNull<Skeleton3D>(anyMesh.Skeleton);
+                    if (animUpgradeSkel == null)
+                    {
+                        var vpkL = anyMesh.GetTree()?.Root?.FindChild("VpkLoaderTest", true, false) as global::VpkLoaderTest;
+                        if (vpkL?.CurrentHeroNode != null && GodotObject.IsInstanceValid(vpkL.CurrentHeroNode))
+                            animUpgradeSkel = CustomModelAutoRigger.FindSkeleton(vpkL.CurrentHeroNode);
+                    }
+                }
+                if (animUpgradeSkel != null)
+                {
+                    int upgraded = wsSessionForAnimUpgrade.UpgradeOutdatedStagedAnimationsForHero(config.HeroCodename, animUpgradeSkel);
+                    if (upgraded > 0)
+                    {
+                        progress?.Report(new ExportProgressReport(0.05f, $"[INFO] Auto-upgraded {upgraded} staged animation clip(s) from project JSON tracks."));
+                    }
+                }
             }
 
             return await Task.Run(async () =>
@@ -1735,7 +1836,13 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                                     preExtractedCustomBundle.DeadlockGamePath = deadlockPath;
                                 }
 
-                                var modelRes = await CustomModelExporter.ExportAndCompileCustomModelAsync(preExtractedCustomBundle, progress, ct);
+                                // Map CustomModelExporter's [0..1] progress smoothly into [0.85..0.93] synchronously
+                                // so the monotonic export progress bar advances visibly and log ordering stays deterministic.
+                                IProgress<ExportProgressReport> modelProgress = progress == null
+                                    ? null
+                                    : new SubRangeExportProgress(progress, 0.85f, 0.93f);
+
+                                var modelRes = await CustomModelExporter.ExportAndCompileCustomModelAsync(preExtractedCustomBundle, modelProgress, ct);
                                 if (!modelRes.Success)
                                 {
                                     result.Success = false;
@@ -1842,6 +1949,14 @@ var actuallyPaintedNonCustomKeys = new HashSet<string>(StringComparer.OrdinalIgn
                 {
                     sourceModPackage?.Dispose();
                     baseVpkPackage?.Dispose();
+                    foreach (var tempImg in ownedTempExportImages)
+                    {
+                        if (tempImg != null && !ReferenceEquals(tempImg, config.PreBakedAtlas))
+                        {
+                            try { tempImg.Dispose(); } catch { }
+                        }
+                    }
+                    ownedTempExportImages.Clear();
                 }
             }, ct);
         }
@@ -4291,6 +4406,27 @@ $@"<!-- dmx encoding keyvalues2_noids 1 format vtex 1 -->
                 InstallDirectlyToGame = true
             };
             return ExportModAsync(config, null, CancellationToken.None).GetAwaiter().GetResult();
+        }
+    }
+
+    internal sealed class SubRangeExportProgress : IProgress<ExportProgressReport>
+    {
+        private readonly IProgress<ExportProgressReport> _inner;
+        private readonly float _min;
+        private readonly float _span;
+
+        public SubRangeExportProgress(IProgress<ExportProgressReport> inner, float minProgress, float maxProgress)
+        {
+            _inner = inner;
+            _min = minProgress;
+            _span = Math.Max(0f, maxProgress - minProgress);
+        }
+
+        public void Report(ExportProgressReport value)
+        {
+            if (value == null || _inner == null) return;
+            float mapped = _min + _span * Math.Clamp(value.Progress, 0f, 1f);
+            _inner.Report(new ExportProgressReport(mapped, value.Message, value.Level));
         }
     }
 }

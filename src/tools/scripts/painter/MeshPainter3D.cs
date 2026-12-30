@@ -2330,6 +2330,11 @@ namespace DeadlockPlayground.Painter
             return GetViewport().GetMousePosition();
         }
 
+        private DeadlockPlayground.Particles.ParticleStage3D _cachedParticleStage;
+        private Vector2 _lastHoverMousePos = new(-9999f, -9999f);
+        private Transform3D _lastHoverCamTransform = Transform3D.Identity;
+        private ulong _lastHoverRaycastMs = 0;
+
         private void UpdateBrushCursor()
         {
             EnsureCursorGizmo();
@@ -2337,6 +2342,16 @@ namespace DeadlockPlayground.Painter
             if (_cursorGizmo == null || !_cursorGizmo.IsInsideTree()) return;
 
             if (!IsPaintingActive || (_currentMesh == null && ToolMode != BrushToolMode.SelectSubmesh))
+            {
+                _cursorGizmo.Visible = false;
+                return;
+            }
+
+            // Skip expensive CPU-skinned mesh raycasting while orbiting/panning the 3D camera
+            // (prevents main-thread freezes on dense rigged/jiggle models when moving the camera in Paint mode).
+            bool isCameraNavigating = Input.IsMouseButtonPressed(MouseButton.Right) ||
+                                      Input.IsMouseButtonPressed(MouseButton.Middle);
+            if (isCameraNavigating)
             {
                 _cursorGizmo.Visible = false;
                 return;
@@ -2350,6 +2365,20 @@ namespace DeadlockPlayground.Painter
             }
 
             Vector2 localMouse = GetViewportMousePosition();
+            bool isLeftDown = Input.IsMouseButtonPressed(MouseButton.Left);
+            ulong nowMs = Time.GetTicksMsec();
+            bool mouseOrCamMoved = localMouse.DistanceSquaredTo(_lastHoverMousePos) > 0.25f ||
+                                   !camera.GlobalTransform.IsEqualApprox(_lastHoverCamTransform);
+            // When merely hovering without clicking, avoid re-running full-character CPU skinning + raycasting
+            // every single frame if the cursor/camera are stationary (throttle to ~12 Hz for animated poses).
+            if (!isLeftDown && !_isMouseDown && !mouseOrCamMoved && (nowMs - _lastHoverRaycastMs) < 80)
+            {
+                return;
+            }
+            _lastHoverMousePos = localMouse;
+            _lastHoverCamTransform = camera.GlobalTransform;
+            _lastHoverRaycastMs = nowMs;
+
             Vector3 rayOrigin = camera.ProjectRayOrigin(localMouse);
             Vector3 rayDir = camera.ProjectRayNormal(localMouse);
 
@@ -2383,7 +2412,7 @@ namespace DeadlockPlayground.Painter
                     hitResult = anyHit;
                     hitSub = anySub;
                 }
-                else if (FrontFacesOnly && RaycastAllSubmeshes(rayOrigin, rayDir, out anySub, out anyHit, cullBackfaces: false))
+                else if (FrontFacesOnly && (isLeftDown || _isMouseDown) && RaycastAllSubmeshes(rayOrigin, rayDir, out anySub, out anyHit, cullBackfaces: false))
                 {
                     hitResult = anyHit;
                     hitSub = anySub;
@@ -2760,9 +2789,12 @@ namespace DeadlockPlayground.Painter
             EnsureSelectionOutline();
             if (_selectionOutlineMesh == null || !GodotObject.IsInstanceValid(_selectionOutlineMesh)) return;
 
-            var stage = _worldViewport?.FindChild("ParticleStage3D", true, false) as DeadlockPlayground.Particles.ParticleStage3D
-                     ?? GetTree()?.Root?.FindChild("ParticleStage3D", true, false) as DeadlockPlayground.Particles.ParticleStage3D;
-            bool hasParticle = stage != null && stage.HasActiveParticle;
+            if (_cachedParticleStage == null || !GodotObject.IsInstanceValid(_cachedParticleStage))
+            {
+                _cachedParticleStage = _worldViewport?.FindChild("ParticleStage3D", true, false) as DeadlockPlayground.Particles.ParticleStage3D
+                                    ?? GetTree()?.Root?.FindChild("ParticleStage3D", true, false) as DeadlockPlayground.Particles.ParticleStage3D;
+            }
+            bool hasParticle = _cachedParticleStage != null && _cachedParticleStage.HasActiveParticle;
 
            if (IsPaintingActive && !hasParticle && _currentMesh != null && GodotObject.IsInstanceValid(_currentMesh) && _currentMesh.IsInsideTree() && _currentMesh.Mesh != null && _currentMesh.Mesh.GetSurfaceCount() > 0)
             {
