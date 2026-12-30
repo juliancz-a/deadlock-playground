@@ -793,7 +793,10 @@ namespace DeadlockPlayground.UI
                 {
                     _layerManager.EnsureCpuSynced();
                     _layerManager.RecompositeGpuLayers();
-                    _layerManager.RebuildBaseAtlasBuffer();
+                    if (!_layerManager.HasPopulatedBaseAtlasBuffer)
+                    {
+                        _layerManager.RebuildBaseAtlasBuffer();
+                    }
                 }
                 else
                 {
@@ -862,9 +865,9 @@ namespace DeadlockPlayground.UI
         {
             _showBaseTexture = _btnBaseTex?.ButtonPressed ?? true;
             UpdateBaseTexButton();
-            if (_showBaseTexture)
+            if (_showBaseTexture && _layerManager != null && !_layerManager.HasPopulatedBaseAtlasBuffer)
             {
-                _layerManager?.RebuildBaseAtlasBuffer();
+                _layerManager.RebuildBaseAtlasBuffer();
             }
             _canvasDrawArea?.QueueRedraw();
         }

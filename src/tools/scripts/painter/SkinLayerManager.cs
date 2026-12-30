@@ -6428,6 +6428,27 @@ namespace DeadlockPlayground.Painter
             }
             int bufferLen = atlasW * atlasH * 8;
 
+            // Never clobber an already-populated edited/restored Base Texture (e.g. from .dpp restore or user
+            // Base Texture painting/import) when UI docks/tabs call RebuildBaseAtlasBuffer() on open!
+            if (updateActiveContextAndGpu &&
+                resolvedChannel == MaterialTextureChannel.Color &&
+                (HasBaseTextureEdits || HasBaseAlphaEdits) &&
+                _hasPopulatedBaseAtlasBuffer &&
+                _baseAtlasBuffer != null &&
+                _baseAtlasBuffer.Length == bufferLen)
+            {
+                var rdKeep = RenderingServer.GetRenderingDevice();
+                if (rdKeep != null && _activeAtlasManager != null && GodotObject.IsInstanceValid(_activeAtlasManager))
+                {
+                    var baseRidVal = _activeAtlasManager.Get("base_texture_rid");
+                    if (baseRidVal.VariantType == Variant.Type.Rid && baseRidVal.AsRid().IsValid && rdKeep.TextureIsValid(baseRidVal.AsRid()))
+                    {
+                        rdKeep.TextureUpdate(baseRidVal.AsRid(), 0, _baseAtlasBuffer);
+                    }
+                }
+                return;
+            }
+
             if (_baseAtlasBuffer == null || _baseAtlasBuffer.Length != bufferLen)
             {
                 _baseAtlasBuffer = new byte[bufferLen];
@@ -6450,9 +6471,17 @@ namespace DeadlockPlayground.Painter
 
             // Resolve native texture for the target submesh & texture channel
             Texture2D baseTex = null;
+            if (updateActiveContextAndGpu &&
+                resolvedChannel == MaterialTextureChannel.Color &&
+                (HasBaseTextureEdits || HasBaseAlphaEdits) &&
+                _currentContext?.BakedEditedBaseTexture != null &&
+                GodotObject.IsInstanceValid(_currentContext.BakedEditedBaseTexture))
+            {
+                baseTex = _currentContext.BakedEditedBaseTexture;
+            }
             var chSet = GetChannelSetForMesh(targetMesh, StripChannelSuffix(_activeMaterialKey));
             var activeChEntry = chSet?.GetChannel(resolvedChannel);
-            if (activeChEntry != null)
+            if (baseTex == null && activeChEntry != null)
             {
                 activeChEntry.EnsureMaterialized();
                 if (activeChEntry.OriginalTexture != null && GodotObject.IsInstanceValid(activeChEntry.OriginalTexture))
