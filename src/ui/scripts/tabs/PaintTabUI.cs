@@ -2070,7 +2070,8 @@ public partial class PaintTabUI : VBoxContainer
                     if (vtexBase.EndsWith("_c", StringComparison.OrdinalIgnoreCase))
                         vtexBase = Path.GetFileNameWithoutExtension(vtexBase);
 
-                    // Pass 1: Strict exact-path match (prevents modded/custom-named materials from colliding)
+                    // Pass 1: Strict exact-path / exact-stem match ONLY (prevents a shorter material stem like
+                    // 'plasma_railgun' from hijacking 'plasma_railgun_optic_camera' via StartsWith(vmatBase + "_")).
                     var targetSubmesh = _meshHierarchy.Submeshes.FirstOrDefault(s =>
                     {
                         if (string.Equals(s.OriginalColorVtexCPath, cleanVtexPath, StringComparison.OrdinalIgnoreCase)) return true;
@@ -2093,11 +2094,9 @@ public partial class PaintTabUI : VBoxContainer
                         {
                             if (sVmat.Equals(normVtex, StringComparison.OrdinalIgnoreCase)) return true;
                             string vmatBase = Path.GetFileNameWithoutExtension(sVmat);
-                            if (vmatBase.Equals(vtexBase, StringComparison.OrdinalIgnoreCase) ||
-                                vtexBase.StartsWith(vmatBase + "_", StringComparison.OrdinalIgnoreCase) ||
-                                vtexBase.StartsWith(vmatBase + ".", StringComparison.OrdinalIgnoreCase) ||
-                                vmatBase.StartsWith(vtexBase + "_", StringComparison.OrdinalIgnoreCase) ||
-                                vmatBase.StartsWith(vtexBase + ".", StringComparison.OrdinalIgnoreCase))
+                            if (vmatBase.EndsWith("_c", StringComparison.OrdinalIgnoreCase))
+                                vmatBase = Path.GetFileNameWithoutExtension(vmatBase);
+                            if (vmatBase.Equals(vtexBase, StringComparison.OrdinalIgnoreCase))
                                 return true;
                         }
 
@@ -2106,35 +2105,30 @@ public partial class PaintTabUI : VBoxContainer
                         {
                             if (sColor.Equals(normVtex, StringComparison.OrdinalIgnoreCase)) return true;
                             string colorBase = Path.GetFileNameWithoutExtension(sColor);
+                            if (colorBase.EndsWith("_c", StringComparison.OrdinalIgnoreCase))
+                                colorBase = Path.GetFileNameWithoutExtension(colorBase);
                             if (colorBase.Equals(vtexBase, StringComparison.OrdinalIgnoreCase)) return true;
                         }
 
                         return false;
                     });
 
-                    // Pass 2: Boundary-aware filename/stem fallback (never raw StartsWith or DisplayName substring)
+                    // Pass 2: Boundary-aware prefix fallback ONLY when no exact match exists (e.g. hashed .vtex_c stems
+                    // like 'haze_v2_color_psd_c9873321' matching 'haze_v2').
                     if (targetSubmesh == null)
                     {
                         targetSubmesh = _meshHierarchy.Submeshes.FirstOrDefault(s =>
                         {
-                            string sColor = s.OriginalColorVtexCPath?.Replace('\\', '/')?.Trim('/');
-                            if (!string.IsNullOrEmpty(sColor))
-                            {
-                                string colorBase = Path.GetFileNameWithoutExtension(sColor);
-                                if (colorBase.EndsWith("_c", StringComparison.OrdinalIgnoreCase))
-                                    colorBase = Path.GetFileNameWithoutExtension(colorBase);
-                                if (colorBase.Equals(vtexBase, StringComparison.OrdinalIgnoreCase)) return true;
-                            }
-
                             string sVmat = s.OriginalVmatPath?.Replace('\\', '/')?.Trim('/');
                             if (!string.IsNullOrEmpty(sVmat))
                             {
                                 string vmatBase = Path.GetFileNameWithoutExtension(sVmat);
                                 if (vmatBase.EndsWith("_c", StringComparison.OrdinalIgnoreCase))
                                     vmatBase = Path.GetFileNameWithoutExtension(vmatBase);
-                                if (vmatBase.Equals(vtexBase, StringComparison.OrdinalIgnoreCase) ||
-                                    vtexBase.StartsWith(vmatBase + "_", StringComparison.OrdinalIgnoreCase) ||
-                                    vtexBase.StartsWith(vmatBase + ".", StringComparison.OrdinalIgnoreCase))
+                                if (vtexBase.StartsWith(vmatBase + "_", StringComparison.OrdinalIgnoreCase) ||
+                                    vtexBase.StartsWith(vmatBase + ".", StringComparison.OrdinalIgnoreCase) ||
+                                    vmatBase.StartsWith(vtexBase + "_", StringComparison.OrdinalIgnoreCase) ||
+                                    vmatBase.StartsWith(vtexBase + ".", StringComparison.OrdinalIgnoreCase))
                                     return true;
                             }
 
